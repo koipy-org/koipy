@@ -1,0 +1,48 @@
+[package]
+name = "koipy-bot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "koipy Telegram adapter, command handlers and Web config API."
+
+[dependencies]
+koipy-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+url.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["net"] }
+clap.workspace = true
+grammers-client.workspace = true
+chrono.workspace = true
+regex.workspace = true
+futures-util = "0.3"
+rand.workspace = true
+sha1.workspace = true
+tokio-tungstenite.workspace = true
+# WEB-01/02 配置 API 的 HTTP 服务端。
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+hmac.workspace = true
+subtle.workspace = true
+# OPS-01 文件日志。
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+
+# 传递依赖约束（上游缺陷 workaround）：
+# glass_pumpkin 2.0.0-rc1 起改用 num-bigint 0.5，而 grammers-crypto 0.10 仍用
+# num-bigint 0.4，两个 BigUint 是不同的类型，导致 grammers-crypto 编译失败。
+# 钉在仍使用 num-bigint 0.4 的 rc0。上游修好后可移除本行。
+glass_pumpkin = "=2.0.0-rc0"
+
+[lints]
+workspace = true

@@ -1,0 +1,84 @@
+# 构建产物与本地运行数据，绝不入库
+/target
+**/*.rs.bk
+/o/
+/dist/
+/logs/
+/results/
+/key/
+*.session
+*.session-journal
+.env
+config.yaml
+config.yaml.backup
+config.yml
+config.yaml.tmp
+
+# 运行时下载的资源（Bun / Sub-Store）
+/resources/bun*
+/resources/sub-store.bundle.js
+/resources/sub-store.json
+
+# WorkBuddy 本地数据（记忆/临时文件）
+/.workbuddy-ai/
+
+# 本机专属内容，不入库
+/koipy.png
+/koipy.ico
+/tests/
+/docs/
+
+# 编辑器
+.idea/
+.vscode/
+*.iml
+
+# ==== resources/ 白名单 ====
+# 只跟踪原版 koipy 仓库 git 跟踪的 30 个文件。
+# 其余一律不入库：运行时下载/生成物（twemoji 资源包、bun、sub-store）、
+# 证书私钥、logo 缓存图、gojajs 脚本树等。
+/resources/*
+!/resources/THIRD-PARTY-LICENSES.md
+!/resources/alibaba-Regular.otf
+!/resources/config.example.yaml
+!/resources/certs/
+/resources/certs/*
+!/resources/certs/tls-ca-bundle.pem
+!/resources/emoji/
+/resources/emoji/*
+!/resources/emoji/.gitkeep
+!/resources/image/
+/resources/image/*
+!/resources/image/4.png
+!/resources/image/6.png
+!/resources/image/Wireguard.png
+!/resources/image/example.png
+!/resources/image/no.png
+!/resources/image/v2ray.png
+!/resources/localization/
+/resources/localization/*
+!/resources/localization/.gitkeep
+!/resources/localization/en-us.yml
+!/resources/localization/zh-CN.yml
+!/resources/scripts/
+/resources/scripts/*
+!/resources/scripts/builtin/
+/resources/scripts/builtin/*
+!/resources/scripts/builtin/Claude.js
+!/resources/scripts/builtin/bilibili.js
+!/resources/scripts/builtin/copilot.js
+!/resources/scripts/builtin/disney+.js
+!/resources/scripts/builtin/dns.js
+!/resources/scripts/builtin/hijack.js
+!/resources/scripts/builtin/iprisk.js
+!/resources/scripts/builtin/netflix.js
+!/resources/scripts/builtin/openai.js
+!/resources/scripts/builtin/spotify.js
+!/resources/scripts/builtin/ssh22.js
+!/resources/scripts/builtin/tiktok.js
+!/resources/scripts/builtin/viu.js
+!/resources/scripts/builtin/wikipedia.js
+!/resources/scripts/builtin/youtube.js
+!/resources/scripts/geo/
+/resources/scripts/geo/*
+!/resources/scripts/geo/geoip.js

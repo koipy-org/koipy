@@ -1,0 +1,22 @@
+# 构建缓存与本地产物（最大头）
+target/
+dist/
+
+# 版本控制与 CI 自身
+.git
+.github
+
+# 文档与本地运行数据（resources/ 必须保留，不在排除之列）
+docs/
+tests/
+*.md
+!resources/THIRD-PARTY-LICENSES.md
+logs/
+results/
+*.session
+config.yaml
+config.yaml.backup
+
+# 编辑器
+.idea/
+.vscode/

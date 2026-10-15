@@ -1,0 +1,119 @@
+[workspace]
+resolver = "2"
+members = ["app", "bot", "utils", "xtask"]
+default-members = ["app"]
+
+[workspace.package]
+version = "2.0.2"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+repository = "https://github.com/koipy-org/koipy"
+homepage = "https://github.com/koipy-org/koipy"
+description = "Telegram proxy speed-test bot frontend for the miaospeed backend."
+
+[workspace.dependencies]
+# --- async runtime ---
+tokio = { version = "1", default-features = false, features = [
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "fs",
+    "io-util",
+    "process",
+    "signal",
+] }
+
+# --- serialization ---
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+indexmap = { version = "2", features = ["serde"] }
+
+# --- errors / logging ---
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+# --- cli ---
+clap = { version = "4", features = ["derive", "env"] }
+
+# --- telegram ---
+grammers-client = { version = "0.10", features = ["proxy", "html", "markdown"] }
+
+# --- text / url ---
+regex = "1"
+percent-encoding = "2"
+url = "2"
+
+# --- http client (SUB-01 订阅拉取 / 黑名单 / 下载) ---
+reqwest = { version = "0.13", features = ["socks"] }
+# emoji 资源包（twemoji zip）下载后解压用（对应原版 `shutil.unpack_archive`）。
+zip = { version = "4", default-features = false, features = ["deflate"] }
+
+# --- websocket client (MS-02 miaospeed 传输层) ---
+tokio-tungstenite = { version = "0.30", default-features = false, features = [
+    "connect",
+    "rustls-tls-native-roots",
+] }
+rustls = "0.23"
+rustls-pemfile = "2.2"
+rustls-native-certs = "0.8"
+
+# --- http server (WEB-01/02 配置 API) ---
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+tokio-rustls = "0.26"
+
+# --- 文件日志（OPS-01，tracing 生态）---
+tracing-appender = "0.2"
+
+# --- time ---
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+
+# --- crypto primitives ---
+base64 = "0.22"
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+subtle = "2"
+zeroize = { version = "1", features = ["derive"] }
+rsa = { version = "0.9", features = ["sha2"] }
+rand = "0.8"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
+
+# --- internal crates ---
+koipy-core = { path = "utils" }
+koipy-bot = { path = "bot" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+# 最小体积 / 最小内存的发布配置。
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+incremental = false
+overflow-checks = false
+debug = false

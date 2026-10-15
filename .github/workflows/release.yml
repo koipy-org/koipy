@@ -1,0 +1,209 @@
+name: release
+
+# 与原版 nuitka-build-v2.yml 等效：tag 推送触发，也支持手动触发。
+# 版本号唯一来源是 workspace Cargo.toml 的 [workspace.package].version，
+# 不再需要原版的 patch.py / version.txt 两步生成。
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        shell: bash
+        run: |
+          VER=$(grep -m1 '^version = ' Cargo.toml | sed 's/^version = "\(.*\)"$/\1/')
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+          echo "KOIPY_TAG=v${VER}"
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 原版用 ubuntu-22.04 / ubuntu-22.04-arm 原生 runner，这里同样用原生 arm64
+          # runner 而不是 QEMU 交叉编译，编译更快且与运行镜像同为 glibc。
+          - os: ubuntu-24.04
+            platform: linux
+            arch: amd64
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+          # 原版只有 windows-amd64（无 windows-arm64 / darwin 在本工作流范围外），保持一致。
+          - os: windows-2022
+            platform: windows
+            arch: amd64
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Set build metadata
+        shell: bash
+        run: |
+          echo "KOIPY_COMMIT=${{ github.sha }}" >> "$GITHUB_ENV"
+          echo "KOIPY_BUILD_TIME=$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
+
+      # TG-03 在 bot crate 里用 option_env!("KOIPY_COMMIT") / option_env!("KOIPY_BUILD_TIME")
+      # 读取构建期元数据，这里以环境变量形式传给 cargo build。
+      - name: Build
+        shell: bash
+        run: cargo build --release -p koipy --target ${{ matrix.target }}
+
+      - name: Assemble
+        shell: bash
+        run: |
+          NAME="koipy-${{ matrix.platform }}-${{ matrix.arch }}"
+          EXE="koipy"
+          if [ "${{ matrix.platform }}" = "windows" ]; then EXE="koipy.exe"; fi
+          mkdir -p "dist/${NAME}"
+          cp "target/${{ matrix.target }}/release/${EXE}" "dist/${NAME}/"
+          cp -r resources "dist/${NAME}/resources"
+          # resources/emoji（约 30 MB）不进产物：首次启动由 ensure_twemoji 按需下载。
+          # Docker 镜像不受影响（Dockerfile 单独 COPY resources）。
+          rm -rf "dist/${NAME}/resources/emoji"
+          ls -lh "dist/${NAME}"
+
+      - name: Archive (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        working-directory: dist
+        run: |
+          NAME="koipy-${{ matrix.platform }}-${{ matrix.arch }}"
+          tar -czf "${NAME}-${{ needs.version.outputs.tag }}.tar.gz" "${NAME}"
+
+      - name: Archive (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $NAME = "koipy-${{ matrix.platform }}-${{ matrix.arch }}"
+          Compress-Archive -Path "dist/${NAME}" `
+            -DestinationPath "dist/${NAME}-${{ needs.version.outputs.tag }}.zip" -Force
+
+      - name: Checksum
+        shell: bash
+        working-directory: dist
+        run: |
+          ARCHIVE=$(ls koipy-${{ matrix.platform }}-${{ matrix.arch }}-*.zip koipy-${{ matrix.platform }}-${{ matrix.arch }}-*.tar.gz)
+          sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          cat "${ARCHIVE}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: koipy-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/koipy-*
+          if-no-files-found: error
+
+  release:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List artifacts
+        shell: bash
+        run: ls -lh dist
+
+      # 原版用 softprops/action-gh-release + secrets.GH_TOKEN（私有仓）；
+      # 这里用内置 GITHUB_TOKEN，fork 上无需额外配置。
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          files: dist/koipy-*
+          generate_release_notes: true
+
+  docker:
+    needs: version
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # 与原版相同的 secret 名（DOCKERHUB_USERNAME / DOCKERHUB_TOKEN）。
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set build metadata
+        shell: bash
+        run: |
+          echo "KOIPY_BUILD_TIME=$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
+
+      # 在原生 runner 上按架构构建并推送 :amd64 / :arm64，
+      # 由 docker-manifest 合并成 :latest 与版本 tag，与原版策略一致。
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/${{ matrix.arch }}
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/koipy:${{ matrix.arch }}
+          build-args: |
+            KOIPY_COMMIT=${{ github.sha }}
+            KOIPY_BUILD_TIME=${{ env.KOIPY_BUILD_TIME }}
+
+  docker-manifest:
+    needs: [version, docker]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create and push manifest
+        shell: bash
+        run: |
+          IMAGE="${{ secrets.DOCKERHUB_USERNAME }}/koipy"
+          TAG="${{ needs.version.outputs.tag }}"
+          docker manifest create "${IMAGE}:latest" \
+            --amend "${IMAGE}:amd64" \
+            --amend "${IMAGE}:arm64"
+          docker manifest push "${IMAGE}:latest"
+          docker manifest create "${IMAGE}:${TAG}" \
+            --amend "${IMAGE}:amd64" \
+            --amend "${IMAGE}:arm64"
+          docker manifest push "${IMAGE}:${TAG}"

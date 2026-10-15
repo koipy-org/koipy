@@ -1,0 +1,323 @@
+# koipy-rust 交接文档
+
+> 面向接手本项目的下一个 AI agent。**先读这份，再读 `MIGRATION_PLAN.md`。**
+> 最后更新：2026-10-12（第五轮：实机报障修复 + 性能基准）
+
+---
+
+## 0. 一句话现状
+
+**迁移矩阵除 SEC-02（许可证，负责人要求暂缓）与 BASE-01（tracked 文件清单，未开始）外全部 DONE。**
+
+代码层面（2026-10-12 实测）：
+
+- `cargo clippy --workspace --all-targets -- -D warnings`：**0 告警**。
+- `cargo test --workspace -j 2 --no-fail-fast`：**829 passed / 0 failed**
+  （30 个测试 target 全绿）；**唯一红的是 `utils/tests/perf_bench.rs`** —— 它是性能基准轮
+  留下的**临时手工基准**（需要 `PERF_CONFIG` 环境变量），不是回归。详见 4.1。
+- `cargo fmt --all -- --check`：**当前会失败**（性能基准轮的临时文件 + 一个文件被写成 CRLF）。详见 4.1。
+
+功能层面：核心链路（配置、订阅、Telegram 全指令、miaospeed 协议与调度、绘图、Web API、
+运维与打包）已全部移植并有 Python oracle 差分。**2026-10-11 ~ 10-12 经负责人实机实测，
+修掉了一批「已实现但没接线 / 实现有偏差」的问题**（选择器按钮全失效、进度与编辑队列、
+ResultCleaner、pyrogram 兼容的 Markdown 解析等），并做了绘图性能优化与一轮跨语言性能基准。
+
+覆盖 Python 源码约 **34,676 行中的绝大部分**。
+
+---
+
+## 1. 必读文件（按顺序）
+
+| 文件 | 作用 |
+| --- | --- |
+| `HANDOFF.md`（本文） | 现状、约定、下一步 |
+| `MIGRATION_PLAN.md` | **权威迁移规范**：P0 兼容契约、crate 边界、8 个 Phase 的 gate、功能矩阵（第 8 节） |
+| `docs/compat/known-issues.md` | 已知缺陷（KI）、非显而易见行为（OB）、待补缺口（GAP）、已批准差异（AD）、实机修复记录（FIX） |
+| `docs/adr/0001-telegram-library.md` | Telegram 库选型决策与限制 |
+| `docs/perf/README.md` | Python vs Rust 性能基准（测量数据 + 结论） |
+| `README.md` | 构建/运行命令、进度、设计改进清单 |
+
+原项目在 `E:\Project\koipy`（Python，分支 `dev`）。**它是行为基线，只读不改。**
+
+---
+
+## 2. 环境与工具链（踩过的坑）
+
+| 项 | 事实 |
+| --- | --- |
+| Rust | `stable` 通道，实测 1.93.1。**`rust-toolchain.toml` 不要钉具体版本号**。 |
+| git | `koipy-rust` **未初始化 git**。`cargo clippy --fix` 要加 `--allow-no-vcs`。 |
+| crates.io | REST API 403，**sparse index 通**：`https://index.crates.io/<前2字符>/<次2字符>/<crate>`。 |
+| 网络 | **本机直连 Telegram 不通**，必须走 `bot.proxy`（`socks5://127.0.0.1:11112`）。 |
+| 依赖缺陷 | `grammers-crypto 0.10` 与 `glass_pumpkin 2.0.0-rc1` 冲突 → `bot/Cargo.toml` 钉 `=2.0.0-rc0`。 |
+| **内存** | 本机 16 GB。默认高并行度跑 `cargo test --workspace` 会让 rustc 自己崩（`STATUS_STACK_BUFFER_OVERRUN`），**必须加 `-j 2`**。 |
+| **磁盘** | **E 盘容易被 cargo 产物塞满**（曾两次 100%，2026-10-11 又到 95%）。满了报 `LNK1106/LNK1108`。处理：删 `target/debug/{incremental,dist,examples}`；`deps`/`release` 删了要全量重编，**先问负责人**。 |
+| Python 基线 | `E:\Project\koipy\.venv\Scripts\python.exe`（3.11.12，无 pytest）。 |
+| 编译缓存 | 项目内（`AGENTS.md` 要求）。 |
+
+---
+
+## 3. 已完成的切片（全部有代码 + 测试 + 证据）
+
+### 3.1 迁移主体（2026-10-09 收口）
+
+| ID | 内容 | 证据 |
+| --- | --- | --- |
+| ARCH-01 | workspace / 质量门 / 最小体积 release profile | 全绿 |
+| BASE-02 | Python oracle runner | fixture 可复现 |
+| CFG-01/02/03 | 配置类型树、YAML 路径 CRUD、reload hooks/apply_patch | 配置差分 8 + 字段树 3 + 模型 24 + 导出 16 |
+| I18N-01 | 本地化解析/语言包/颜色 | 34 单测 |
+| SEC-01 | age X25519 解密 + fernet/xor + geoip 解混淆 | 官方 `age` crate 加密回环差分 8 项 |
+| SUB-01 | 订阅拉取/黑名单/subinfo/网络测量 | oracle 差分 + 20 单测（reqwest 0.13 + rustls） |
+| SUB-02 | 13 协议订阅解析 | 34 URI + 6 文档逐字节对齐 |
+| SUB-03 | Clash 清洗与转换 | **103 例 oracle 差分**（抓到 sort 非法值真实偏差并修复） |
+| TG-01 | grammers 接入、登录、更新循环 | `--probe` 实跑登录成功 |
+| TG-02 | 过滤器/权限/flood/license gate | oracle 差分 + 接入 `decide()` |
+| TG-03 | 全部指令（23 条完整 + 7 条框架） | bot 单测 |
+| TG-04 | 选择器/分页/按钮/callback | **81 例 callback 差分**（64 字节限制/legacy 兼容） |
+| TG-05 | 队列/cron/消息生命周期/文档与图片发送 | 单测 + 接线 |
+| MS-01/02 | miaospeed 类型/签名/msr-v1 帧/传输层 | **118 样本双向差分** + CPython 私网表复刻 |
+| MS-03/04 | 单后端执行、4 种调度、geo 聚类、结果合并 | 23 差分 case + **回环 fake server 6 用例** |
+| DRAW-01/02 | KoiDraw/Pro/Topo 全量绘图 | 布局逐值差分 13 项 + 渲染结构断言 6 项 |
+| DRAW-03 | `/checkslaves` 的 text/image/json 三形态 | `NetworkMetricsDraw` 5 单测 + 命令层 2 单测 |
+| DRAW-04 | emoji/logo/水印/ffmpeg 视频 | 7 差分 + 7 渲染断言 |
+| WEB-01/02 | 9 个配置 API 路由 + 鉴权/锁定/CORS/安全头/TLS | webapi 25 单测（含锁定状态机） |
+| OPS-01 | 文件日志（`logs/`）、系统信息、优雅退出 | 单测 + main 接线 |
+| OPS-02 | 运维工具（version/substore/miaospeed/release/claude-region） | xtask 33 测试 + 3 差分 |
+| PKG-01 | CI（linux amd64/arm64 + windows amd64）+ Dockerfile + xtask release-pack | workflow/Dockerfile 已就位 |
+
+资源已全量复制：`resources/`（字体、emoji 30 MB、scripts、certs、image、sub-store bundle），
+7,512 文件 md5 双向校验一致。
+
+### 3.2 第四轮：补全未移植模块 + 接线（2026-10-11）
+
+把「模块盘点」查出的缺失模块全部补齐，再按原版把它们接进真实路径：
+
+- 规则解析 + task profile（`miaospeed/task_builder.rs`）、提交流水线（`miaospeed/submit.rs`）、
+  缓存体系（`types/cache.rs`、`cache.rs`、`cache_invite.rs`）、实时/停止测速（`query/{realtime,stopspeed}.rs`、
+  `miaospeed/ui.rs`）、guest 判定、`miaospeed://` 深链（`command/impls/schemes.rs`）、
+  born（`command/impls/born.rs`）、后台任务（`background.rs`）、文本助手（`text_utils.rs`）、
+  miu logo（`logo/miu.rs`）。
+- 接线点：born / `miaospeed://` / 停止测速（含 `TaskSessionRepository` 的真实实现）/
+  回复消息 URL 兜底（`MessageContext.reply_text`）/ 报告「过滤器」行 / 默认规则名。
+- GAP-012（`/test` 的指令选项 + 位置参数过滤器）**5 项缺口全部闭环**。
+
+### 3.3 第五轮：实机报障修复 + 性能（2026-10-11 ~ 10-12）
+
+负责人在 TG 前端实跑，逐条报障，逐条修复（全部登记在 `docs/compat/known-issues.md`）：
+
+| 项 | 根因 | 修复 |
+| --- | --- | --- |
+| `/test` 第一步就挂 | `build_task_request` 把指令 token 当订阅地址（off-by-one） | `args.first()` → `args.get(1)` |
+| 选择器按钮全部无效（`cache_not_found`） | 发选择器用了 `respond` 而非 `reply`，消息没有 `reply_to`，缓存键不一致 | `send_reply_with_markup` 改 `message.reply` |
+| 进度条不更新 / 编辑队列空转 | 进度观察者从未被构造，没人往 `edit_queue` put | 新增 `EditQueueProgressSink` + 服务注入 core label |
+| 延迟无 `ms` / 速度不换算 / 每秒速度色块全错 | `ResultCleaner` 没移植（用的 `IdentityCleaner`） | 新增 `cleaner/result.rs::ResultCleaner`，oracle 差分 14 用例 |
+| `/help` 等 Markdown 未解析（含编辑/caption） | 原版 `parse_mode=MARKDOWN` 是全局的；grammers 的 CommonMark 不兼容 | 新增 `localization/markdown.rs`，逐行复刻 pyrogram 管线，oracle 22 用例 |
+| 删除队列 `revoke` 没透传 | cron 丢字段，grammers 恒 revoke=true | `MessageOps::delete_message` 加 `revoke`，复刻 pyrogram peer 分支 |
+| 任务流程多余编辑 | 原版没有那三条进度文案 | 删除；复刻「图片入队后立即删回执」 |
+| 页脚耗时 `81.929999` | 原版 `str(int(...))` 只到整数秒 | 新增 `format_duration_bare/format_duration` |
+| 日志文件名不对 | 原版 `koipy_{time}.log`（每次启动一个新文件） | 改 `rolling::never(...)` |
+
+性能：
+
+- **绘图 logo 缓存**（`KoiDraw.logo_cache` + `logo_for()` 记忆化）：
+  KoiDraw `render()` 619 ms → **215.6 ms**；相对 Python(PIL) 的 3700 ms 约 **17×**。
+- **跨语言性能基准**（见 `docs/perf/README.md`）：渲染 18×、logo 绘制 20×、配置加载 16×；
+  但 `logo_resize`（CatmullRom 降采样）Rust 比 PIL **慢约 1.7×**（已知，未优化）。
+
+---
+
+## 4. 未完成 / 未验证
+
+### 4.1 当前工作区状态（2026-10-12，**未提交**）
+
+性能基准轮（`docs/perf/`）留下了若干**临时产物**，导致当前工作区不是「全绿」：
+
+| 现象 | 原因 | 处置建议 |
+| --- | --- | --- |
+| `cargo test --workspace` 返回非 0 | `utils/tests/perf_bench.rs` 的手工基准 `perf_bench_all` 需要 `PERF_CONFIG` 环境变量，默认跑必失败 | 该文件自述「跑完即删」。基准数据已采集完（`.workbuddy-ai/tmp/perf/*.json`），**可删**；若要保留则加 `#[ignore]` |
+| `cargo fmt --check` 报 `Incorrect newline style` | `utils/src/export/config.rs` 被写成了 **CRLF**（全仓其余文件都是 LF，`rustfmt.toml` 要求 `newline_style = "Unix"`） | `cargo fmt --all` 一键修正（顺手也会规整 `perf_bench.rs`） |
+| `docs/perf/charts/` 为空 | 基准报告/图表尚未产出 | 若要出图表，见 `docs/perf/README.md` 的「待补」 |
+
+> 以上都**不是代码回归**：把 `perf_bench.rs` 排除后，829 个测试全绿。按负责人约定，
+> 工作区改动**不自动提交**，由负责人 review 后自己处理。
+
+### 4.2 未完成功能
+
+| 项 | 状态 | 说明 |
+| --- | --- | --- |
+| SEC-02 许可证 | **TODO** | 负责人明确「先不做，可能会改实现」。过滤器里的 license gate 是**可插拔桩**（当前总是放行 + 告警）。 |
+| BASE-01 tracked 清单 + SHA-256 manifest | **DOING（未真正开始）** | 唯一遗留的矩阵项。 |
+| CB-01 callback hooks（`onMessage/onPreSend/onResult`） | **TODO** | 原版 `bot/callbacks.py` 的 HTTP 钩子未移植（矩阵第 8 节仍为 TODO）。 |
+| guest（游客）模式 | **BLOCKED** | grammers 0.10 的 `Update` 枚举没有 guest 消息变体（只有 tl-types 层 `UpdateBotGuestChatQuery`）。纯判定逻辑已实现并单测，Telegram I/O 需绕 raw TL。 |
+| 邀请流程（`invite.py`） | **未实现** | `invite_pass` / `process_invite` / `download_subdoc` 全仓无对应实现；`cache_invite.rs` 因此暂无调用方。 |
+
+### 4.3 接线缺口（2026-10-12 已接一批）
+
+**本轮已接（2026-10-12）**：
+
+| 项 | 做法 |
+| --- | --- |
+| **`/subinfo` 流量查询** | 补 `SubInfo::pretty_str` / `expstr`（`utils/src/types/subinfo.rs`），`sub.rs::subinfo` 经 `block_in_place` 调 `SubCollector::get_sub_traffic` 并渲染 |
+| **任务 `?output=`** | `publishing.rs::effective_output` 分派：`image`（默认）/ `video`（`KoiAnimeDraw`，走 `spawn_blocking`）/ `json`（文档）；`job.rs::publish_result` 统一发布，两条执行路径共用 |
+| **`/leave` 真退群** | 新增 `Action::LeaveChat`，telegram 层经 `TelegramOps::leave_chat`（grammers `delete_dialog`）执行 |
+| **报告 footer `线程=↓N`** | `TaskRequest` 新增 `configs`（服务层回填执行时的 `SlaveRequestConfigs`），`build_draw_config` 从它取 `DownloadThreading`/`UploadThreading` |
+| **`/checkslave(s)` 的 `slaves=`** | **核对后确认早已接上**（`sub.rs::checkslaves` 读 `cmd_opt["slaves"]`）——原 HANDOFF 该条过时 |
+| **`/panel` → 配置浏览页** | 新增 `bot/src/query/config_selector.rs`（对应原版 `selector.py::ConfigSelector`：路径提取 / 路径显示文本 / 条目渲染 / 分页键盘 / 进入子项 / 返回上一级）+ `callback.rs` 接上 `CfgPage`/`CfgContent`/`CfgComeback`/`CfgDel`/`CfgEdit`；「修改配置」的**等待用户下一条消息**（原版 `receiver`，60s 超时）落在 `AppState::pending_input`（oneshot 通道），由 `handle_update` 在指令分发**之前**投递 |
+| **`/re` 快速重测** | `SLAVE_REQ_CACHE` 补上**写入点**（`run_task_job` / `run_selected_task_job` 在 `prepare_for_execution` 之后、`execute` 之前按 `creator` 写，对应 `submit.py:184`）；`task.rs::repeat_task` 取出 → `clone_new_task()` → 按选项覆盖 runtime → 重解析订阅地址 → 经新增的 `Action::SubmitPreparedTask` 提交 |
+| **三个启动期后台任务** | 新增 `bot/src/background_tasks.rs`，对应原版 `init_bot.py::main` 里的三个 `BACKGROUND_TASKS.create(...)`：`sync_bot_commands`（`test.py::pin_cmd` → `bots.getBotCommands`/`setBotCommands`）、`log_latency`（一次 `Ping` 记耗时）、`init_sub_blacklist`（拉黑名单写进进程级 `BlackList`）。在 `telegram::run` 里用 `BackgroundTaskManager` 托管，退出时 `cancel_all` |
+
+**仍未接**：
+
+| 缺口 | 现象 / 原因 |
+| --- | --- |
+| **`/demo` 示例图** | 只回 `demo1` 文案，无「生成示例图 / 配色站」按钮；原版 `demo_callback` 会造一批假数据渲染示例图（`demo.py:46-97`）。 |
+
+> `SelectOk`（`Api::SELECT_OK`）在原版里是**死代码**（`OKButton2` 按钮从未被创建，
+> `curd_callback` 的 else 分支直接弹「未知回调」）—— Rust 侧保持同样行为，不单独处理。
+
+### 4.4 未验证（需要真实环境）
+
+| 项 | 说明 |
+| --- | --- |
+| 真实 Telegram 消息往返 | 登录与更新循环已实跑（`--probe`）；完整「收到消息 → 执行 → 回复」需人工发消息（双跑同 token 会抢 updates）。 |
+| 真实 miaospeed 服务器帧 | 回环 fake server 已覆盖协议全流程；真实后端需部署环境（2026-10-09 曾用本地 4.7.4 联调，修了 FIX-001~003）。 |
+| ffmpeg 视频真实编码 | 本机无 ffmpeg；命令构造有单测，错误路径已测。 |
+| HTTP 代理拨号 | grammers 只支持 socks5（GAP-005）；MS 拨号工厂暂无 http 代理通道（GAP-007）。 |
+
+---
+
+## 5. 已知差异与缺口（详见 `docs/compat/known-issues.md`）
+
+- **GAP-004**：群组里「回复 bot 的消息」识别不了（grammers 0.10 的 `MessageReplyHeader`
+  只有 `reply_to_msg_id` / `reply_to_peer_id`，**没有 `from_id`**，已核对源码）。
+- **GAP-005 / GAP-007**：http 代理不支持（grammers 只支持 socks5；MS WS 拨号无代理通道）。
+- **GAP-006**：`TG_E` 自定义 emoji 未接到发送侧（解析已支持）。
+- **GAP-008/009/010**：ffmpeg 视频、真实 miaospeed 服务器、真实 Telegram 往返未验证。
+- **有意偏离（已批准，需知悉）**：
+  1. 版本号单一来源 = workspace `Cargo.toml`（弃用 `version.txt`/`patch.py` 双源）——AD-003。
+  2. 命令是纯函数（`fn(&MessageContext, &AppState) -> Vec<Action>`），零 I/O，可离线单测。
+  3. 配置是不可变快照（`Arc<KoiConfig>`）。
+  4. `NetworkMetrics.unsupported` 用独立字段记录「不支持」文案（原版改写数值字段）——AD-002。
+  5. `NetworkMetricResult.slaves` 保存 JSON 形态——AD-005。
+  6. 运维破坏性命令默认 dry-run + `--yes`——AD-004。
+  7. 绘图栅格非像素级一致（感知阈值；布局公式逐值精确）。
+  8. `reqwest` 代理是 client 级（原版 aiohttp 是 per-request）。
+  9. AD-001：命令值推断实现路径不同，输入集合相同（**待负责人确认**）。
+- **原版 bug 忠实复刻未修**：`cleaning_geo` CN 地区 Region 双 append、`TaskResult.endTime` 缺类型注解等。
+
+## 5.1 启动可观测性（2026-10-09 补）
+
+- 日志**同时**输出到控制台与 `logs/koipy_<时间戳>.log`（与原版 loguru 同名、每次启动一个新文件）。
+  **已知差异**：loguru 的 7 天轮换未复刻。
+- 启动成功会打印横幅（版本 / 数据目录 / 配置来源 / 日志路径 / 状态），一眼可判断是否就绪。
+- `app/src/main.rs` 在 **16 MB 栈的专用线程**上跑 runtime（Windows 主线程默认只有 1 MB，
+  深层 async 状态机曾导致 `thread 'main' has overflowed its stack`）。**新写的 async 入口不要退回 `#[tokio::main]`。**
+- **emoji 资源包按需下载**（对应原版 `Init.init_emoji`）：`resources/emoji`（约 30 MB）**不进 zip/tar.gz 产物**，
+  首次启动时由 `koipy_core::export::emoji::ensure_twemoji` 下 `twemoji v14.0.2` zip 解压到
+  `resources/emoji/twemoji`（条件 `image.emoji.enable` 且源是 `TwemojiLocalSource`）。
+  **Docker 镜像例外**：按负责人要求 emoji 仍完整打进镜像（`Dockerfile` 的 `COPY resources` 不动）。
+
+## 6. 工作约定（来自项目负责人，**必须遵守**）
+
+1. **不要自动 `git commit`。** 负责人会自己手改文件后再提交。改完停在工作区，说清改了什么。
+2. **不必完全照搬原版。** 可以做更优的设计 —— 但**做了优化要主动告知**。
+3. **汇报要优先展示"能跑起来的东西"。**
+4. **差分优先于猜测。** 先写契约测试、跑 Python oracle 拿期望，再写 Rust。**禁止凭 README 猜行为。**
+5. **许可证（SEC-02）先不做**。
+6. **测试如无必要不要跑速度测试**（下载/上传测速，浪费流量）：起本地后端默认加 `-nospeed`，
+   测项用 `ping`/`topo` 预设而非 `all`。
+7. 矩阵状态只允许 `TODO / DOING / BLOCKED / DONE / N/A(approved)`；只有证据齐全才能标 `DONE`。
+8. 提交/汇报时不要泄露真实 token、session、证书私钥；测试数据必须脱敏。
+
+---
+
+## 7. 建议的下一步
+
+1. **收尾性能基准轮**：删/忽略 `utils/tests/perf_bench.rs`，`cargo fmt --all` 修 CRLF，
+   恢复「fmt + clippy + test 全绿」；若要出图，补 `docs/perf/` 报告。
+2. **BASE-01**：生成 tracked 文件清单 + SHA-256 manifest（唯一遗留矩阵项）。
+3. **补齐 4.3 的接线缺口**（配置浏览页 / `/subinfo` / `?output=` / `/re` / `/leave` / `/demo`）。
+4. **实机验证**：`--probe` 自检 → 人工发消息跑通 `/start` `/checkslaves` `/test`（需要可用后端）。
+5. **SEC-02**：等负责人定许可证实现后再做，接上现有 license gate 桩。
+6. **CB-01**：移植 `bot/callbacks.py` 的 `onMessage/onPreSend/onResult` HTTP 钩子。
+7. **补 GAP-004/005/006**（grammers 上游能力或自定义实现）。
+
+---
+
+## 8. 常用命令速查
+
+```bash
+# 质量门（改完必跑；本机务必加 -j 2）
+cd E:\Project\koipy-rust
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace -j 2
+
+# 构建与运行
+cargo build --release
+./target/release/koipy.exe --check-config --config <cfg> --data-dir <dir>
+./target/release/koipy.exe --probe        --config <cfg> --data-dir <dir>   # 登录自检，不消费更新
+./target/release/koipy.exe                --config <cfg> --data-dir <dir>   # 正式启动
+
+# 本地打包 / 运维工具
+cargo run -p xtask -- release-pack
+cargo run -p xtask -- version show
+
+# 自动修 clippy / 格式（未初始化 git，必须加 --allow-no-vcs）
+cargo clippy --fix --workspace --all-targets --allow-dirty --allow-no-vcs && cargo fmt --all
+
+# 磁盘吃紧时（E 盘曾多次告急）
+rm -rf target/debug/incremental     # 纯增量缓存，可自动重建
+# 严重时：cargo clean（会全量重建，先问负责人）
+```
+
+---
+
+## 9. 文件地图
+
+```text
+koipy-rust/
+|-- HANDOFF.md                     ← 本文
+|-- MIGRATION_PLAN.md              权威迁移规范（矩阵）
+|-- README.md                      构建/运行/进度/设计改进
+|-- Cargo.toml                     workspace + 最小体积 release profile
+|-- rust-toolchain.toml            跟随 stable（不要钉版本号）
+|-- Dockerfile / .dockerignore     PKG-01
+|-- .github/workflows/release.yml  CI（4 平台产物 + Docker 多架构）
+|-- app/src/main.rs                CLI + 生命周期（日志、Web API、优雅退出接线）
+|-- bot/                           crate: koipy-bot
+|   `-- src/
+|       |-- telegram/{mod,ops,callback}.rs   grammers 接入、更新循环、Action 执行、callback
+|       |-- command/{mod,builtin}.rs + command/impls/{info,power,grant,langcmd,crud,rule,sub,task,born,guest,schemes}
+|       |-- filters/{actor,flood,gate,message}.rs  TG-02
+|       |-- query/{api,callback_uri,keyboard,selector,router,realtime,stopspeed}.rs  TG-04
+|       |-- queue/{mod,message,ws_message,handler}.rs + cron.rs   TG-05
+|       |-- miaospeed/…             MS-03（连接/请求/结果/进度/调度/task_builder/submit/publishing）
+|       |-- backend/{geo,merge}.rs  MS-04
+|       |-- webapi/{mod,auth,envelope}.rs  WEB-01/02
+|       |-- cache.rs / cache_invite.rs     任务会话、slave 请求、invite 缓存
+|       |-- background.rs / text_utils.rs  后台任务 / 文本助手
+|       |-- ops.rs                  OPS-01 日志/系统信息
+|       `-- state.rs                AppState（配置快照 + 语言包 + 目录 + cron hub）
+|-- utils/                         crate: koipy-core（**不允许依赖 Telegram 库**）
+|   |-- src/
+|   |   |-- config/{rename,model,loader,hooks}.rs
+|   |   |-- parser/{yaml_path,command}.rs
+|   |   |-- localization/{parser,pack,color,markdown}.rs
+|   |   |-- subconvet/{util,parsers,converter,producers,yaml_dump}.rs
+|   |   |-- cleaner/{clash,result,mod}.rs
+|   |   |-- safe/mod.rs + resolve.rs
+|   |   |-- collector/{sub,blacklist,download,netmetrics}.rs
+|   |   |-- types/{subinfo,ipcheck,items,cache}.rs
+|   |   |-- miaospeed/{types,signature,reverse,transport}.rs
+|   |   `-- export/{canvas,font,color,data,config,koi_draw,pro,emoji,anime,metrics_draw}.rs + logo/{…,miu}.rs
+|   `-- tests/                     差分测试（config/subconvet/cleaner/collector/miaospeed/export/age/markdown/result_cleaner）
+|-- xtask/                         运维工具（version/substore/miaospeed/release/claude-region/release-pack）
+|-- resources/                     已全量复制（字体/emoji/scripts/certs/image，md5 校验一致）
+|-- tests/oracle/*.py              Python 基线生成器
+|-- docs/{adr,compat,perf}/
+`-- .workbuddy-ai/{memory,tools,tmp}/  记忆、一次性脚本、基准中间数据（非交付物）
+```
+
+依赖方向固定：`app -> koipy-bot -> koipy-core`，`app -> koipy-core`。

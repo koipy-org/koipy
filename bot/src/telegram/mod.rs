@@ -1,0 +1,914 @@
+//! Telegram 接入层（grammers）。
+//!
+//! 职责边界：本模块只做「把 Telegram 的消息翻译成 [`MessageContext`]」和
+//! 「把 [`Action`] 发回 Telegram」，业务判断全在 [`crate::command`] 里。
+//! CallbackQuery 的执行编排在 [`callback`]，消息操作封装在 [`ops`]。
+
+use std::sync::Arc;
+
+use grammers_client::client::UpdatesConfiguration;
+use grammers_client::message::InputMessage;
+use grammers_client::sender::ConnectionParams;
+use grammers_client::session::storages::MemorySession;
+use grammers_client::session::types::{PeerId, PeerKind};
+use grammers_client::update::Update;
+use grammers_client::{Client, SenderPool};
+use tokio::task::JoinHandle;
+use tracing::{debug, error, info, warn};
+
+use koipy_core::config::BotCredentials;
+
+use crate::command::{self, Action, ChatKind, Decision, DispatchEnv, Format, IgnoreReason, MessageContext, Registry};
+use crate::error::{Error, Result};
+use crate::filters::{FloodLimiter, PermissiveGate};
+use crate::queue::MessageOps;
+use crate::state::AppState;
+
+pub mod callback;
+pub mod ops;
+
+/// 更新队列上限。bot 的突发流量比用户账号大，给一个明确上限避免无界增长。
+const UPDATE_QUEUE_LIMIT: usize = 1024;
+
+/// 刷新语言包到指定语言（对应原版 `refresh_lang` 的逐字段覆盖语义：
+/// 以内置 zh-CN 为基底，新语言包覆盖其上；缺失键保留旧值）。
+///
+/// 返回 `false` 表示语言码不在 `translation.resources` 或文件加载失败。
+pub(crate) fn refresh_language(state: &AppState, code: &str) -> bool {
+    use koipy_core::localization::LanguagePack;
+
+    let config = state.config();
+    let Some(relative) = config.translation.resources.get(code) else {
+        return false;
+    };
+    let base = state.resources_dir().or_else(|| state.data_dir()).unwrap_or_default();
+    let candidate = std::path::Path::new(relative);
+    let path = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        base.join(candidate)
+    };
+    match LanguagePack::from_yaml_file(&path) {
+        Ok(overlay) => {
+            let mut pack = crate::state::builtin_language();
+            pack.merge_over(&overlay);
+            state.replace_language(pack);
+            true
+        }
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "语言包刷新失败");
+            false
+        }
+    }
+}
+
+/// 从配置构造连接参数，主要是把 `bot.proxy` / `bot.ipv6` 接上。
+///
+/// grammers 只支持 `socks5://` 代理；原版还支持 http，这里遇到 http 会告警并直连。
+fn connection_params(config: &koipy_core::config::KoiConfig) -> ConnectionParams {
+    let mut params = ConnectionParams {
+        device_model: "koipy-rust".to_string(),
+        system_version: std::env::consts::OS.to_string(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        use_ipv6: config.bot.ipv6,
+        ..ConnectionParams::default()
+    };
+
+    if let Some(proxy) = config.bot.proxy.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        if proxy.starts_with("socks5://") {
+            params.proxy_url = Some(proxy.to_string());
+        } else {
+            warn!(proxy, "grammers 只支持 socks5:// 代理，已忽略该代理设置并尝试直连");
+        }
+    }
+    params
+}
+
+/// 只做一次登录自检：连接 + `bot_sign_in`，然后立刻退出。
+///
+/// **不消费任何更新**（不调用 `stream_updates`，因此不会触发 `updates.getDifference`），
+/// 所以不会和正在运行的实例抢消息。用于部署前的连通性验证。
+pub async fn probe(credentials: &BotCredentials, config: &koipy_core::config::KoiConfig) -> Result<ProbeReport> {
+    let session = Arc::new(MemorySession::default());
+    let pool = SenderPool::with_configuration(Arc::clone(&session), credentials.api_id, connection_params(config));
+    let SenderPool {
+        runner,
+        handle,
+        updates: _updates,
+    } = pool;
+    let runner_task: JoinHandle<()> = tokio::spawn(async move { runner.run().await });
+    let client = Client::new(handle);
+
+    let result = client.bot_sign_in(&credentials.bot_token, &credentials.api_hash).await;
+
+    let report = match result {
+        Ok(user) => Ok(ProbeReport {
+            id: user.id().bare_id().unwrap_or_default(),
+            username: user.username().map(str::to_string),
+            display_name: user.full_name(),
+        }),
+        Err(err) => Err(Error::SignIn(err.to_string())),
+    };
+
+    runner_task.abort();
+    report
+}
+
+/// 登录自检结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeReport {
+    pub id: i64,
+    pub username: Option<String>,
+    pub display_name: String,
+}
+
+/// 运行到 `shutdown` 完成。
+///
+/// 生命周期是显式的：没有原版那种 import 期副作用，
+/// 连接、登录、更新循环、退出都在一个函数里可见。
+pub async fn run(
+    state: Arc<AppState>,
+    registry: Registry,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    let credentials = BotCredentials::from_config(&state.config().bot)?;
+    info!(
+        api_id = credentials.api_id,
+        token = %credentials.redacted_token(),
+        "正在连接 Telegram"
+    );
+
+    let session = Arc::new(MemorySession::default());
+    let pool = SenderPool::with_configuration(
+        Arc::clone(&session),
+        credentials.api_id,
+        connection_params(&state.config()),
+    );
+    let SenderPool {
+        runner,
+        handle,
+        updates,
+    } = pool;
+
+    let runner_task: JoinHandle<()> = tokio::spawn(async move { runner.run().await });
+    let client = Client::new(handle);
+
+    let me = match client.bot_sign_in(&credentials.bot_token, &credentials.api_hash).await {
+        Ok(user) => user,
+        Err(err) => {
+            runner_task.abort();
+            return Err(Error::SignIn(err.to_string()));
+        }
+    };
+
+    let bot_id = me.id().bare_id().unwrap_or_default();
+    let username = me.username().map(str::to_string).unwrap_or_else(|| me.full_name());
+    info!(bot_id, username = %username, "登录成功");
+
+    // 任务执行器（MS-03/04）：`/test` `/speed` 等指令经它真实执行。
+    let connection_registry = std::sync::Arc::new(crate::miaospeed::ConnectionRegistry::new());
+    crate::miaospeed::executor::install_task_executor(&state, std::sync::Arc::clone(&connection_registry));
+
+    // 三个启动期后台任务（对应原版 `init_bot.py::main` 里的 `BACKGROUND_TASKS.create(...)`）：
+    // 同步自定义指令到 TG、记录一次连接延迟、拉取订阅黑名单。都是一次性任务。
+    let background = crate::background::BackgroundTaskManager::new();
+    {
+        let job_client = client.clone();
+        let job_config = state.config();
+        let job_lang = state.language();
+        background.create(Some("sync-bot-commands"), async move {
+            crate::background_tasks::sync_bot_commands(&job_client, &job_config, &job_lang).await;
+        });
+    }
+    {
+        let job_client = client.clone();
+        background.create(Some("report-connection-latency"), async move {
+            crate::background_tasks::log_latency(&job_client).await;
+        });
+    }
+    {
+        let job_config = state.config();
+        let job_lang = state.language();
+        background.create(Some("init-sub-blacklist"), async move {
+            crate::background_tasks::init_sub_blacklist(&job_config, &job_lang).await;
+        });
+    }
+
+    // cron 循环（TG-05 消息生命周期：自动删除/编辑/实时进度）。
+    // ops 实例同时被更新循环用来登记 chat → PeerRef（缓存共享）。
+    let tg_ops = ops::TelegramOps::new(client.clone(), resolve_parse_mode(&state.config()));
+    ops::spawn_cron_loop(tg_ops.clone(), Arc::clone(&state));
+
+    // 过滤器链状态：私聊限流（原版 LAST_MSG_TIME）+ 可插拔 license gate。
+    let mut flood_limiter = FloodLimiter::new();
+    let license_gate = PermissiveGate::new();
+
+    let mut stream = client
+        .stream_updates(
+            updates,
+            UpdatesConfiguration {
+                catch_up: false,
+                update_queue_limit: Some(UPDATE_QUEUE_LIMIT),
+            },
+        )
+        .await
+        .map_err(|e| Error::UpdateStream(e.to_string()))?;
+
+    tokio::pin!(shutdown);
+    let result = loop {
+        tokio::select! {
+            () = &mut shutdown => {
+                info!("收到退出信号，正在停止更新循环");
+                break Ok(());
+            }
+                    update = stream.next() => {
+                match update {
+                    Ok(update) => {
+                        match handle_update(
+                            &client,
+                            &tg_ops,
+                            &state,
+                            &registry,
+                            &username,
+                            &mut flood_limiter,
+                            &license_gate,
+                            update,
+                        )
+                        .await
+                        {
+                            Ok(true) => {
+                                info!("收到进程退出指令，正在停止更新循环");
+                                break Ok(());
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                error!(error = %err, "处理更新失败");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "更新流读取失败，继续等待下一条");
+                    }
+                }
+            }
+        }
+    };
+
+    runner_task.abort();
+    background.cancel_all().await;
+    result
+}
+
+/// 处理一条更新。返回 `Ok(true)` 表示指令要求退出进程（`/killme` `/restart`）。
+#[allow(clippy::too_many_arguments)]
+async fn handle_update(
+    client: &Client,
+    tg_ops: &ops::TelegramOps,
+    state: &Arc<AppState>,
+    registry: &Registry,
+    bot_username: &str,
+    flood_limiter: &mut FloodLimiter,
+    license_gate: &PermissiveGate,
+    update: Update,
+) -> Result<bool> {
+    match update {
+        Update::NewMessage(message) => {
+            if message.outgoing() {
+                return Ok(false);
+            }
+            // 登记 chat → PeerRef，供 cron 的编辑/删除按 chat_id 使用。
+            tg_ops.learn_peer(&message).await;
+            let mut context = context_from_message(&message);
+
+            let config = state.config();
+            // 原版全局 `app.parse_mode`（默认 MARKDOWN）：所有回复都按它解析。
+            let parse_mode = resolve_parse_mode(&config);
+
+            // born（对应原版 `loader.py` 中 group=-100 的 `waiting_born`，先于一切其它
+            // handler）：admin 为空时，首条私聊消息的发送者被写为管理员并重启进程。
+            if context.chat_kind == ChatKind::Private && crate::command::impls::born::born_armed(&config) {
+                let mut shutdown = false;
+                for action in crate::command::impls::born::born(&context, state) {
+                    match action {
+                        Action::Shutdown { text, restart: _ } => {
+                            if let Some((text, format)) = text {
+                                send_reply(client, &message, text, format, parse_mode).await?;
+                            }
+                            shutdown = true;
+                        }
+                        reply => send_action(tg_ops, state, client, &message, reply).await?,
+                    }
+                }
+                if shutdown {
+                    return Ok(true);
+                }
+            }
+
+            // 「等待用户输入」的通道（对应原版 `receiver`）：配置浏览的「修改配置」
+            // 发出提示后，该会话的下一条消息直接投递给它，不再按指令处理。
+            if state.deliver_pending_input(context.chat_id, context.text.clone()) {
+                debug!(chat_id = context.chat_id, "消息已投递给等待中的输入通道");
+                return Ok(false);
+            }
+
+            let language = state.language();
+            let env = DispatchEnv {
+                bot_username,
+                config: &config,
+                language: &language,
+                license_gate,
+            };
+
+            match command::decide(&context, &env, registry, flood_limiter) {
+                Decision::Handle(invocation) => {
+                    debug!(
+                        command = %invocation.name,
+                        chat_id = context.chat_id,
+                        "命中指令"
+                    );
+                    let Some(handler) = registry.get(&invocation.name) else {
+                        return Ok(false);
+                    };
+                    // 回复消息 URL 兜底（原版 `task.py::process` 的 `guess_text(message)`）：
+                    // 任务类指令且没有位置参数时，取被回复消息的文本作为订阅地址来源。
+                    if needs_reply_text(&invocation.name)
+                        && invocation.args.is_empty()
+                        && context.reply_to_message_id.is_some()
+                    {
+                        context.reply_text = fetch_reply_text(&message).await;
+                    }
+                    let mut shutdown = false;
+                    for action in handler(&context, state) {
+                        match action {
+                            Action::Shutdown { text, restart: _ } => {
+                                if let Some((text, format)) = text {
+                                    send_reply(client, &message, text, format, parse_mode).await?;
+                                }
+                                shutdown = true;
+                            }
+                            reply => send_action(tg_ops, state, client, &message, reply).await?,
+                        }
+                    }
+                    return Ok(shutdown);
+                }
+                Decision::Deny { reason, reply } => {
+                    debug!(?reason, chat_id = context.chat_id, "过滤器拒绝");
+                    // 原版这条提示 10 秒后自动删除（message_delete_queue）。
+                    send_action(tg_ops, state, client, &message, Action::ephemeral(reply, 10)).await?;
+                }
+                Decision::Ignore(reason) => {
+                    // `miaospeed://` 深链（对应原版 `loader.py` group=Admin 的 `parse_scheme`）。
+                    // 该消息不是 `/指令`（`decide` 报 NotACommand），只有管理员可用。
+                    if matches!(reason, IgnoreReason::NotACommand)
+                        && crate::command::impls::schemes::is_scheme_message(&context.text)
+                        && crate::filters::is_admin_actor(
+                            &config.admin,
+                            context.sender_id.unwrap_or(-1),
+                            context.sender_username.as_deref(),
+                        )
+                    {
+                        for action in crate::command::impls::schemes::parse_scheme(&context, state) {
+                            send_action(tg_ops, state, client, &message, action).await?;
+                        }
+                        return Ok(false);
+                    }
+                    if !matches!(reason, IgnoreReason::NotACommand | IgnoreReason::FloodLimited) {
+                        debug!(?reason, chat_id = context.chat_id, "忽略消息");
+                    }
+                }
+            }
+        }
+        Update::CallbackQuery(query) => {
+            // callback 执行 + 应答（避免客户端转圈）都在 callback 模块完成。
+            callback::handle_callback(client, state, query).await?;
+        }
+        other => {
+            debug!(kind = ?std::mem::discriminant(&other), "未处理的更新类型");
+        }
+    }
+    Ok(false)
+}
+
+/// 由 grammers 消息构造 [`MessageContext`]（更新循环与任务 job 共用）。
+fn context_from_message(message: &grammers_client::message::Message) -> MessageContext {
+    let chat_kind = match message.peer_id().kind() {
+        PeerKind::User => ChatKind::Private,
+        PeerKind::Chat => ChatKind::Group,
+        PeerKind::Channel => ChatKind::Channel,
+    };
+    MessageContext {
+        chat_id: message.peer_id().bot_api_dialog_id_unchecked(),
+        sender_id: message.sender_id().and_then(|id: PeerId| id.bare_id()),
+        // grammers 离线拿不到 sender 的 username（需要 peer 缓存/网络请求），
+        // 暂传 None；按 ID 的授权不受影响，按用户名的授权暂不生效。
+        sender_username: None,
+        message_id: message.id(),
+        text: message.text().to_string(),
+        chat_kind,
+        reply_to_message_id: message.reply_to_message_id(),
+        // TODO: 回复授权（/grant <reply>）需要被回复消息的发送者；
+        //       grammers 0.10 离线拿不到 reply header 的 from_id，暂传 None。
+        reply_to_sender_id: None,
+        // TODO: 群组里「回复 bot 的消息」判定需要读取 reply header 的 from_id，
+        //       当前 grammers 0.10 未暴露该字段；暂时只支持 /cmd@bot 形式。
+        replies_to_bot: false,
+        // 被回复消息的文本：默认不预取（`get_reply` 是一次 RPC），
+        // 只在任务类指令缺位置参数时按需填充（见 `handle_update`）。
+        reply_text: None,
+    }
+}
+
+/// 是否任务类指令（原版 `TASK_HANDLER_BUILD_IN_LIST`）。
+fn is_task_handler(name: &str) -> bool {
+    crate::command::impls::TASK_HANDLERS.contains(&name)
+}
+
+/// 需要「被回复消息文本」兜底的指令：任务类 + `/re`
+/// （原版 `repeat.py` 同样直接读 `message.reply_to_message`）。
+fn needs_reply_text(name: &str) -> bool {
+    is_task_handler(name) || name == "re"
+}
+
+/// 取被回复消息的文本（对应原版 `guess_text` 的 `msg.reply_to_message.text` 分支）。
+///
+/// grammers 不会像 pyrogram 那样预填 `reply_to_message`，需要显式 `get_reply()`
+/// 发一次 RPC；因此只在确实需要（任务类指令且无位置参数）时调用。
+async fn fetch_reply_text(message: &grammers_client::message::Message) -> Option<String> {
+    match message.get_reply().await {
+        Ok(Some(reply)) => {
+            let text = reply.text().to_string();
+            if text.is_empty() { None } else { Some(text) }
+        }
+        Ok(None) => None,
+        Err(err) => {
+            debug!(error = %err, "读取被回复消息失败");
+            None
+        }
+    }
+}
+
+/// 对应 pyrogram `enums.ParseMode`（`AutoName`，成员值 = 成员名）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseMode {
+    /// Markdown + HTML 混合（原版 `ParseMode.DEFAULT`）。
+    Default,
+    /// 仅 Markdown（**koipy 的默认**，`strict=True`）。
+    Markdown,
+    /// 仅 HTML。
+    Html,
+    /// 不解析。
+    Disabled,
+}
+
+/// 对应 `Init.init_parse_mode()`：默认 `MARKDOWN`；`CONFIG.bot.parseMode` 命中枚举名时覆盖，
+/// 否则回落 `ParseMode.DEFAULT`（原版 `getattr(ParseMode, value, ParseMode.DEFAULT)`）。
+pub fn resolve_parse_mode(config: &koipy_core::config::KoiConfig) -> ParseMode {
+    let raw = config.bot.parseMode.as_deref().unwrap_or("");
+    if raw.is_empty() {
+        return ParseMode::Markdown;
+    }
+    match raw {
+        "DEFAULT" => ParseMode::Default,
+        "MARKDOWN" => ParseMode::Markdown,
+        "HTML" => ParseMode::Html,
+        "DISABLED" => ParseMode::Disabled,
+        _ => ParseMode::Default,
+    }
+}
+
+/// 中性实体 → grammers 的 `tl::enums::MessageEntity`。
+fn to_tl_entities(entities: &[koipy_core::localization::TextEntity]) -> Vec<grammers_client::tl::enums::MessageEntity> {
+    use grammers_client::tl;
+    use koipy_core::localization::EntityKind;
+
+    entities
+        .iter()
+        .map(|entity| {
+            let offset = entity.offset as i32;
+            let length = entity.length as i32;
+            match &entity.kind {
+                EntityKind::Bold => tl::types::MessageEntityBold { offset, length }.into(),
+                EntityKind::Italic => tl::types::MessageEntityItalic { offset, length }.into(),
+                EntityKind::Underline => tl::types::MessageEntityUnderline { offset, length }.into(),
+                EntityKind::Strike => tl::types::MessageEntityStrike { offset, length }.into(),
+                EntityKind::Spoiler => tl::types::MessageEntitySpoiler { offset, length }.into(),
+                EntityKind::Code => tl::types::MessageEntityCode { offset, length }.into(),
+                EntityKind::Pre { language } => tl::types::MessageEntityPre {
+                    offset,
+                    length,
+                    language: language.clone(),
+                }
+                .into(),
+                EntityKind::Blockquote { collapsed } => tl::types::MessageEntityBlockquote {
+                    collapsed: *collapsed,
+                    offset,
+                    length,
+                }
+                .into(),
+                EntityKind::TextUrl { url } => tl::types::MessageEntityTextUrl {
+                    offset,
+                    length,
+                    url: url.clone(),
+                }
+                .into(),
+                EntityKind::MentionName { user_id } => tl::types::MessageEntityMentionName {
+                    offset,
+                    length,
+                    user_id: *user_id,
+                }
+                .into(),
+            }
+        })
+        .collect()
+}
+
+/// 按解析模式把纯文本转成「文本 + 实体」（对应原版 `Parser.parse(text, app.parse_mode)`）。
+///
+/// **发消息和编辑消息、以及图片/文件的 caption 都要走这里** —— 原版 `app.parse_mode`
+/// 是全局的，`edit_text` / caption 同样会被解析（进度条里的 `` `N` ``、`` [`==`] ``
+/// 就是靠这一步变成等宽的）。
+pub(crate) fn parse_plain(text: &str, mode: ParseMode) -> (String, Vec<grammers_client::tl::enums::MessageEntity>) {
+    match mode {
+        ParseMode::Disabled => (text.trim().to_string(), Vec::new()),
+        // HTML 模式交给 grammers 自带的 HTML 解析器（与 pyrogram 的 HTML 解析器实现不同，
+        // 但语义一致；koipy 默认不用这个模式）。
+        ParseMode::Html => grammers_client::parsers::parse_html_message(text.trim()),
+        ParseMode::Markdown | ParseMode::Default => {
+            let strict = mode == ParseMode::Markdown;
+            let (plain, entities) = koipy_core::localization::parse_markdown(text, strict);
+            (plain, to_tl_entities(&entities))
+        }
+    }
+}
+
+/// 按解析模式构造 `InputMessage`。
+///
+/// `Format::Plain` 是「没显式指定格式」的默认路径 —— 原版全局 `app.parse_mode` 就作用在这里。
+fn build_input(text: &str, format: Format, mode: ParseMode) -> InputMessage {
+    match format {
+        Format::Html => InputMessage::new().html(text),
+        Format::Markdown => InputMessage::new().markdown(text),
+        Format::Plain => {
+            let (plain, entities) = parse_plain(text, mode);
+            InputMessage::new().text(plain).fmt_entities(entities)
+        }
+    }
+}
+
+async fn send_action(
+    tg_ops: &ops::TelegramOps,
+    state: &Arc<AppState>,
+    client: &Client,
+    message: &grammers_client::message::Message,
+    action: Action,
+) -> Result<()> {
+    let mode = resolve_parse_mode(&state.config());
+    match action {
+        // Shutdown 不会走到这里（handle_update 单独处理），防御性忽略。
+        Action::Shutdown { .. } => Ok(()),
+        // 退出群组/频道（`/leave`）：grammers `delete_dialog` 内部按 peer 类型
+        // 走 `channels.LeaveChannel` / `messages.DeleteChatUser`。
+        Action::LeaveChat { chat_id } => tg_ops.leave_chat(chat_id).await,
+        Action::Reply { text, format } => send_reply(client, message, text, format, mode).await,
+        Action::ReplyKeyboard { text, format, buttons } => {
+            send_reply_with_markup(client, message, &text, format, Some(&buttons), mode).await?;
+            Ok(())
+        }
+        Action::ReplyEphemeral {
+            text,
+            format,
+            delete_after_secs,
+        } => {
+            let sent = send_reply_with_markup(client, message, &text, format, None, mode).await?;
+            state.cron_hub().delete_queue.put(
+                sent.peer_id().bot_api_dialog_id_unchecked(),
+                sent.id(),
+                delete_after_secs,
+                false,
+            );
+            Ok(())
+        }
+        Action::SubmitTask { command, args, options } => {
+            // 原版流程：先回执（拿到 bot 自己那条消息），再异步执行并编辑它。
+            let sent = send_reply_with_markup(client, message, "⏳任务已提交", Format::Plain, None, mode).await?;
+            let ctx = context_from_message(message);
+            let chat_id = message.peer_id().bot_api_dialog_id_unchecked();
+            let job_state = std::sync::Arc::clone(state);
+            let job_client = client.clone();
+            tokio::spawn(async move {
+                crate::miaospeed::job::run_task_job(
+                    job_client,
+                    job_state,
+                    ctx,
+                    chat_id,
+                    sent.id(),
+                    command,
+                    args,
+                    options,
+                )
+                .await;
+            });
+            Ok(())
+        }
+        Action::SubmitPreparedTask { request } => {
+            // 对应原版 `submit_chat`：先发回执（含实时/停止键盘），再异步执行。
+            let lang = state.language();
+            let text = crate::query::submission_text(&lang, &request);
+            let buttons = crate::query::submission_keyboard(&lang, &request);
+            let input = build_input(&text, Format::Plain, mode).reply_markup(ops::markup_from_buttons(&buttons));
+            let sent = message.reply(input).await.map_err(Error::from)?;
+            let chat_id = message.peer_id().bot_api_dialog_id_unchecked();
+            let job_state = std::sync::Arc::clone(state);
+            let job_client = client.clone();
+            let request = *request;
+            tokio::spawn(async move {
+                crate::telegram::run_selected_task_job(job_client, job_state, chat_id, sent.id(), request).await;
+            });
+            Ok(())
+        }
+        Action::SendImage {
+            data,
+            name,
+            caption,
+            delete_after_secs,
+        } => {
+            let chat_id = message.peer_id().bot_api_dialog_id_unchecked();
+            let uploaded = client
+                .upload_stream(&mut data.as_slice(), data.len(), name)
+                .await
+                .map_err(|e| Error::SignIn(format!("图片上传失败: {e}")))?;
+            let mut input = grammers_client::message::InputMessage::new();
+            if let Some(caption) = &caption {
+                // 图片 caption 同样按 `app.parse_mode` 解析。
+                let (plain, entities) = parse_plain(caption, mode);
+                input = input.text(plain).fmt_entities(entities);
+            }
+            let sent = message.respond(input.photo(uploaded)).await.map_err(Error::from)?;
+            if let Some(secs) = delete_after_secs {
+                state.cron_hub().delete_queue.put(chat_id, sent.id(), secs, false);
+            }
+            Ok(())
+        }
+        Action::SendDocument {
+            source,
+            caption,
+            delete_after_secs,
+        } => {
+            // /log 以 document 发送；发送完成登记自动删除。
+            let chat_id = message.peer_id().bot_api_dialog_id_unchecked();
+            let sent = ops::TelegramOps::new(client.clone(), resolve_parse_mode(&state.config()))
+                .send_document(chat_id, &source, caption.as_deref())
+                .await?;
+            if let Some(secs) = delete_after_secs {
+                state.cron_hub().delete_queue.put(chat_id, sent.1, secs, false);
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn send_reply(
+    client: &Client,
+    message: &grammers_client::message::Message,
+    text: String,
+    format: Format,
+    mode: ParseMode,
+) -> Result<()> {
+    send_reply_with_markup(client, message, &text, format, None, mode)
+        .await
+        .map(drop)
+}
+
+async fn send_reply_with_markup(
+    _client: &Client,
+    message: &grammers_client::message::Message,
+    text: &str,
+    format: Format,
+    buttons: Option<&[Vec<crate::query::InlineButton>]>,
+    mode: ParseMode,
+) -> Result<grammers_client::message::Message> {
+    let mut input = build_input(text, format, mode);
+    if let Some(buttons) = buttons {
+        input = input.reply_markup(ops::markup_from_buttons(buttons));
+    }
+    // ⚠️ 必须是 `reply`（真正回复用户那条消息），不能退回 `respond`。
+    //
+    // 原版用 `message.reply(...)` 发送所有选择器/回执，于是 `call.message.reply_to_message`
+    // 就是**用户那条消息**；callback 层用 `gen_key(call.message.reply_to_message)` 反查
+    // `ACCEPT_CACHE`，键 = `{chat_id}:{用户消息 id}` —— 与 `task_stub` 写入时用的
+    // `gen_key(message)` 一致。
+    //
+    // 而 grammers 的 `respond()` 是「发到同一个会话、**不回复**」（源码注释明确写了
+    // without directly replying to it），消息上不会有 `reply_to`，callback 只能退化用
+    // 按钮消息自身的 id 组键 → 与写入键不一致 → `cache_not_found`，按钮点了没反应。
+    message.reply(input).await.map_err(Error::from)
+}
+
+/// 执行一个**已由选择器构造好**的任务请求（对应原版 `submit.py::_run_chat_task`）。
+///
+/// 与 [`crate::miaospeed::job::run_task_job`] 的区别：后者从 `command/args/options`
+/// 经 `TaskExecutor::plan` 重新构造请求；这里直接吃选择器最终确定的
+/// [`TaskRequest`]（含用户勾选的测项、后端、排序），不再重规划。
+///
+/// 流程与 job 一致：拉订阅 → Clash 清洗 → prepare（过滤/上限/DNS/任务名）→
+/// 执行 → 出图（失败退化文本）→ 回传到 `bot_msg_id`。
+pub(crate) async fn run_selected_task_job(
+    client: Client,
+    state: Arc<AppState>,
+    chat_id: i64,
+    bot_msg_id: i32,
+    mut request: crate::miaospeed::task_types::TaskRequest,
+) {
+    let mut tg = ops::TelegramOps::new(client, resolve_parse_mode(&state.config()));
+    let Some(executor) = state.task_executor() else {
+        edit_task_message(&mut tg, chat_id, bot_msg_id, "❌任务执行链路尚未接入").await;
+        return;
+    };
+
+    // 任务会话登记（对应原版 `submit.py::_create_chat_context` + `track`）：
+    // 回执消息坐标 → task_id，供「停止测速」回调反查连接键。守卫析构即注销。
+    request.task.botMsgID = Some(bot_msg_id as i64);
+    request.task.botMsgChatID = Some(chat_id);
+    let _session_guard = crate::cache::register_task_session(&request.task.taskID, chat_id, bot_msg_id as i64);
+
+    let config = state.config();
+    let lang = state.language();
+
+    let mut cleaner = match crate::miaospeed::job::load_cleaner(&config, &request.task.url).await {
+        Ok(cleaner) => cleaner,
+        Err(err) => {
+            edit_task_message(&mut tg, chat_id, bot_msg_id, &format!("❌订阅获取失败：{err}")).await;
+            return;
+        }
+    };
+    let is_invite = request
+        .task
+        .addons
+        .get("is_invite")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let submission = crate::miaospeed::submit::TaskSubmissionService::new(&config, &lang);
+    if let Some(err) = submission.prepare_for_execution(&mut request, &mut cleaner, is_invite) {
+        edit_task_message(&mut tg, chat_id, bot_msg_id, &err).await;
+        return;
+    }
+    let invoker = request.task.creator.map(|id| id.to_string()).unwrap_or_default();
+    // 对应 `submit.py:184`：把准备就绪的请求按 creator 缓存，供 `/re` 复用。
+    if let Some(creator) = request.task.creator {
+        crate::cache::store_slave_request(creator, &request);
+    }
+    let result = match executor.execute(&mut request, koipy_core::VERSION, &invoker).await {
+        Ok(result) => result,
+        Err(err) => {
+            tracing::warn!(error = %err, "任务执行失败");
+            edit_task_message(&mut tg, chat_id, bot_msg_id, &format!("❌任务执行失败：{err}")).await;
+            return;
+        }
+    };
+
+    crate::miaospeed::job::publish_result(&mut tg, &state, &request, &result, chat_id, bot_msg_id).await;
+    // 原版 `send_photo_queued`：产物入队后立即删回执；群组里连用户那条指令一起删。
+    delete_task_messages(&mut tg, chat_id, bot_msg_id, request.task.messageID).await;
+}
+
+/// 对应原版 `check.send_photo_queued` 的收尾：
+/// 立即删除回执消息；**非私聊**时连用户那条指令消息一起删（`private_filter` 反向）。
+///
+/// 回执一删，编辑队列里残留的进度文本会在下一轮 `cron_edit_message` 里因
+/// `message_date` 取不到而丢弃 —— 不会再出现「测完了又编辑回进度条」。
+pub(crate) async fn delete_task_messages(
+    ops: &mut ops::TelegramOps,
+    chat_id: i64,
+    bot_msg_id: i32,
+    user_msg_id: Option<i64>,
+) {
+    let _ = ops.delete_message(chat_id, bot_msg_id, true).await;
+    let is_private = matches!(
+        grammers_client::session::types::PeerId::from_bot_api_dialog_id(chat_id).map(|p| p.kind()),
+        Some(grammers_client::session::types::PeerKind::User)
+    );
+    if !is_private && let Some(user_msg_id) = user_msg_id {
+        let _ = ops.delete_message(chat_id, user_msg_id as i32, true).await;
+    }
+}
+
+async fn edit_task_message(ops: &mut ops::TelegramOps, chat_id: i64, msg_id: i32, text: &str) {
+    if let Err(err) = ops.edit_message_text(chat_id, msg_id, text, None).await {
+        tracing::warn!(error = %err, "编辑任务消息失败");
+    }
+}
+
+#[cfg(test)]
+mod parse_mode_tests {
+    #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use koipy_core::config::KoiConfig;
+
+    /// 原版 `Init.init_parse_mode()`：默认 `MARKDOWN`。
+    #[test]
+    fn parse_mode_defaults_to_markdown() {
+        assert_eq!(resolve_parse_mode(&KoiConfig::default()), ParseMode::Markdown);
+    }
+
+    /// `getattr(ParseMode, value, ParseMode.DEFAULT)`：只认枚举名（大写），否则回落 DEFAULT。
+    #[test]
+    fn parse_mode_honours_enum_names_and_falls_back() {
+        let mut config = KoiConfig::default();
+        for (raw, expected) in [
+            ("MARKDOWN", ParseMode::Markdown),
+            ("HTML", ParseMode::Html),
+            ("DISABLED", ParseMode::Disabled),
+            ("DEFAULT", ParseMode::Default),
+            // 小写不是枚举名 → AttributeError → ParseMode.DEFAULT
+            ("html", ParseMode::Default),
+            ("nonsense", ParseMode::Default),
+            // 空串为假值 → 不覆盖默认
+            ("", ParseMode::Markdown),
+        ] {
+            config.bot.parseMode = Some(raw.to_string());
+            assert_eq!(resolve_parse_mode(&config), expected, "parseMode={raw:?}");
+        }
+    }
+
+    /// 中性实体转 grammers TL 实体时偏移量原样保留（UTF-16 口径）。
+    #[test]
+    fn entities_convert_to_tl_with_offsets() {
+        let (text, entities) = koipy_core::localization::parse_markdown("**粗体** 后面", true);
+        assert_eq!(text, "粗体 后面");
+        let converted = to_tl_entities(&entities);
+        assert_eq!(converted.len(), 1);
+        match &converted[0] {
+            grammers_client::tl::enums::MessageEntity::Bold(bold) => {
+                assert_eq!(bold.offset, 0);
+                assert_eq!(bold.length, 2);
+            }
+            other => panic!("应为 Bold，实际 {other:?}"),
+        }
+    }
+
+    /// 引用块（`**>`…`||`）转成 `Blockquote{collapsed:true}`。    ///
+    /// 注意 `||` 必须落在**后续行**：同一行里 `**>` 分支会 `continue`，
+    /// 不会再检查行尾的 `||`（原版行为）。
+    #[test]
+    fn blockquote_converts_to_collapsed_tl_entity() {
+        let (_text, entities) = koipy_core::localization::parse_markdown("**>第一行\n第二行||", true);
+        let converted = to_tl_entities(&entities);
+        match converted.first() {
+            Some(grammers_client::tl::enums::MessageEntity::Blockquote(quote)) => {
+                assert!(quote.collapsed, "`**>` 应转成可展开引用块");
+            }
+            other => panic!("应为 Blockquote，实际 {other:?}"),
+        }
+    }
+
+    /// 进度条文案里的反引号要变成**等宽**（Code）—— 编辑消息同样走解析。
+    #[test]
+    fn progress_backticks_become_code_entities() {
+        use grammers_client::tl::enums::MessageEntity;
+
+        let (text, entities) = parse_plain("🎉队列中的任务数量为: `3`", ParseMode::Markdown);
+        assert_eq!(text, "🎉队列中的任务数量为: 3");
+        match entities.first() {
+            Some(MessageEntity::Code(code)) => {
+                assert_eq!(code.length, 1);
+                assert_eq!(code.offset, 13, "🎉 占 2 个 UTF-16 码元");
+            }
+            other => panic!("应为 Code，实际 {other:?}"),
+        }
+
+        // 进度条本体 `[`====`]`
+        let (bar_text, bar_entities) = parse_plain("[`====`]", ParseMode::Markdown);
+        assert_eq!(bar_text, "[====]");
+        assert!(
+            matches!(bar_entities.first(), Some(MessageEntity::Code(_))),
+            "进度条应成等宽"
+        );
+    }
+
+    /// `ParseMode.DISABLED` 不解析，但照样 strip。
+    #[test]
+    fn disabled_mode_keeps_backticks() {
+        let (text, entities) = parse_plain("  `x`  ", ParseMode::Disabled);
+        assert_eq!(text, "`x`");
+        assert!(entities.is_empty());
+    }
+
+    /// 回执页（`submission_text`）里的进度条是 `` [`  `] `` 形式，
+    /// 必须能解析成等宽 —— 这条路径走的是 `callback.rs::parsed_input`。
+    #[test]
+    fn submission_text_progress_bar_parses_to_code() {
+        use grammers_client::tl::enums::MessageEntity;
+
+        let pack = crate::state::builtin_language();
+        let request = crate::miaospeed::task_types::TaskRequest::default();
+        let text = crate::query::submission_text(&pack, &request);
+        assert!(text.contains('`'), "回执页应带反引号进度条，实际: {text}");
+
+        let (_plain, entities) = parse_plain(&text, ParseMode::Markdown);
+        assert!(
+            entities.iter().any(|e| matches!(e, MessageEntity::Code(_))),
+            "回执页进度条应解析成 Code 实体"
+        );
+    }
+}

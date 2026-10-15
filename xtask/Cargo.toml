@@ -1,0 +1,27 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "koipy build/ops tooling (replaces utils/tools/*.py)."
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+# 阻塞式 HTTP 足够（维护者 CLI 工具），socks 来自 workspace；multipart 用于 Telegram 上传。
+reqwest = { workspace = true, features = ["blocking", "json", "multipart"] }
+# bun 安装包是 zip。
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
+# Claude 支持区域页面的 HTML 解析。
+scraper = "0.27"
+
+[lints]
+workspace = true

@@ -1,0 +1,51 @@
+[package]
+name = "koipy-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "koipy domain layer: config, subscription conversion, miaospeed protocol, rendering."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+indexmap.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+futures-util.workspace = true
+regex.workspace = true
+base64.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+rsa.workspace = true
+rand.workspace = true
+x25519-dalek.workspace = true
+chacha20poly1305.workspace = true
+hkdf.workspace = true
+aes.workspace = true
+cbc.workspace = true
+percent-encoding.workspace = true
+url.workspace = true
+chrono.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+ab_glyph = "0.2"
+color_quant = "1.1"
+reqwest.workspace = true
+zip.workspace = true
+tokio-tungstenite.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rustls-native-certs.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "fs", "net", "io-util", "macros"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+age = { version = "0.11", default-features = false, features = ["armor"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,7 @@
+[toolchain]
+# 已验证版本：rustc/cargo 1.93.1 (01f6ddf75 2026-02-11)。
+# 本机只装了 stable/nightly 两个通道，钉具体版本号会触发 rustup 下载；
+# 因此跟随 stable，并把已验证版本记录在这里与 CI 中。
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
