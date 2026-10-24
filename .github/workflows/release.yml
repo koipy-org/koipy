@@ -30,22 +30,23 @@ jobs:
           echo "KOIPY_TAG=v${VER}"
 
   build:
-    needs: version
+    needs: [version, create-release]
     strategy:
       fail-fast: false
       matrix:
         include:
-          # 原版用 ubuntu-22.04 / ubuntu-22.04-arm 原生 runner，这里同样用原生 arm64
-          # runner 而不是 QEMU 交叉编译，编译更快且与运行镜像同为 glibc。
+          # Linux 产物统一走 musl 目标做完全静态链接，不再绑定宿主 glibc 版本。
+          # 仍在原生 runner 上编译：ubuntu-24.04-arm 本身就是 aarch64 宿主，
+          # 装 musl-tools 后 musl-gcc 即本机架构，无需 QEMU 或交叉工具链。
           - os: ubuntu-24.04
             platform: linux
             arch: amd64
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
             archive: tar.gz
           - os: ubuntu-24.04-arm
             platform: linux
             arch: arm64
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
             archive: tar.gz
           # 原版只有 windows-amd64（无 windows-arm64 / darwin 在本工作流范围外），保持一致。
           - os: windows-2022
@@ -60,6 +61,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      # musl 目标的 Rust 侧由 rustc 自带的 self-contained 链接器处理，无需指定 linker；
+      # 但依赖树里的 aws-lc-sys（rustls 默认 crypto provider）含 C 代码，要用 musl-gcc
+      # 编译，否则会拿 glibc 的 gcc 编出 ABI 不匹配的静态库。
+      - name: Install musl toolchain
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          {
+            echo "CC_x86_64_unknown_linux_musl=musl-gcc"
+            echo "CC_aarch64_unknown_linux_musl=musl-gcc"
+          } >> "$GITHUB_ENV"
+          musl-gcc --version | head -1
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -115,95 +131,102 @@ jobs:
           sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
           cat "${ARCHIVE}.sha256"
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: koipy-${{ matrix.platform }}-${{ matrix.arch }}
-          path: dist/koipy-*
-          if-no-files-found: error
-
-  release:
-    needs: [version, build]
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: List artifacts
+      # 不走 upload-artifact（artifact 存储有配额），构建完直接传到 Release。
+      # release 由 create-release 预先建好，这里只负责上传本平台的两个文件；
+      # --clobber 让重跑时覆盖同名资产而不是报 already exists。
+      - name: Upload to release
         shell: bash
-        run: ls -lh dist
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ needs.version.outputs.tag }}" \
+            koipy-${{ matrix.platform }}-${{ matrix.arch }}-* --clobber
+          gh release view "${{ needs.version.outputs.tag }}" --json assets --jq '.assets[].name'
 
-      # 原版用 softprops/action-gh-release + secrets.GH_TOKEN（私有仓）；
-      # 这里用内置 GITHUB_TOKEN，fork 上无需额外配置。
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.version.outputs.tag }}
-          files: dist/koipy-*
-          generate_release_notes: true
-
-  docker:
+  # 必须先建好空 release：三个 build job 并行上传资产，如果让它们各自
+  # createRelease，会互相撞 422（already_exists）。
+  create-release:
     needs: version
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            arch: amd64
-          - os: ubuntu-24.04-arm
-            arch: arm64
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: docker/setup-buildx-action@v3
-
-      # 与原版相同的 secret 名（DOCKERHUB_USERNAME / DOCKERHUB_TOKEN）。
-      - uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Set build metadata
-        shell: bash
-        run: |
-          echo "KOIPY_BUILD_TIME=$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
-
-      # 在原生 runner 上按架构构建并推送 :amd64 / :arm64，
-      # 由 docker-manifest 合并成 :latest 与版本 tag，与原版策略一致。
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          platforms: linux/${{ matrix.arch }}
-          tags: ${{ secrets.DOCKERHUB_USERNAME }}/koipy:${{ matrix.arch }}
-          build-args: |
-            KOIPY_COMMIT=${{ github.sha }}
-            KOIPY_BUILD_TIME=${{ env.KOIPY_BUILD_TIME }}
-
-  docker-manifest:
-    needs: [version, docker]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
-      - uses: docker/setup-buildx-action@v3
-
-      - uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Create and push manifest
+      - name: Ensure release exists
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
-          IMAGE="${{ secrets.DOCKERHUB_USERNAME }}/koipy"
-          TAG="${{ needs.version.outputs.tag }}"
-          docker manifest create "${IMAGE}:latest" \
-            --amend "${IMAGE}:amd64" \
-            --amend "${IMAGE}:arm64"
-          docker manifest push "${IMAGE}:latest"
-          docker manifest create "${IMAGE}:${TAG}" \
-            --amend "${IMAGE}:amd64" \
-            --amend "${IMAGE}:arm64"
-          docker manifest push "${IMAGE}:${TAG}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists, reuse it"
+          else
+            gh release create "$TAG" \
+              --target "${{ github.sha }}" \
+              --title "$TAG" \
+              --generate-notes
+          fi
+
+  # docker:
+  #   needs: version
+  #   if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+  #   strategy:
+  #     fail-fast: false
+  #     matrix:
+  #       include:
+  #         - os: ubuntu-24.04
+  #           arch: amd64
+  #         - os: ubuntu-24.04-arm
+  #           arch: arm64
+  #   runs-on: ${{ matrix.os }}
+  #   steps:
+  #     - uses: actions/checkout@v4
+
+  #     - uses: docker/setup-buildx-action@v3
+
+  #     # 与原版相同的 secret 名（DOCKERHUB_USERNAME / DOCKERHUB_TOKEN）。
+  #     - uses: docker/login-action@v3
+  #       with:
+  #         username: ${{ secrets.DOCKERHUB_USERNAME }}
+  #         password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  #     - name: Set build metadata
+  #       shell: bash
+  #       run: |
+  #         echo "KOIPY_BUILD_TIME=$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
+
+  #     # 在原生 runner 上按架构构建并推送 :amd64 / :arm64，
+  #     # 由 docker-manifest 合并成 :latest 与版本 tag，与原版策略一致。
+  #     - uses: docker/build-push-action@v6
+  #       with:
+  #         context: .
+  #         push: true
+  #         platforms: linux/${{ matrix.arch }}
+  #         tags: ${{ secrets.DOCKERHUB_USERNAME }}/koipy:${{ matrix.arch }}
+  #         build-args: |
+  #           KOIPY_COMMIT=${{ github.sha }}
+  #           KOIPY_BUILD_TIME=${{ env.KOIPY_BUILD_TIME }}
+
+  # docker-manifest:
+  #   needs: [version, docker]
+  #   if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+  #   runs-on: ubuntu-24.04
+  #   steps:
+  #     - uses: docker/setup-buildx-action@v3
+
+  #     - uses: docker/login-action@v3
+  #       with:
+  #         username: ${{ secrets.DOCKERHUB_USERNAME }}
+  #         password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  #     - name: Create and push manifest
+  #       shell: bash
+  #       run: |
+  #         IMAGE="${{ secrets.DOCKERHUB_USERNAME }}/koipy"
+  #         TAG="${{ needs.version.outputs.tag }}"
+  #         docker manifest create "${IMAGE}:latest" \
+  #           --amend "${IMAGE}:amd64" \
+  #           --amend "${IMAGE}:arm64"
+  #         docker manifest push "${IMAGE}:latest"
+  #         docker manifest create "${IMAGE}:${TAG}" \
+  #           --amend "${IMAGE}:amd64" \
+  #           --amend "${IMAGE}:arm64"
+  #         docker manifest push "${IMAGE}:${TAG}"

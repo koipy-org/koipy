@@ -4,7 +4,7 @@ members = ["app", "bot", "utils", "xtask"]
 default-members = ["app"]
 
 [workspace.package]
-version = "2.0.2"
+version = "2.1.1"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
@@ -107,9 +107,8 @@ panic = "warn"
 todo = "warn"
 unimplemented = "warn"
 
-# 最小体积 / 最小内存的发布配置。
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
