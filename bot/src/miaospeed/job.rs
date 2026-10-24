@@ -103,6 +103,11 @@ pub(crate) async fn publish_result(
         .resources_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("resources"));
     let output = publishing::effective_output(request);
+    let save_ext = match output.as_str() {
+        crate::miaospeed::task_types::OUTPUT_JSON => "json",
+        crate::miaospeed::task_types::OUTPUT_VIDEO => "mp4",
+        _ => "png",
+    };
 
     let rendered = match output.as_str() {
         crate::miaospeed::task_types::OUTPUT_JSON => {
@@ -126,17 +131,26 @@ pub(crate) async fn publish_result(
 
     match rendered {
         Ok((bytes, name, force_document)) => {
+            // 对应原版 `if CONFIG.image.save: print(f"Image output: {path}")`：
+            // 开关打开时把渲染结果额外落一份到 `<data_dir>/results/`。
+            maybe_save_output(state, &save_name(request, save_ext), &bytes);
             let caption = format!(
                 "{} {} | 耗时 {}",
                 lang.get_or("checkslaves_report", "测试结果"),
                 request.task.site,
                 koipy_core::export::config::format_duration(result.timeUsed as i64)
             );
+            // 原版 `check.py:318` 的 `reply_to_msg_id=msg.id`：图片回复的是**用户那条指令消息**。
+            //
+            // 不能拿回执（`bot_msg_id`）当回复目标：入队后 `delete_task_messages`
+            // 会立刻删掉回执，而图片队列是 cron 异步消费的，等真正发送时目标已不存在，
+            // Telegram 会回 `MESSAGE_ID_INVALID`。
+            let reply_to = request.task.messageID.map(|id| id as i32).unwrap_or(bot_msg_id);
             state.cron_hub().image_queue.put_image(
                 chat_id,
                 ImageData::Bytes(bytes),
                 caption,
-                bot_msg_id,
+                reply_to,
                 Some(name),
                 force_document,
                 config.runtime.protectContent.unwrap_or(false),
@@ -150,6 +164,35 @@ pub(crate) async fn publish_result(
             let text = publishing::render_result_text(&lang, result);
             edit(ops, chat_id, bot_msg_id, &text).await;
         }
+    }
+}
+
+/// 输出文件名：原版 `{time.strftime('%Y%m%d%H%M%S')}-{site.lstrip('*.')}.{ext}`。
+fn save_name(request: &crate::miaospeed::task_types::TaskRequest, ext: &str) -> String {
+    let site = request.task.site.trim_start_matches("*.");
+    format!("{}-{site}.{ext}", chrono::Local::now().format("%Y%m%d%H%M%S"))
+}
+
+/// 对应原版 `if CONFIG.image.save: print(f"Image output: {path}") else: unlink()`。
+///
+/// 原版先把渲染结果落成临时文件、发送完再按开关决定保留还是删除；
+/// Rust 侧渲染结果本来就在内存里，所以这里只在开关打开时**额外**写一份到 `results/`。
+fn maybe_save_output(state: &AppState, name: &str, bytes: &[u8]) {
+    if !state.config().image.save {
+        return;
+    }
+    let Some(data_dir) = state.data_dir() else {
+        return;
+    };
+    let dir = data_dir.join("results");
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(error = %err, "创建 results 目录失败");
+        return;
+    }
+    let path = dir.join(name);
+    match std::fs::write(&path, bytes) {
+        Ok(()) => tracing::info!("Image output: {}", path.display()),
+        Err(err) => tracing::warn!(error = %err, "保存渲染结果失败"),
     }
 }
 

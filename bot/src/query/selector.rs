@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use koipy_core::config::ParsedSlave;
-use koipy_core::config::model::KoiConfig;
+use koipy_core::config::model::{Command, KoiConfig, Rule};
 use koipy_core::localization::LanguagePack;
 use koipy_core::types::items::GEO_ITEMS;
 
@@ -161,8 +161,243 @@ pub fn normalize_invite_task_name(name: Option<&str>) -> String {
     normalized
 }
 
-/// 按钮选择状态（原版 `ACCEPT_CACHE[msg_key]` 字典的显式化）。
+// ---------------------------------------------------------------------------
+// 邀请（原版 `selector.py` 的 `InviteOption` / `build_invite_options` /
+// `get_invite_task_types` / `find_invite_command`，以及 `invite.py::get_invite_item`）
+// ---------------------------------------------------------------------------
+
+/// 一个邀请选项（原版 `InviteOption`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InviteOption {
+    pub name: String,
+    pub text: String,
+    pub rule: Option<String>,
+}
+
+/// 内置任务类型的默认按钮文案（原版 `_invite_builtin_texts`）。
+pub fn invite_builtin_texts(lang: &LanguagePack) -> Vec<(&'static str, String)> {
+    [
+        ("test", "b_test"),
+        ("analyze", "b_topo"),
+        ("speed", "b_speed"),
+        ("uspeed", "b_uspeed"),
+        ("full", "b_full"),
+        ("ping", "b_ping"),
+        ("udptype", "b_udptype"),
+    ]
+    .into_iter()
+    .map(|(name, key)| (name, lang.get_or(key, name).to_string()))
+    .collect()
+}
+
+/// 已配置指令按规范化名索引（原版 `_configured_invite_commands`）。
+fn configured_invite_commands(commands: &[Command]) -> BTreeMap<String, &Command> {
+    let mut out = BTreeMap::new();
+    for command in commands {
+        let name = normalize_invite_task_name(Some(&command.name));
+        if !name.is_empty() {
+            out.insert(name, command);
+        }
+    }
+    out
+}
+
+/// 对应 `build_invite_options`：内置类型在前（保持 `BUILTIN_TASK_TYPES` 顺序），
+/// 自定义指令按 `text` 排序追加。
+pub fn build_invite_options(commands: &[Command], builtin_texts: &[(&str, String)]) -> Vec<InviteOption> {
+    let configured = configured_invite_commands(commands);
+    let default_text = |name: &str| {
+        builtin_texts
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, t)| t.clone())
+            .unwrap_or_else(|| name.to_string())
+    };
+
+    let mut options = Vec::new();
+    for name in BUILTIN_TASK_TYPES {
+        let command = configured.get(*name).copied();
+        if let Some(command) = command
+            && (!command.enable || !command.attachToInvite)
+        {
+            continue;
+        }
+        let configured_text = command.map(|c| c.text.clone()).unwrap_or_default();
+        let text = if configured_text.is_empty() {
+            default_text(name)
+        } else {
+            configured_text
+        };
+        options.push(InviteOption {
+            name: (*name).to_string(),
+            text,
+            rule: command.and_then(|c| c.rule.clone()),
+        });
+    }
+
+    let mut custom = Vec::new();
+    for (name, command) in &configured {
+        if BUILTIN_TASK_TYPES.contains(&name.as_str()) {
+            continue;
+        }
+        if !command.enable || !command.attachToInvite {
+            continue;
+        }
+        // 自定义指令必须挂在规则上（原版 `if not rule: continue`）。
+        let Some(rule) = command.rule.clone() else {
+            continue;
+        };
+        let text = if command.text.is_empty() {
+            name.clone()
+        } else {
+            command.text.clone()
+        };
+        custom.push(InviteOption {
+            name: name.clone(),
+            text,
+            rule: Some(rule),
+        });
+    }
+    custom.sort_by(|a, b| a.text.cmp(&b.text));
+    options.extend(custom);
+    options
+}
+
+/// 对应 `get_invite_task_types`。
+pub fn get_invite_task_types(commands: &[Command], builtin_texts: &[(&str, String)]) -> Vec<String> {
+    build_invite_options(commands, builtin_texts)
+        .into_iter()
+        .map(|option| option.name)
+        .collect()
+}
+
+/// 对应 `find_invite_command`：按规范化名匹配，**后匹配者胜**（原版循环不 break）。
+pub fn find_invite_command<'a>(commands: &'a [Command], task_name: &str) -> Option<&'a Command> {
+    let normalized = normalize_invite_task_name(Some(task_name));
+    let mut found = None;
+    for candidate in commands {
+        if normalize_invite_task_name(Some(&candidate.name)) == normalized {
+            found = Some(candidate);
+        }
+    }
+    found
+}
+
+/// 邀请任务类型 → 预选测项（原版 `invite.py::get_invite_item`）。
 ///
+/// `script_names` 对应 `CONFIG.scriptConfig.scripts` 的名字列表（内部先剔除 `GEO_ITEMS`），
+/// `rules` 对应 `CONFIG.rules`。命中规则时用规则自己的 `script`，否则按任务类型预置。
+pub fn invite_item_selection(test_str: &str, script_names: &[String], rules: &[Rule]) -> BTreeSet<String> {
+    let mut selected = BTreeSet::new();
+    let mut items: BTreeSet<String> = script_names
+        .iter()
+        .filter(|name| !GEO_ITEMS.contains(&name.as_str()))
+        .cloned()
+        .collect();
+
+    let add = |set: &mut BTreeSet<String>, names: &[&str]| {
+        for name in names {
+            set.insert((*name).to_string());
+        }
+    };
+
+    if let Some(rule) = rules.iter().find(|r| r.name.as_deref() == Some(test_str)) {
+        selected.extend(rule.script.iter().cloned());
+        return selected;
+    }
+
+    match test_str {
+        "test" => {
+            selected.extend(items.iter().cloned());
+            add(&mut selected, &["TEST_PING_RTT", "TEST_PING_CONN"]);
+        }
+        "speed" => add(
+            &mut selected,
+            &[
+                "TEST_PING_RTT",
+                "TEST_PING_CONN",
+                "SPEED_AVERAGE",
+                "SPEED_MAX",
+                "SPEED_PER_SECOND",
+                "UDP_TYPE",
+            ],
+        ),
+        "uspeed" => add(
+            &mut selected,
+            &[
+                "TEST_PING_RTT",
+                "TEST_PING_CONN",
+                "USPEED_AVERAGE",
+                "USPEED_MAX",
+                "USPEED_PER_SECOND",
+                "UDP_TYPE",
+            ],
+        ),
+        "analyze" => add(&mut selected, &["GEOIP_INBOUND", "GEOIP_OUTBOUND"]),
+        "ping" => add(
+            &mut selected,
+            &[
+                "TEST_PING_RTT",
+                "TEST_PING_CONN",
+                "TEST_PING_SD_RTT",
+                "TEST_PING_MAX_RTT",
+            ],
+        ),
+        "full" => {
+            for geo in GEO_ITEMS {
+                items.remove(*geo);
+            }
+            selected.extend(items.iter().cloned());
+            add(
+                &mut selected,
+                &[
+                    "TEST_PING_RTT",
+                    "TEST_PING_CONN",
+                    "TEST_PING_SD_RTT",
+                    "TEST_PING_MAX_RTT",
+                    "SPEED_AVERAGE",
+                    "SPEED_MAX",
+                    "SPEED_PER_SECOND",
+                    "UDP_TYPE",
+                ],
+            );
+        }
+        "udptype" => add(&mut selected, &["UDP_TYPE"]),
+        _ => {}
+    }
+    selected
+}
+
+/// 邀请深链键盘（原版 `Invite.gen_keyboard`）。
+///
+/// 每个选项一行，URL 形如 `https://t.me/<bot>?start=<key>_<name>_<params...>`；
+/// 没有附加参数时用 `_default` 占位。`username` 为空时返回 `Err`
+/// （原版此处抛 `ValueError`，文案即 `invite_3` 之外的固定中文串）。
+pub fn invite_keyboard(
+    username: &str,
+    invite_key: &str,
+    options: &[InviteOption],
+    additional: Option<&[String]>,
+) -> Result<Vec<Vec<InlineButton>>, String> {
+    if username.is_empty() {
+        return Err("无法找到BOT的用户名，邀请测试无法进行。".to_string());
+    }
+    let suffix = match additional {
+        Some(parts) if !parts.is_empty() => format!("_{}", parts.join("_")),
+        _ => "_default".to_string(),
+    };
+    Ok(options
+        .iter()
+        .map(|option| {
+            vec![InlineButton::url(
+                &option.text,
+                format!("https://t.me/{username}?start={invite_key}_{}{suffix}", option.name),
+            )]
+        })
+        .collect())
+}
+
+/// 按钮选择状态（原版 `ACCEPT_CACHE[msg_key]` 字典的显式化）。///
 /// 字段与原版 `msg_cache` 的键一一对应：`selected` / `locked` / `slaves` /
 /// `slave` / `sort` / `page` / `slave_options` / `script_page` / `slave_page` /
 /// `suburl` / `invite`，外加本仓把 `SLAVE_REQ_CACHE[msg_key]` 一并收敛进
@@ -933,5 +1168,165 @@ mod tests {
             ],
         });
         assert_eq!(script_names(&config), vec!["ping".to_string()]);
+    }
+
+    // ---------------- 邀请辅助（selector.py::build_invite_options 等） ----------------
+
+    fn texts() -> Vec<(&'static str, String)> {
+        vec![
+            ("test", "T".to_string()),
+            ("analyze", "A".to_string()),
+            ("speed", "S".to_string()),
+            ("uspeed", "U".to_string()),
+            ("full", "F".to_string()),
+            ("ping", "P".to_string()),
+            ("udptype", "D".to_string()),
+        ]
+    }
+
+    fn cmd(name: &str) -> Command {
+        Command {
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn build_invite_options_keeps_builtin_order_then_custom_by_text() {
+        let mut custom_z = cmd("zzz");
+        custom_z.text = "Z".to_string();
+        custom_z.rule = Some("r-z".to_string());
+        let mut custom_a = cmd("aaa");
+        custom_a.text = "A2".to_string();
+        custom_a.rule = Some("r-a".to_string());
+        // 没有 rule 的自定义指令被丢弃
+        let commands = vec![cmd("custom-norule"), custom_z, custom_a];
+
+        let options = build_invite_options(&commands, &texts());
+        let names: Vec<&str> = options.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "test", "analyze", "speed", "uspeed", "full", "ping", "udptype", "aaa", "zzz"
+            ],
+            "内置在前保持顺序，自定义按 text 排序"
+        );
+        assert_eq!(options[7].text, "A2");
+    }
+
+    #[test]
+    fn build_invite_options_skips_disabled_or_unattached() {
+        let mut disabled = cmd("test");
+        disabled.enable = false;
+        let mut unattached = cmd("speed");
+        unattached.attachToInvite = false;
+        let options = build_invite_options(&[disabled, unattached], &texts());
+        let names: Vec<&str> = options.iter().map(|o| o.name.as_str()).collect();
+        assert!(!names.contains(&"test"));
+        assert!(!names.contains(&"speed"));
+        assert!(names.contains(&"analyze"));
+    }
+
+    #[test]
+    fn configured_text_overrides_builtin_text() {
+        let mut c = cmd("ping");
+        c.text = "自定义 ping".to_string();
+        let options = build_invite_options(&[c], &texts());
+        let ping = options.iter().find(|o| o.name == "ping").unwrap();
+        assert_eq!(ping.text, "自定义 ping");
+    }
+
+    #[test]
+    fn get_invite_task_types_matches_option_names() {
+        let types = get_invite_task_types(&[], &texts());
+        assert_eq!(
+            types,
+            vec!["test", "analyze", "speed", "uspeed", "full", "ping", "udptype"]
+        );
+    }
+
+    #[test]
+    fn find_invite_command_normalizes_and_takes_last_match() {
+        let commands = vec![cmd("/TEST"), cmd("test")];
+        // 两个都规范化成 test → 后匹配者胜
+        let found = find_invite_command(&commands, "test").unwrap();
+        assert_eq!(found.name, "test");
+        // 别名 topo → analyze
+        let commands = vec![cmd("analyze")];
+        assert!(find_invite_command(&commands, "topo").is_some());
+        assert!(find_invite_command(&commands, "nope").is_none());
+    }
+
+    #[test]
+    fn invite_item_selection_by_task_type() {
+        let scripts = vec!["ping".to_string(), "GEOIP_INBOUND".to_string()];
+        let none: Vec<Rule> = Vec::new();
+
+        let ping = invite_item_selection("ping", &scripts, &none);
+        assert!(ping.contains("TEST_PING_RTT"));
+        assert!(ping.contains("TEST_PING_MAX_RTT"));
+        assert!(!ping.contains("SPEED_AVERAGE"), "ping 不含测速项");
+
+        let analyze = invite_item_selection("analyze", &scripts, &none);
+        assert_eq!(
+            analyze.iter().cloned().collect::<Vec<_>>(),
+            vec!["GEOIP_INBOUND", "GEOIP_OUTBOUND"]
+        );
+
+        // test：脚本名（剔除 GEO_ITEMS）+ 两个 ping 项
+        let test = invite_item_selection("test", &scripts, &none);
+        assert!(test.contains("ping"));
+        assert!(test.contains("TEST_PING_RTT"));
+        assert!(!test.contains("GEOIP_INBOUND"), "GEO_ITEMS 已剔除");
+
+        // full：同样是脚本名（剔除 GEO）+ 全量内置项
+        let full = invite_item_selection("full", &scripts, &none);
+        assert!(full.contains("SPEED_AVERAGE"));
+        assert!(full.contains("UDP_TYPE"));
+
+        // 未知类型 → 空
+        assert!(invite_item_selection("nope", &scripts, &none).is_empty());
+    }
+
+    #[test]
+    fn invite_keyboard_builds_deep_links() {
+        let options = build_invite_options(&[], &texts());
+        let board = invite_keyboard("mybot", "ABCD1234", &options, None).expect("应生成键盘");
+        assert_eq!(board.len(), options.len(), "每个选项一行");
+        assert_eq!(
+            board[0][0].url.as_deref(),
+            Some("https://t.me/mybot?start=ABCD1234_test_default")
+        );
+        assert!(board[0][0].callback_data.is_empty(), "URL 按钮不带 callback_data");
+        assert_eq!(board[0][0].text, "T");
+
+        // 附加参数拼进深链尾部
+        let extra = vec!["a".to_string(), "b".to_string()];
+        let board = invite_keyboard("mybot", "K", &options, Some(&extra)).expect("应生成键盘");
+        assert_eq!(
+            board[1][0].url.as_deref(),
+            Some("https://t.me/mybot?start=K_analyze_a_b")
+        );
+
+        // 没有用户名 → Err（原版抛 ValueError）
+        assert!(invite_keyboard("", "K", &options, None).is_err());
+    }
+
+    #[test]
+    fn invite_item_selection_prefers_rule_script() {
+        let scripts = vec!["ping".to_string()];
+        let rules = vec![Rule {
+            name: Some("myrule".to_string()),
+            script: vec!["s1".to_string(), "s2".to_string()],
+            ..Default::default()
+        }];
+        let selected = invite_item_selection("myrule", &scripts, &rules);
+        assert_eq!(selected.iter().cloned().collect::<Vec<_>>(), vec!["s1", "s2"]);
+        // 规则存在但 script 为空 → 空集（不回落任务类型分支）
+        let rules = vec![Rule {
+            name: Some("empty".to_string()),
+            ..Default::default()
+        }];
+        assert!(invite_item_selection("empty", &scripts, &rules).is_empty());
     }
 }

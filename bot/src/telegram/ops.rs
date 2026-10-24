@@ -86,6 +86,32 @@ impl TelegramOps {
     ///
     /// grammers 的 `Client::delete_dialog` 内部按 peer 类型分派
     /// `channels.LeaveChannel` / `messages.DeleteChatUser`，与 pyrogram 语义一致。
+    /// 发一条文本（可带内联键盘、可指定回复目标），返回新消息 id。
+    ///
+    /// 对应原版 `message.reply(text, reply_markup=...)`；邀请流程里由异步任务调用，
+    /// 此时手里只有 `chat_id` 没有 `Message`。
+    pub async fn send_text(
+        &self,
+        chat_id: i64,
+        text: &str,
+        buttons: Option<&[Vec<crate::query::InlineButton>]>,
+        reply_to: Option<i32>,
+    ) -> Result<i32> {
+        let peer = self.peer(chat_id).await?;
+        let (body, entities) = super::parse_plain(text, self.parse_mode);
+        let mut input = InputMessage::new().text(body).fmt_entities(entities);
+        if let Some(id) = reply_to
+            && id > 0
+        {
+            input = input.reply_to(Some(id));
+        }
+        if let Some(buttons) = buttons {
+            input = input.reply_markup(markup_from_buttons(buttons));
+        }
+        let sent = self.client.send_message(peer, input).await.map_err(Error::from)?;
+        Ok(sent.id())
+    }
+
     pub async fn leave_chat(&self, chat_id: i64) -> Result<()> {
         let peer = self.peer(chat_id).await?;
         self.client
@@ -235,7 +261,11 @@ pub fn markup_from_buttons(buttons: &[Vec<crate::query::InlineButton>]) -> Reply
         .iter()
         .map(|row| {
             row.iter()
-                .map(|b| Button::data(&b.text, b.callback_data.as_bytes().to_vec()))
+                .map(|b| match &b.url {
+                    // 原版 `IKB(text, url=...)`：URL 按钮不带 callback_data。
+                    Some(url) => Button::url(&b.text, url.clone()),
+                    None => Button::data(&b.text, b.callback_data.as_bytes().to_vec()),
+                })
                 .collect()
         })
         .collect();

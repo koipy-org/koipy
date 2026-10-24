@@ -25,6 +25,7 @@ use crate::queue::MessageOps;
 use crate::state::AppState;
 
 pub mod callback;
+pub mod invite;
 pub mod ops;
 
 /// 更新队列上限。bot 的突发流量比用户账号大，给一个明确上限避免无界增长。
@@ -164,6 +165,8 @@ pub async fn run(
     let bot_id = me.id().bare_id().unwrap_or_default();
     let username = me.username().map(str::to_string).unwrap_or_else(|| me.full_name());
     info!(bot_id, username = %username, "登录成功");
+    // 邀请深链需要 bot 自己的用户名（原版 `app.me.username`）。
+    state.set_bot_username(username.clone());
 
     // 任务执行器（MS-03/04）：`/test` `/speed` 等指令经它真实执行。
     let connection_registry = std::sync::Arc::new(crate::miaospeed::ConnectionRegistry::new());
@@ -283,6 +286,38 @@ async fn handle_update(
             let config = state.config();
             // 原版全局 `app.parse_mode`（默认 MARKDOWN）：所有回复都按它解析。
             let parse_mode = resolve_parse_mode(&config);
+
+            // 邀请等待：被邀请方这条消息要交给 `invite_pass` 的等待队列
+            // （原版 `get_url_from_invite` 是一个独立的 message handler，
+            // 在普通指令分发之前把消息截走）。
+            if context.chat_kind == ChatKind::Private && invite::invite_waiting_for(context.chat_id) {
+                let document = if let Some(media) = message.media() {
+                    // grammers 的 `download_media` 只写文件，落到临时文件再读回来。
+                    let path = std::env::temp_dir().join(format!("koipy-invite-{}.bin", message.id()));
+                    match client.download_media(&media, &path).await {
+                        Ok(()) => {
+                            let bytes = std::fs::read(&path).ok();
+                            let _ = std::fs::remove_file(&path);
+                            bytes
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %error, "邀请订阅文档下载失败");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                match invite::deliver_invite_input(state, context.chat_id, &context.text, document) {
+                    invite::InviteDelivery::Delivered => return Ok(false),
+                    invite::InviteDelivery::Reply(key) => {
+                        let body = state.language().get_or(key, "").to_string();
+                        send_reply(client, &message, body, Format::Plain, parse_mode).await?;
+                        return Ok(false);
+                    }
+                    invite::InviteDelivery::NotInvite => {}
+                }
+            }
 
             // born（对应原版 `loader.py` 中 group=-100 的 `waiting_born`，先于一切其它
             // handler）：admin 为空时，首条私聊消息的发送者被写为管理员并重启进程。
@@ -421,6 +456,14 @@ fn context_from_message(message: &grammers_client::message::Message) -> MessageC
 /// 是否任务类指令（原版 `TASK_HANDLER_BUILD_IN_LIST`）。
 fn is_task_handler(name: &str) -> bool {
     crate::command::impls::TASK_HANDLERS.contains(&name)
+}
+
+/// 该 `chat_id` 是否私聊（原版 `message.chat.type == ChatType.PRIVATE`）。
+pub(crate) fn is_private_chat(chat_id: i64) -> bool {
+    matches!(
+        grammers_client::session::types::PeerId::from_bot_api_dialog_id(chat_id).map(|p| p.kind()),
+        Some(grammers_client::session::types::PeerKind::User)
+    )
 }
 
 /// 需要「被回复消息文本」兜底的指令：任务类 + `/re`
@@ -624,6 +667,37 @@ async fn send_action(
             tokio::spawn(async move {
                 crate::telegram::run_selected_task_job(job_client, job_state, chat_id, sent.id(), request).await;
             });
+            Ok(())
+        }
+        Action::InvitePass { params } => {
+            // 邀请验证要等被邀请方在 60 秒内发订阅，必须异步执行。
+            let job_client = client.clone();
+            let job_state = std::sync::Arc::clone(state);
+            let chat_id = message.peer_id().bot_api_dialog_id_unchecked();
+            let message_id = message.id();
+            tokio::spawn(async move {
+                crate::telegram::invite::run_invite_pass(job_client, job_state, chat_id, message_id, params).await;
+            });
+            Ok(())
+        }
+        Action::InviteStart {
+            target_chat_id,
+            target_message_id,
+            owner_id,
+            owner_name,
+        } => {
+            // 生成深链键盘 + 建邀请会话（原版 `selector.py::Invite.invite`）。
+            crate::telegram::invite::start_invite(
+                client,
+                state,
+                crate::telegram::invite::InviteTarget {
+                    target_chat_id,
+                    target_message_id,
+                    owner_id,
+                    owner_name,
+                },
+            )
+            .await?;
             Ok(())
         }
         Action::SendImage {

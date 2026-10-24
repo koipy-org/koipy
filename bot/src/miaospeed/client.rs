@@ -11,6 +11,8 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use koipy_core::config::model::MiaoSpeedSlave;
 use koipy_core::miaospeed::{
@@ -36,6 +38,28 @@ pub const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// 对应 `ProgressObserver` 的共享句柄。
 pub type SharedObserver = Arc<dyn ProgressObserver>;
+
+/// 关闭原因（对应原版 `ws.close(code=WSCloseCode.GOING_AWAY,
+/// message=b"(EOF)The connection is closed by the peer.")`）。
+const CLOSE_REASON: &str = "(EOF)The connection is closed by the peer.";
+
+/// 优雅关闭 WebSocket：显式发 **1001 GOING_AWAY** 关闭帧，再收尾。
+///
+/// 直接 `sink.close()` 发出的是**不带状态码**的关闭帧，Go 后端（gorilla/websocket）
+/// 会记成 `websocket: close 1005 (no status)`。原版这里带 1001 + 原因文本。
+async fn close_going_away<S>(sink: &mut S)
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let frame = CloseFrame {
+        code: CloseCode::Away,
+        reason: CLOSE_REASON.into(),
+    };
+    if sink.send(Message::Close(Some(frame))).await.is_err() {
+        return;
+    }
+    let _ = sink.close().await;
+}
 
 /// 客户端所需的本地化文案访问器（避免 client 直接依赖 AppState）。
 pub trait LangTexts: Send + Sync {
@@ -277,7 +301,7 @@ impl MiaoSpeedClient {
             }
         }
         if !self.is_reverse {
-            let _ = sink.close().await;
+            close_going_away(&mut sink).await;
         }
         Ok(())
     }
@@ -390,7 +414,7 @@ impl MiaoSpeedClient {
         if !response.MiaoSpeedVersion.is_empty() {
             version = response.MiaoSpeedVersion;
         }
-        let _ = sink.close().await;
+        close_going_away(&mut sink).await;
         (started.elapsed().as_millis() as i64, version)
     }
 

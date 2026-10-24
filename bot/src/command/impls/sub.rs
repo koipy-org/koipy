@@ -484,7 +484,7 @@ fn slave_comment(slave: &ParsedSlave) -> &str {
     }
 }
 
-fn slave_id(slave: &ParsedSlave) -> Option<&str> {
+pub(crate) fn slave_id(slave: &ParsedSlave) -> Option<&str> {
     match slave {
         ParsedSlave::MiaoSpeed(s) => s.id.as_deref(),
         ParsedSlave::AiohttpWs(s) => s.id.as_deref(),
@@ -569,7 +569,9 @@ mod tests {
                 | Action::SendImage { .. }
                 | Action::SubmitTask { .. }
                 | Action::LeaveChat { .. }
-                | Action::SubmitPreparedTask { .. } => None,
+                | Action::SubmitPreparedTask { .. }
+                | Action::InvitePass { .. }
+                | Action::InviteStart { .. } => None,
             })
             .collect();
         assert!(texts.iter().any(|t| t.contains("无法从消息")), "实际: {texts:?}");
@@ -653,7 +655,9 @@ mod tests {
                 | Action::SendImage { .. }
                 | Action::SubmitTask { .. }
                 | Action::LeaveChat { .. }
-                | Action::SubmitPreparedTask { .. } => None,
+                | Action::SubmitPreparedTask { .. }
+                | Action::InvitePass { .. }
+                | Action::InviteStart { .. } => None,
             })
             .collect();
         assert!(texts.iter().any(|t| t.contains("正在检查")), "应有 ws_info9: {texts:?}");

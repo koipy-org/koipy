@@ -160,6 +160,23 @@ pub enum Action {
     SubmitPreparedTask {
         request: Box<crate::miaospeed::task_types::TaskRequest>,
     },
+    /// `/start <深链参数>`：邀请验证（原版 `invite.py::invite_pass`）。
+    ///
+    /// 需要等被邀请方在 60 秒内发订阅，是**异步**流程，由 telegram 层就地执行。
+    InvitePass {
+        params: String,
+    },
+    /// 邀请方入口：把深链键盘回给目标、并建立邀请会话
+    /// （原版 `selector.py::Invite.invite`）。
+    InviteStart {
+        /// 深链回复的目标消息（原版 `target = reply_to_message or message`）。
+        target_chat_id: i64,
+        target_message_id: i32,
+        /// 邀请方（原版 `get_tgid(target)`）。
+        owner_id: i64,
+        /// 邀请方显示名（原版 `from_user.first_name` / `sender_chat.title`）。
+        owner_name: String,
+    },
     /// 以图片形式发送（DRAW-03 `/checkslaves` 的报告图）。
     SendImage {
         data: Vec<u8>,

@@ -21,6 +21,10 @@ use crate::state::AppState;
 /// 任务执行链路未接入时的统一应答。
 pub const TASK_NOT_INTEGRATED: &str = "❌任务执行链路尚未接入，请稍后再试";
 
+/// 邀请命令的占位订阅地址：真正的地址由被邀请方在 `invite_pass` 里提供，
+/// 这里只是让任务构造器通过「必须有订阅源」的校验。
+const INVITE_PLACEHOLDER_URL: &str = "https://invite.invalid/pending";
+
 /// 一次任务的执行计划：请求骨架 + 回执文案。
 ///
 /// 真正的 I/O（订阅拉取、miaospeed 执行、出图、发送）在 telegram 层完成——
@@ -70,6 +74,16 @@ pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         .unwrap_or_default();
     let command_token = args.first().cloned().unwrap_or_else(|| format!("/{command}"));
     let options = koipy_core::cleaner::parse_command_option(&command_token);
+
+    // 邀请命令的订阅地址要等**被邀请方**在 `invite_pass` 里提供（原版
+    // `task.py::process_invite` 只做 `process_cmd`，完全不碰 URL）。这里先塞一个
+    // 占位地址让 builder 通过，真正执行前 `invite_pass` 会覆盖 `task.url`/`task.site`。
+    let is_invite = command.starts_with("invite");
+    let mut args = args;
+    if is_invite {
+        // 必须插在**第一个位置参数**：构造器只把 `arguments[0]` 当订阅源。
+        args.insert(1.min(args.len()), INVITE_PLACEHOLDER_URL.to_string());
+    }
 
     if state.task_executor().is_none() {
         return vec![Action::plain(TASK_NOT_INTEGRATED)];
@@ -139,9 +153,61 @@ pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         entry.sort = Some(sort);
     }
 
-    // 4) 按优先级决定下一步。
-    let stage = entry.flow_stage();
+    // 4) 邀请分支（原版 `test.py::task_handler` 的 `startswith("invite")`
+    //    → `task.py::process_invite`）：与普通任务只差最后一步 —— 不直接提交，
+    //    而是回深链键盘 + 建邀请会话。
+    if is_invite {
+        // 同一目标已在邀请队列中 → 回 `invite_18`（原版 `if msg_key in ACCEPT_CACHE`）。
+        if state.selection_cache(&msg_key).is_some_and(|cached| cached.invite) {
+            return vec![Action::plain(super::lang_text(state, "invite_18"))];
+        }
+        entry.invite = true;
+        if let Some(request) = entry.request.as_mut() {
+            request
+                .task
+                .addons
+                .insert("is_invite".to_string(), serde_json::Value::Bool(true));
+        }
+        // 非 user：邀请屏蔽测速时长/实时，隐藏节点不给邀请测（原版 `process_invite`）。
+        if !crate::filters::is_user_actor(&config.user, actor, ctx.sender_username.as_deref()) {
+            if let Some(request) = entry.request.as_mut() {
+                request.runtime.duration = None;
+                request.runtime.realtime = false;
+            }
+            if let Some(slave_id) = entry.slave.clone()
+                && hidden_slave(&config, &slave_id)
+            {
+                entry.slave = None;
+            }
+        }
+    }
+
+    // 5) 按优先级决定下一步。
+    //
+    // 邀请是特例：原版 `process_invite` 只有 **slave → sort → `Invite().invite`** 两步，
+    // 测项由 `invite_pass` 里的 `get_invite_item(type)` 决定，**从不进脚本页**。
+    let stage = if is_invite {
+        if entry.slave.is_none() {
+            TaskFlowStage::Slave
+        } else if entry.sort.is_none() {
+            TaskFlowStage::Sort
+        } else {
+            TaskFlowStage::Submit
+        }
+    } else {
+        entry.flow_stage()
+    };
     if stage == TaskFlowStage::Submit {
+        if is_invite {
+            // 请求已齐备，交给 telegram 层发深链键盘并建会话。
+            state.set_selection_cache(&msg_key, entry);
+            return vec![Action::InviteStart {
+                target_chat_id: ctx.chat_id,
+                target_message_id: target_id as i32,
+                owner_id: actor,
+                owner_name: ctx.sender_username.clone().unwrap_or_else(|| actor.to_string()),
+            }];
+        }
         // 三者齐备：原版 `ScriptSelector.ok` 直接提交（无选择器消息可删）。
         return vec![Action::SubmitTask { command, args, options }];
     }
@@ -163,6 +229,19 @@ pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     // 原版在进入选择页之前就把请求写回 ACCEPT_CACHE。
     state.set_selection_cache(&msg_key, entry);
     actions
+}
+
+/// 配置里该后端是否标记 `hidden`（原版 `s.hidden`；邀请时隐藏节点不参与）。
+fn hidden_slave(config: &koipy_core::config::KoiConfig, id: &str) -> bool {
+    config.slaveConfig.slaves.as_ref().is_some_and(|slaves| {
+        slaves.iter().any(|slave| {
+            slave.get("id").and_then(serde_yaml::Value::as_str) == Some(id)
+                && slave
+                    .get("hidden")
+                    .and_then(serde_yaml::Value::as_bool)
+                    .unwrap_or(false)
+        })
+    })
 }
 
 /// 对应原版 `task.py::need_slave`：没有可用后端时回 `slave_not_found`；
@@ -351,11 +430,42 @@ mod tests {
         }
     }
 
+    /// 邀请是特例：只有 **后端 + 排序** 两步，齐了就直接出深链键盘，
+    /// **不进脚本页**（原版 `process_invite` 的 slave → sort → `Invite().invite`）。
+    #[test]
+    fn invite_skips_script_stage_and_starts_invite() {
+        let st = state_with_slaves(0);
+        let actions = task_stub(&ctx_at("/invite?slave=local&sort=订阅原序 test", 23, 1), &st);
+        assert!(
+            matches!(&actions[0], Action::InviteStart { .. }),
+            "有后端+排序后应直接出深链，实际: {actions:?}"
+        );
+    }
+
     #[test]
     fn task_stub_replies_not_integrated() {
         let st = AppState::new(KoiConfig::default(), builtin_language());
         let actions = task_stub(&ctx("/test https://a.b/sub"), &st);
         assert_eq!(actions.len(), 1);
+    }
+
+    /// `/invite` 没有订阅地址时**不应**报 `parse_url_err`（地址由被邀请方提供），
+    /// 而是继续走后端/排序/深链流程。
+    #[test]
+    fn invite_command_does_not_require_subscription_url() {
+        let st = state_with_slaves(0);
+        let actions = task_stub(&ctx_at("/invite test", 21, 1), &st);
+        assert_eq!(actions.len(), 1, "实际: {actions:?}");
+        match &actions[0] {
+            Action::Reply { text, .. } | Action::ReplyKeyboard { text, .. } => {
+                assert!(
+                    !text.contains("无法从消息的参数中获取到订阅"),
+                    "邀请不应要求订阅地址: {text}"
+                );
+            }
+            Action::InviteStart { .. } => {}
+            other => panic!("意料之外的动作: {other:?}"),
+        }
     }
 
     /// 缓存里没有记录 → 回 `error_7`。

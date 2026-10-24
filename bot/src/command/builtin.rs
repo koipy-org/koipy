@@ -65,12 +65,9 @@ pub fn start(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     if args.is_empty() {
         return vec![Action::plain(text(state, "invite_3", "输入 /help 查看使用说明"))];
     }
-    // TODO(TG-04/TG-05): 邀请会话（invite session）与深链解析。
-    vec![Action::plain(text(
-        state,
-        "invite_5",
-        "❌未找到对应的邀请任务，可能已过期",
-    ))]
+    // 深链参数 `<key>_<type>_<params...>` 交给 telegram 层的异步邀请验证
+    // （原版 `loader.py:189` 把 `/start` 直接转给 `invite.py::invite_pass`）。
+    vec![Action::InvitePass { params: args.join(" ") }]
 }
 
 /// `/help` —— 按身份分层输出帮助（原版 `help.py::helps`）。
@@ -184,11 +181,14 @@ mod tests {
     }
 
     #[test]
-    fn start_with_deeplink_args_reports_missing_invite() {
+    fn start_with_deeplink_args_routes_to_invite_pass() {
         let mut context = ctx();
         context.text = "/start AbCdEf_test_xyz".to_string();
-        let body = only_text(start(&context, &state()));
-        assert!(!body.is_empty());
+        // 深链交给 telegram 层的异步邀请验证（原版 `loader.py:189`）。
+        match &start(&context, &state())[0] {
+            Action::InvitePass { params } => assert_eq!(params, "AbCdEf_test_xyz"),
+            other => panic!("应路由到 InvitePass，实际 {other:?}"),
+        }
     }
 
     #[test]

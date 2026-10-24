@@ -24,6 +24,9 @@ pub struct AppState {
     data_dir: RwLock<Option<PathBuf>>,
     /// 资源目录（语言包查找起点，对应原版 `RES_DIR`）。
     resources_dir: RwLock<Option<PathBuf>>,
+    /// bot 自己的用户名（对应原版 `app.me.username`）。邀请深链
+    /// `https://t.me/<username>?start=...` 需要它；登录成功后由 telegram 层写入。
+    bot_username: RwLock<String>,
     /// cron 队列与计数器（TG-05 消息生命周期）。
     cron_hub: Arc<CronHub>,
     /// 任务执行器（MS-03/04 接入后的 `/test` 系指令委托目标）。
@@ -54,6 +57,7 @@ impl AppState {
             config_path: RwLock::new(None),
             data_dir: RwLock::new(None),
             resources_dir: RwLock::new(None),
+            bot_username: RwLock::new(String::new()),
             cron_hub: Arc::new(CronHub::default()),
             task_executor: RwLock::new(None),
             pending_input: Mutex::new(HashMap::new()),
@@ -101,6 +105,21 @@ impl AppState {
             .resources_dir
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(dir);
+    }
+
+    /// bot 自己的用户名（邀请深链用）；未登录前为空串。
+    pub fn bot_username(&self) -> String {
+        self.bot_username
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_bot_username(&self, username: impl Into<String>) {
+        *self
+            .bot_username
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = username.into();
     }
 
     pub fn resources_dir(&self) -> Option<PathBuf> {

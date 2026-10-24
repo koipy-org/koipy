@@ -239,6 +239,7 @@ mod tests {
         InlineButton {
             text: text.to_string(),
             callback_data: String::new(),
+            url: None,
         }
     }
 

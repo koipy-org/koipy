@@ -15,11 +15,13 @@ pub const CALLBACK_DATA_MAX_LENGTH: usize = 64;
 /// `Invite.BLANK_BTN`：占位按钮的文本（8 个空格）。
 pub const BLANK_BTN: &str = "        ";
 
-/// 内联按钮（本地化后的可见文本 + callback 数据）。
+/// 内联按钮（本地化后的可见文本 + callback 数据，或 URL 按钮）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineButton {
     pub text: String,
     pub callback_data: String,
+    /// URL 按钮（对应原版 `IKB(text, url=...)`）；有值时忽略 `callback_data`。
+    pub url: Option<String>,
 }
 
 impl InlineButton {
@@ -29,6 +31,17 @@ impl InlineButton {
         Self {
             text: visible,
             callback_data: callback_data.into(),
+            url: None,
+        }
+    }
+
+    /// URL 按钮（邀请深链用）：没有 callback_data。
+    pub fn url(text: &str, url: impl Into<String>) -> Self {
+        let (visible, _style) = loc_button(text, &[]);
+        Self {
+            text: visible,
+            callback_data: String::new(),
+            url: Some(url.into()),
         }
     }
 
@@ -37,6 +50,7 @@ impl InlineButton {
         Self {
             text: BLANK_BTN.to_string(),
             callback_data: "blank".to_string(),
+            url: None,
         }
     }
 }

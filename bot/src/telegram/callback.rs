@@ -133,12 +133,16 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
                 .map_err(crate::Error::from)
         }
         (CallbackRoute::Sort { key: sort_key }, Some(msg), Some(key)) => {
-            // 原版 `SortSelector.accept`：写入排序后，有选中脚本则直接提交，否则转脚本页。
+            // 原版 `SortSelector.accept`：写入排序后 **先看 invite**，再看有没有选中脚本。
             let mut cache = state.selection_cache(key).unwrap_or_default();
             if let Some(value) = sort_option_value(sort_key) {
                 cache.sort = Some(value.to_string());
             }
             state.set_selection_cache(key, cache.clone());
+            if cache.invite {
+                // 邀请只有「选后端 + 选排序」两步，排序完直接出深链键盘。
+                return invite_after_selector(client, state, msg).await.map(|()| true);
+            }
             if !cache.selected.is_empty() {
                 submit_from_cache(client, state, msg, key).await
             } else {
@@ -563,6 +567,61 @@ async fn edit_slave_multi_selector(
         .map_err(crate::Error::from)
 }
 
+/// 选择器阶段结束后的邀请推进。
+///
+/// 对应原版三处回调里重复出现的
+/// `await call.message.delete(revoke=True); await Invite().invite(target)`：
+/// 删掉选择器消息，再回深链键盘并建会话。
+async fn invite_after_selector(
+    client: &Client,
+    state: &Arc<AppState>,
+    msg: &grammers_client::message::Message,
+) -> Result<()> {
+    let chat_id = msg.peer_id().bot_api_dialog_id_unchecked();
+    let target_id = msg.reply_to_message_id().unwrap_or_else(|| msg.id());
+    let _ = msg.delete().await;
+    crate::telegram::invite::start_invite(
+        client,
+        state,
+        crate::telegram::invite::InviteTarget {
+            target_chat_id: chat_id,
+            target_message_id: target_id,
+            // 私聊里发起人就是该 chat 的用户；名字取不到（grammers 限制）。
+            owner_id: chat_id,
+            owner_name: chat_id.to_string(),
+        },
+    )
+    .await
+}
+
+/// 把选择器缓存落到请求上：排序 → 测项 → 后端。
+///
+/// 对应原版 `ScriptSelector.ok` 里的 `sort_str` / `merge_items` / `set_slave` 三步。
+/// 邀请流程（`invite_pass`）也用同一套，避免两处漂移。
+pub(crate) fn apply_selection_cache(
+    cache: &SelectionCache,
+    request: &mut crate::miaospeed::task_types::TaskRequest,
+    config: &koipy_core::config::model::KoiConfig,
+) {
+    request.runtime.sort = Some(cache.sort.clone().unwrap_or_else(|| "订阅原序".to_string()));
+    let selected: Vec<String> = cache.selected.iter().cloned().collect();
+    request.merge_items(&selected, config);
+    let slaves: Vec<koipy_core::config::model::MiaoSpeedSlave> = config
+        .slaveConfig
+        .parsed_slaves()
+        .iter()
+        .filter_map(crate::miaospeed::task_types::miaospeed_slave)
+        .cloned()
+        .collect();
+    if let Some(slave) = cache.slave.as_deref().filter(|s| !s.is_empty()) {
+        request.set_slave(&[slave], &slaves, None);
+    }
+    if !cache.slaves.is_empty() {
+        let ids: Vec<&str> = cache.slaves.iter().map(String::as_str).collect();
+        request.set_slave(&ids, &slaves, None);
+    }
+}
+
 /// 选完后端后的共用推进（原版 `SlaveSelector.accept` / `SlaveMultiSelector.ok` 尾部）：
 /// 有排序且有选中脚本 → 提交；有排序无脚本 → 脚本页；无排序 → 排序页。
 async fn advance_after_slave(
@@ -576,7 +635,10 @@ async fn advance_after_slave(
         if !cache.selected.is_empty() {
             return submit_from_cache(client, state, msg, key).await;
         }
-        // TODO: invite 流程（原版 `"invite" in msg_cache` → `Invite().invite`）未接入。
+        // 原版 `"invite" in msg_cache` → 删选择器消息 + `Invite().invite(target)`。
+        if cache.invite {
+            return invite_after_selector(client, state, msg).await;
+        }
         show_script_selector(state, msg, cache).await
     } else {
         let buttons = sort_selector_buttons(&state.language());
@@ -631,26 +693,8 @@ async fn submit_from_cache(
     let config = state.config();
     let lang = state.language();
 
-    // 排序：原版 `sort_str = msg_cache.get("sort", SortType.ORIGIN)`。
-    request.runtime.sort = Some(cache.sort.clone().unwrap_or_else(|| "订阅原序".to_string()));
-    // 测项：`slavereq.merge_items(selected, CONFIG.scriptConfig.scripts)`。
-    let selected: Vec<String> = cache.selected.iter().cloned().collect();
-    request.merge_items(&selected, &config);
-    // 后端：先按单选 `slave`，再用 `slaves` 覆盖（原版 set_slave 两次）。
-    let slaves: Vec<koipy_core::config::model::MiaoSpeedSlave> = config
-        .slaveConfig
-        .parsed_slaves()
-        .iter()
-        .filter_map(crate::miaospeed::task_types::miaospeed_slave)
-        .cloned()
-        .collect();
-    if let Some(slave) = cache.slave.as_deref().filter(|s| !s.is_empty()) {
-        request.set_slave(&[slave], &slaves, None);
-    }
-    if !cache.slaves.is_empty() {
-        let ids: Vec<&str> = cache.slaves.iter().map(String::as_str).collect();
-        request.set_slave(&ids, &slaves, None);
-    }
+    // 排序 / 测项 / 后端：与邀请流程共用同一套落地逻辑。
+    apply_selection_cache(&cache, &mut request, &config);
 
     if request.task.messageID.is_none() || request.task.chatID.is_none() {
         let text = lang.get("parse_task_name").unwrap_or("").to_string();
