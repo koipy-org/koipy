@@ -130,6 +130,7 @@ impl SubCollector {
 
     fn build_client(&self, timeout_secs: u64, proxy: Option<&str>) -> CollectorResult<reqwest::Client> {
         let mut builder = reqwest::Client::builder()
+            .tls_backend_preconfigured((*crate::tls::reqwest_tls_config()).clone())
             .timeout(Duration::from_secs(timeout_secs))
             .default_headers(self.header_map()?);
         if let Some(proxy) = proxy.or(self.network.httpProxy.as_deref()) {

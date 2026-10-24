@@ -348,6 +348,7 @@ async fn download_and_extract_twemoji(resources_dir: &Path, proxy: Option<&str>)
 
     // 对应原版 `ClientSession(headers={'user-agent': 'curl/8.0 koipy/1.0'})`。
     let mut builder = reqwest::Client::builder()
+        .tls_backend_preconfigured((*crate::tls::reqwest_tls_config()).clone())
         .user_agent("curl/8.0 koipy/1.0")
         .timeout(std::time::Duration::from_secs(600));
     if let Some(proxy) = proxy.map(str::trim).filter(|p| !p.is_empty()) {

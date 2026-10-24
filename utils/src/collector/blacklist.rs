@@ -98,7 +98,9 @@ impl BlacklistCollector {
     pub async fn collect(&self, proxy: Option<&str>) -> CollectorResult<(Vec<Option<String>>, Vec<Option<String>>)> {
         // reqwest 的代理是 client 级配置；原版同一次 collect 里所有请求共用
         // 同一个有效代理（kwargs 或 self.proxy），所以放在 client 上等价。
-        let mut builder = reqwest::Client::builder().user_agent(default_ua());
+        let mut builder = reqwest::Client::builder()
+            .tls_backend_preconfigured((*crate::tls::reqwest_tls_config()).clone())
+            .user_agent(default_ua());
         if let Some(proxy) = proxy.or(self.proxy.as_deref()) {
             let proxy = reqwest::Proxy::all(proxy).map_err(|e| CollectorError::Http(format!("invalid proxy: {e}")))?;
             builder = builder.proxy(proxy);

@@ -14,6 +14,7 @@ pub mod parser;
 pub mod resolve;
 pub mod safe;
 pub mod subconvet;
+pub mod tls;
 pub mod types;
 
 pub use error::{Error, Result};

@@ -56,6 +56,7 @@ impl Download {
         }
 
         let client = reqwest::Client::builder()
+            .tls_backend_preconfigured((*crate::tls::reqwest_tls_config()).clone())
             .user_agent(default_ua())
             .build()
             .map_err(|e| CollectorError::Download(format!("Download failed: {e}")))?;

@@ -449,15 +449,11 @@ fn add_pem_certs(store: &mut RootCertStore, reader: &mut dyn std::io::BufRead) -
 }
 
 fn load_root_store(spec: &SslContextSpec) -> Result<RootCertStore> {
-    let mut store = RootCertStore::empty();
-    if spec.use_system_roots {
-        let loaded = rustls_native_certs::load_native_certs();
-        for cert in loaded.certs {
-            if let Err(e) = store.add(cert) {
-                tracing::debug!("skip unusable system root: {e}");
-            }
-        }
-    }
+    let mut store = if spec.use_system_roots {
+        crate::tls::native_roots_without_blocked_ca()
+    } else {
+        RootCertStore::empty()
+    };
     // 内置开发 CA 总是加载（对应 create_miaospeed_ssl_context 的
     // load_verify_locations(cadata=KOIPY_CA_DATA)）。
     add_pem_certs(&mut store, &mut std::io::BufReader::new(KOIPY_CA_DATA.as_bytes()))?;
@@ -561,6 +557,9 @@ impl ServerCertVerifier for NoHostnameVerifier {
         _ocsp_response: &[u8],
         now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        if crate::tls::is_blocked_ca(end_entity) || intermediates.iter().any(crate::tls::is_blocked_ca) {
+            return Err(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer));
+        }
         let parsed = rustls::server::ParsedCertificate::try_from(end_entity)
             .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
         let algs = flat_verify_algorithms(&signature_algorithms());
@@ -615,7 +614,9 @@ pub fn build_client_config(spec: &SslContextSpec) -> Result<ClientConfig> {
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoHostnameVerifier { roots: Arc::new(roots) }))
     } else {
-        builder.with_root_certificates(roots)
+        let verifier = crate::tls::BlockedCaVerifier::new(Arc::new(roots))
+            .map_err(|e| Error::Transport(format!("tls verifier setup failed: {e}")))?;
+        builder.dangerous().with_custom_certificate_verifier(verifier)
     };
 
     // mTLS：Python 的 load_cert_chain 在任何 verify 模式下都生效。
