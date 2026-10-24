@@ -30,7 +30,7 @@ jobs:
           echo "KOIPY_TAG=v${VER}"
 
   build:
-    needs: [version, create-release]
+    needs: [version]
     strategy:
       fail-fast: false
       matrix:
