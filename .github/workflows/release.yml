@@ -1,12 +1,10 @@
 name: release
 
-# 与原版 nuitka-build-v2.yml 等效：tag 推送触发，也支持手动触发。
+# 任意分支推送即触发构建，也支持手动触发。
 # 版本号唯一来源是 workspace Cargo.toml 的 [workspace.package].version，
 # 不再需要原版的 patch.py / version.txt 两步生成。
 on:
   push:
-    tags:
-      - "v*"
   workflow_dispatch:
 
 permissions:
@@ -131,39 +129,17 @@ jobs:
           sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
           cat "${ARCHIVE}.sha256"
 
-      # 不走 upload-artifact（artifact 存储有配额），构建完直接传到 Release。
-      # release 由 create-release 预先建好，这里只负责上传本平台的两个文件；
-      # --clobber 让重跑时覆盖同名资产而不是报 already exists。
-      - name: Upload to release
-        shell: bash
-        working-directory: dist
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload "${{ needs.version.outputs.tag }}" \
-            koipy-${{ matrix.platform }}-${{ matrix.arch }}-* --clobber
-          gh release view "${{ needs.version.outputs.tag }}" --json assets --jq '.assets[].name'
-
-  # 必须先建好空 release：三个 build job 并行上传资产，如果让它们各自
-  # createRelease，会互相撞 422（already_exists）。
-  create-release:
-    needs: version
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Ensure release exists
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.version.outputs.tag }}
-        run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "release $TAG already exists, reuse it"
-          else
-            gh release create "$TAG" \
-              --target "${{ github.sha }}" \
-              --title "$TAG" \
-              --generate-notes
-          fi
+      # 工件保留期取 GitHub 允许的最短值（1 天），避免长期占用 artifact 配额。
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: koipy-${{ matrix.platform }}-${{ matrix.arch }}-${{ needs.version.outputs.tag }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+          retention-days: 1
+          if-no-files-found: error
 
   # docker:
   #   needs: version
