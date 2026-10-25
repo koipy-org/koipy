@@ -28,7 +28,7 @@ jobs:
           echo "KOIPY_TAG=v${VER}"
 
   build:
-    needs: [version]
+    needs: [version, create-release]
     strategy:
       fail-fast: false
       matrix:
@@ -125,7 +125,7 @@ jobs:
         shell: bash
         working-directory: dist
         run: |
-          ARCHIVE=$(ls koipy-${{ matrix.platform }}-${{ matrix.arch }}-*.zip koipy-${{ matrix.platform }}-${{ matrix.arch }}-*.tar.gz)
+          ARCHIVE="koipy-${{ matrix.platform }}-${{ matrix.arch }}-${{ needs.version.outputs.tag }}.${{ matrix.archive }}"
           sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
           cat "${ARCHIVE}.sha256"
 
@@ -140,6 +140,43 @@ jobs:
             dist/*.sha256
           retention-days: 1
           if-no-files-found: error
+
+      # 工件只留 1 天，长期保存靠 release；--clobber 让重跑时覆盖同名资产
+      # 而不是报 already exists。
+      - name: Upload to release
+        shell: bash
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ needs.version.outputs.tag }}" \
+            koipy-${{ matrix.platform }}-${{ matrix.arch }}-* --clobber
+          gh release view "${{ needs.version.outputs.tag }}" --json assets --jq '.assets[].name'
+
+  # 必须先建好空 release：三个 build job 并行上传资产，如果让它们各自
+  # createRelease，会互相撞 422（already_exists）。
+  create-release:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Ensure release exists
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists, reuse it"
+          else
+            # tag 已存在但 release 还没建时，带 --target 会报错，去掉重试一次。
+            gh release create "$TAG" \
+              --target "${{ github.sha }}" \
+              --title "$TAG" \
+              --generate-notes ||
+            gh release create "$TAG" \
+              --title "$TAG" \
+              --generate-notes
+          fi
 
   # docker:
   #   needs: version
