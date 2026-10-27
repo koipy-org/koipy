@@ -223,7 +223,7 @@ pub fn cleaning_geo(res: &[Value], runtime: &SlaveRuntimeOption, keys: &ResultKe
     let rows = zip_columns(&columns);
     // 按入口地址（倒数第二列）降序排（原版 sorted(key=x[-2], reverse=True)）。
     let mut sorted_rows = rows.clone();
-    sorted_rows.sort_by_key(|row| sort_value_desc(&row[row.len() - 2]));
+    sorted_rows.sort_by(|a, b| cmp_value_desc(&a[a.len() - 2], &b[b.len() - 2]));
 
     let mut sorted_data: Map<String, Value> = Map::new();
     for key in &out_keys {
@@ -265,7 +265,7 @@ pub fn cleaning_geo(res: &[Value], runtime: &SlaveRuntimeOption, keys: &ResultKe
     for (_, count) in &ct {
         let slice = &sorted_rows[slice_start..slice_start + count];
         let mut new_s = slice.to_vec();
-        new_s.sort_by_key(|row| sort_value_desc(&row[row.len() - 3]));
+        new_s.sort_by(|a, b| cmp_value_desc(&a[a.len() - 3], &b[b.len() - 3]));
         sorted_rows2.extend(new_s);
         slice_start += count;
     }
@@ -403,18 +403,19 @@ fn zip_columns(columns: &[Vec<Value>]) -> Vec<Vec<Value>> {
 
 /// 降序排序键（原版 `reverse=True`）：数值优先，字符串退化为字典序反转。
 /// 原版直接对 Python 值排序；这里等价转换为升序键。
-fn sort_value_desc(value: &Value) -> (u8, i128, String) {
-    match value {
-        Value::Number(n) => (0, -(n.as_f64().unwrap_or(0.0) as i128), String::new()),
-        Value::String(s) => (1, 0, reverse_string(s)),
-        Value::Null => (2, 0, String::new()),
-        other => (1, 0, reverse_string(&other.to_string())),
+/// Python `sorted(rows, key=lambda x: x[idx], reverse=True)` 的比较器。
+///
+/// 原版是**字符串降序**（例如入口地址 `"10.0.0.3" > "10.0.0.2" > "10.0.0.1"`）。
+/// 旧实现用「反转字符串后升序」近似降序 —— 那只对**首字符**最重要的场景成立，
+/// 这里把最后一个字符变成了最高位，结果等价于升序，整列顺序被倒过来。
+fn cmp_value_desc(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            let (x, y) = (x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0));
+            y.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Equal)
+        }
+        _ => value_to_string(b).cmp(&value_to_string(a)),
     }
-}
-
-/// 字符串降序 = 反转后升序。
-fn reverse_string(s: &str) -> String {
-    s.chars().rev().collect()
 }
 
 // ---------------------------------------------------------------------------
