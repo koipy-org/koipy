@@ -1380,7 +1380,12 @@ impl KoiDraw {
             .unwrap_or([0, 0, 0]);
         let mut text_image = image::RgbaImage::new(wm_width, wm_height);
         let mut tc = Canvas::from_image(text_image);
-        tc.draw_str(0, 0, &text, rgb, &wm_font, wm_font.scaled().ascent());
+        // 原版 `text_draw.text((0, 0), watermark_text, rgba, font=font)`，其中
+        // `rgba = rgb + (int(watermark.alpha),)`：**必须把 alpha 写进透明底**，
+        // 否则 `draw_str` 只改 RGB、alpha 仍为 0，后面的 alpha_composite 什么也合不进去
+        // （此前水印配置看起来「完全没生效」就是这个原因）。
+        let wm_alpha = watermark.alpha.clamp(0, 255) as u8;
+        tc.draw_str_rgba(0, 0, &text, rgb, wm_alpha, &wm_font, wm_font.scaled().ascent());
         text_image = tc.into_image();
         let rotated = rotate_bilinear(&text_image, watermark.angle as f32, image::Rgba([0, 0, 0, 0]));
 

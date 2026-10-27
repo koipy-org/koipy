@@ -351,6 +351,55 @@ impl Canvas {
         }
     }
 
+    /// 对应 PIL `ImageDraw.text((x, y), text, fill=rgba)` **画在透明底上**的效果。
+    ///
+    /// 与 [`Canvas::draw_str`] 的区别：那个只改 RGB（等价 PIL 的 `paste(mask)`，
+    /// 目标 alpha 不变），画在 alpha 全 0 的透明底上等于什么都没画。
+    /// PIL 的 `text` 在 RGBA 图上会按 `ink_alpha × 覆盖率` 写入 alpha 通道
+    /// （实测：`fill=(0,0,0,32)` → alpha 最大值 32，边缘更小），水印必须走这条路径。
+    pub fn draw_str_rgba(&mut self, x: i64, y: i64, text: &str, fill: [u8; 3], alpha: u8, font: &KoiFont, ascent: f32) {
+        let scaled = font.scaled();
+        let mut pen_x = x as f32;
+        let baseline = y as f32 + ascent;
+        for ch in text.chars() {
+            let gid = scaled.glyph_id(ch);
+            let mut glyph = scaled.scaled_glyph(ch);
+            glyph.position = ab_glyph::point(pen_x, baseline);
+            if let Some(outlined) = scaled.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                let ox = bounds.min.x as i64;
+                let oy = bounds.min.y as i64;
+                let (w, h) = (self.img.width() as i64, self.img.height() as i64);
+                outlined.draw(|gx: u32, gy: u32, c: f32| {
+                    if c <= 0.0 {
+                        return;
+                    }
+                    let (x, y) = (ox + gx as i64, oy + gy as i64);
+                    if x < 0 || y < 0 || x >= w || y >= h {
+                        return;
+                    }
+                    // 源色 = (fill, alpha)，目标通常是全透明；按 SrcOver 合成。
+                    let sa = (c * alpha as f32).clamp(0.0, 255.0);
+                    if sa <= 0.0 {
+                        return;
+                    }
+                    let d = self.img.get_pixel_mut(x as u32, y as u32);
+                    let da = d.0[3] as f32;
+                    let out_a = sa + da * (1.0 - sa / 255.0);
+                    if out_a <= 0.0 {
+                        return;
+                    }
+                    for (ch, &src) in fill.iter().enumerate() {
+                        let blended = (src as f32 * sa + d.0[ch] as f32 * da * (1.0 - sa / 255.0)) / out_a;
+                        d.0[ch] = blended.round().clamp(0.0, 255.0) as u8;
+                    }
+                    d.0[3] = out_a.round().clamp(0.0, 255.0) as u8;
+                });
+            }
+            pen_x += scaled.h_advance(gid);
+        }
+    }
+
     fn draw_char(&mut self, x: i64, y: i64, ch: char, fill: [u8; 3], font: &KoiFont, ascent: f32) {
         self.draw_str(x, y, &ch.to_string(), fill, font, ascent);
     }

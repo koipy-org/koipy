@@ -132,6 +132,68 @@ fn non_background_pixels(img: &Canvas, x0: i64, y0: i64, x1: i64, y1: i64, bg: [
     count
 }
 
+/// 回归：水印配置必须真正画到图上，且**按 `watermark.alpha` 半透明叠加**。
+///
+/// 曾经的 bug：`draw_watermark` 用 `draw_str` 画在 alpha 全 0 的透明底上，
+/// 只写了 RGB、alpha 仍是 0，最后 `alpha_composite` 合了个寂寞 —— 配置怎么改都看不出来。
+#[test]
+fn watermark_is_rendered_with_alpha() {
+    let render = |enable: bool| {
+        let mut cfg = test_cfg();
+        cfg.image.watermark.enable = enable;
+        cfg.image.watermark.text = "koipy".into();
+        cfg.image.watermark.alpha = 32;
+        cfg.image.watermark.size = 64;
+        let font = KoiFont::from_bytes(FONT.to_vec(), 38).unwrap();
+        KoiDraw::new(
+            KoiVariant::Koi,
+            "节点名称",
+            basic_table(),
+            cfg,
+            ExportLang::default(),
+            font,
+        )
+        .unwrap()
+        .render()
+        .unwrap()
+    };
+
+    let plain = render(false);
+    let marked = render(true);
+    assert_eq!(plain.size(), marked.size());
+
+    let mut changed = 0usize;
+    let mut over_bg = 0usize;
+    let mut strong = 0usize;
+    let mut min_channel = 255u8;
+    for y in 0..plain.height() {
+        for x in 0..plain.width() {
+            let a = plain.get_pixel(x, y);
+            let b = marked.get_pixel(x, y);
+            if a != b {
+                changed += 1;
+                // 只统计「白底上」的变化：黑字上的水印仍是黑的，不能拿来判断 alpha。
+                if a[0] == 255 && a[1] == 255 && a[2] == 255 {
+                    over_bg += 1;
+                    min_channel = min_channel.min(b[0]);
+                    if b[0] < 240 {
+                        strong += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(changed > 5_000, "开启水印后应有大量像素变化，实际 {changed}");
+    assert!(over_bg > 2_000, "水印应覆盖到背景区域，实际 {over_bg}");
+    // alpha=32 叠在白底上 → 约 255*(1-32/255)=223，绝不该是纯黑（0）。
+    assert!(
+        min_channel >= 150,
+        "水印应半透明叠加，白底上最暗通道 {min_channel} 太小（alpha 未生效？）"
+    );
+    // 笔画中心才该压到 ~223；边缘抗锯齿是 254 这种浅色，所以按「明显变暗」的像素数断言。
+    assert!(strong > 1_000, "水印笔画应有可见痕迹，实际明显变暗像素 {strong}");
+}
+
 #[test]
 fn koi_basic_render_structure() {
     let font = KoiFont::from_bytes(FONT.to_vec(), 38).unwrap();
