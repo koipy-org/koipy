@@ -151,18 +151,16 @@ pub fn cleaning_geo(res: &[Value], runtime: &SlaveRuntimeOption, keys: &ResultKe
             };
             let mtype = m.get("Type").and_then(Value::as_str).unwrap_or("");
             if mtype == "GEOIP_INBOUND" {
-                // region（原版 CN 分支会把 region 追加两次——复刻，不顺手修）
+                // region
+                // KI-002：原版 CN 分支曾把 region 追加两次，使「地区」列比其他列长 1，
+                // 重建入口表时按下标取列 → 地区整列错位一格（SG 显示成 CN）。
+                // 已与原版同步修正：每个矩阵只追加一次 region。
                 let mut region = main_stack_field(payload, "country_code");
                 region = region.trim().to_string();
                 if region.chars().count() > 2 {
                     let region2: String = region.chars().skip(2).collect();
                     region = region.chars().take(2).collect::<String>().to_uppercase();
-                    if region == "CN" {
-                        append_str(&mut inbound, &k.region, &region);
-                        append_str(&mut inbound, &k.detail_region, &region2);
-                    } else {
-                        append_str(&mut inbound, &k.detail_region, &region2);
-                    }
+                    append_str(&mut inbound, &k.detail_region, &region2);
                 } else {
                     append_str(&mut inbound, &k.detail_region, "-");
                 }

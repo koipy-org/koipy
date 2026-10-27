@@ -355,6 +355,80 @@ fn cleaning_geo_case() {
     assert_case(&base, "cleaning_geo", Value::Object(cleaned));
 }
 
+/// KI-002 回归：`CN<后缀>` 入口曾把「地区」追加两次，使该列比其他列长 1，
+/// 随后按下标重建入口表时整列错位一格（表现为某个 SG 入口显示成 CN）。
+/// 注意：差分基线只用 `USCommercial` / `JP`，覆盖不到这条路径，所以单独断言。
+#[test]
+fn cleaning_geo_cn_entrance_keeps_region_aligned() {
+    let k = koipy_bot::miaospeed::results::ResultKeys::from_pack(&builtin_language());
+    let runtime = SlaveRuntimeOption {
+        ipstack: Some(true),
+        entrance: Some(true),
+        ..Default::default()
+    };
+
+    let slot = |name: &str, cc: &str, ip: &str, out_ip: &str| {
+        let inbound = json!({
+            "MainStack": {"country_code": cc, "asn": 1, "organization": "IN",
+                          "asn_organization": "IN", "isp": "", "ip": ip},
+            "IPv4Stack": [ip], "IPv6Stack": []
+        })
+        .to_string();
+        let outbound = json!({
+            "MainStack": {"country_code": "JP", "asn": 2, "organization": "OUT",
+                          "asn_organization": "OUT", "isp": "", "ip": out_ip},
+            "IPv4Stack": [out_ip], "IPv6Stack": []
+        })
+        .to_string();
+        json!({
+            "Grouping": "",
+            "ProxyInfo": {"Name": name, "Address": "1.1.1.1", "Type": "ss"},
+            "InvokeDuration": 3,
+            "Matrices": [
+                {"Type": "GEOIP_INBOUND", "Payload": inbound},
+                {"Type": "GEOIP_OUTBOUND", "Payload": outbound},
+            ],
+        })
+    };
+
+    let res = vec![
+        slot("node-1", "SG", "10.0.0.3", "203.0.113.1"),
+        slot("node-2", "CNBeijing", "10.0.0.2", "203.0.113.2"),
+        slot("node-3", "US", "10.0.0.1", "203.0.113.3"),
+    ];
+
+    let cleaned = cleaning_geo(&res, &runtime, &k);
+    let inbound = cleaned
+        .get("inbound")
+        .and_then(Value::as_object)
+        .expect("inbound 表存在");
+
+    let regions: Vec<&str> = inbound[&k.region]
+        .as_array()
+        .expect("地区列是数组")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(regions, vec!["SG", "CN", "US"], "CN 入口不得让地区列错位");
+
+    // 所有列长度必须一致，否则下游按 Index 重建入口表时会整体串行。
+    let expected_len = regions.len();
+    for (name, column) in inbound {
+        if let Some(values) = column.as_array() {
+            assert_eq!(values.len(), expected_len, "列 {name} 长度与地区列不一致");
+        }
+    }
+
+    // 详细地区不受影响：CN 入口仍然保留后缀。
+    let details: Vec<&str> = inbound[&k.detail_region]
+        .as_array()
+        .expect("详细地区列是数组")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(details, vec!["-", "Beijing", "-"]);
+}
+
 #[test]
 fn accumulator_cases() {
     let base = baseline();

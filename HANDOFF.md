@@ -37,7 +37,11 @@ ResultCleaner、pyrogram 兼容的 Markdown 解析等），并做了绘图性能
 | `docs/perf/README.md` | Python vs Rust 性能基准（测量数据 + 结论） |
 | `README.md` | 构建/运行命令、进度、设计改进清单 |
 
-原项目在 `E:\Project\koipy`（Python，分支 `dev`）。**它是行为基线，只读不改。**
+原项目在 `E:\Project\koipy`（Python，当前检出分支 `build`）。**它是行为基线，只读不改。**
+
+> 例外（2026-10-26）：负责人要求修 `KI-002`（topo 地区列在 CN 入口之后错位），
+> 原版 `utils/cleaner.py` 已同步改掉那一处重复 append（未提交，工作区改动）。
+> 除这一处外，原版仍是只读基线。
 
 ---
 
