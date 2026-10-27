@@ -834,12 +834,13 @@ impl KoiDraw {
             let speedblock_y = self.cfg.linespace * (t + 2) + (self.cfg.linespace - ratio_height);
             let j = bisect_right(&speed_interval, *speed_v).saturating_sub(1);
             let c = &self.color.speed[j];
-            let block = Canvas::gradient_block(
+            let block = Canvas::c_block_grad(
                 self.cfg.speed_block_width,
                 ratio_height,
                 getrgb(&c.value)?,
                 getrgb(&c.end_color)?,
                 c.alpha.clamp(0, 255) as u8,
+                self.end_color_flag,
             );
             img.alpha_composite(&block, speedblock_x, speedblock_y);
             speedblock_x += self.cfg.speed_block_width;
@@ -878,12 +879,13 @@ impl KoiDraw {
             } else {
                 let color_obj = self.hit_color(key, &content_str);
                 let color_obj = ColorResolver::resolve_background_color(&style_map, key, t as usize, &color_obj, None);
-                let block = Canvas::gradient_block(
+                let block = Canvas::c_block_grad(
                     width_list[i],
                     ls,
                     getrgb(&color_obj.value)?,
                     getrgb(&color_obj.end_color)?,
                     color_obj.alpha.clamp(0, 255) as u8,
+                    self.end_color_flag,
                 );
                 img.alpha_composite(&block, width, ls * (t + 2));
             }
@@ -948,12 +950,13 @@ impl KoiDraw {
             }
             let percent_str = format!("{percent}%");
             let x = self.get_mid(start, start + wis[i], &percent_str);
-            let block = Canvas::gradient_block(
+            let block = Canvas::c_block_grad(
                 wis[i],
                 (raw_percent * ls as f64) as i64,
                 getrgb(&self.color.yes.value)?,
                 getrgb(&self.color.yes.end_color)?,
                 self.color.yes.alpha.clamp(0, 255) as u8,
+                self.end_color_flag,
             );
             img.alpha_composite(&block, start, y - 7);
             img.draw_str(x, y, &percent_str, font_c, &self.font, self.font.scaled().ascent());

@@ -194,6 +194,49 @@ fn watermark_is_rendered_with_alpha() {
     assert!(strong > 1_000, "水印笔画应有可见痕迹，实际明显变暗像素 {strong}");
 }
 
+/// 回归：`image.endColorsSwitch` 关闭时必须画纯色块，不能继续渐变。
+///
+/// 曾经 5 处色块（速度块 / 普通列 / 百分比条 / Pro 两处）都直接调
+/// `Canvas::gradient_block`，`KoiDraw::end_color_flag` 读进来了却没人用。
+#[test]
+fn end_colors_switch_disables_gradient() {
+    let render = |grad: bool| {
+        let mut cfg = test_cfg();
+        cfg.image.endColorsSwitch = grad;
+        let font = KoiFont::from_bytes(FONT.to_vec(), 38).unwrap();
+        let kd = KoiDraw::new(
+            KoiVariant::Koi,
+            "节点名称",
+            basic_table(),
+            cfg,
+            ExportLang::default(),
+            font,
+        )
+        .unwrap();
+        (kd.width_list.clone(), kd.cfg.linespace, kd.render().unwrap())
+    };
+
+    let (_, _, off) = render(false);
+    let (_, _, on) = render(true);
+
+    // 延迟列首行的配色 value=#8d8b8e、end_color=#ffffff：
+    // 纯色块整块都是 #8d8b8e；渐变块只有首行接近它，其余逐行变浅。
+    let solid_hits = |img: &Canvas| -> usize {
+        (0..img.width())
+            .flat_map(|x| (0..img.height()).map(move |y| (x, y)))
+            .filter(|(x, y)| {
+                let p = img.get_pixel(*x, *y);
+                p[0] == 0x8d && p[1] == 0x8b && p[2] == 0x8e
+            })
+            .count()
+    };
+    let (off_hits, on_hits) = (solid_hits(&off), solid_hits(&on));
+    assert!(
+        off_hits > on_hits * 2,
+        "关闭渐变后应出现大面积纯色块（off={off_hits}, on={on_hits}）"
+    );
+}
+
 #[test]
 fn koi_basic_render_structure() {
     let font = KoiFont::from_bytes(FONT.to_vec(), 38).unwrap();

@@ -222,7 +222,27 @@ impl Canvas {
             .put_pixel(x as u32, y as u32, Rgba([rgb[0], rgb[1], rgb[2], alpha]));
     }
 
-    /// 对应 `DrawUtils.c_block_grad`：垂直线性渐变色块。
+    /// 对应 `DrawUtils.color_block`：纯色块。
+    ///
+    /// ⚠️ 原版实现是 `rgba = getrgb(c.value) + (c.alpha,); rgba = rgba[:3]`，
+    /// 再 `Image.new('RGBA', size, rgba)` —— **alpha 被截掉后默认 255**，
+    /// 也就是说关掉渐变时色块是**不透明**的。这里必须逐字复刻，不能拿 `c.alpha`。
+    pub fn color_block(w: i64, h: i64, rgb: [u8; 3]) -> RgbaImage {
+        let w = w.max(0) as u32;
+        let h = h.max(0) as u32;
+        RgbaImage::from_pixel(w, h, Rgba([rgb[0], rgb[1], rgb[2], 255]))
+    }
+
+    /// 对应 `DrawUtils.c_block_grad(size, c, enable_grad)`：
+    /// `image.endColorsSwitch` 为 false 时退化成纯色块（`color_block`）。
+    pub fn c_block_grad(w: i64, h: i64, start: [u8; 3], end: [u8; 3], alpha: u8, enable_grad: bool) -> RgbaImage {
+        if !enable_grad {
+            return Self::color_block(w, h, start);
+        }
+        Self::gradient_block(w, h, start, end, alpha)
+    }
+
+    /// 垂直线性渐变色块（`c_block_grad` 在 `enable_grad=true` 时的实现）。
     pub fn gradient_block(w: i64, h: i64, start: [u8; 3], end: [u8; 3], alpha: u8) -> RgbaImage {
         let w = w.max(0) as u32;
         let h = h.max(0) as u32;
@@ -503,6 +523,38 @@ mod tests {
         let b = Canvas::gradient_block(10, 100, [0, 0, 0], [100, 0, 0], 255);
         assert_eq!(b.get_pixel(5, 0).0[0], 0);
         assert_eq!(b.get_pixel(5, 99).0[0], 99); // 100 * 99/100
+    }
+
+    /// `image.endColorsSwitch=false` 时必须退化成纯色块（原版 `c_block_grad` 的早退分支）。
+    #[test]
+    fn c_block_grad_disabled_is_solid_and_opaque() {
+        let b = Canvas::c_block_grad(10, 50, [10, 20, 30], [200, 100, 50], 64, false);
+        for y in 0..50 {
+            // 纯色：整块都是 value 色，且**不透明**（原版 `rgba[:3]` 丢掉了 alpha）。
+            assert_eq!(b.get_pixel(3, y).0, [10, 20, 30, 255], "y={y}");
+        }
+    }
+
+    #[test]
+    fn c_block_grad_enabled_keeps_gradient_and_alpha() {
+        let b = Canvas::c_block_grad(10, 50, [10, 20, 30], [200, 100, 50], 64, true);
+        assert_eq!(b.get_pixel(3, 0).0, [10, 20, 30, 64]);
+        assert!(b.get_pixel(3, 49).0[0] > 10, "启用渐变时应逐行过渡");
+        assert_eq!(b.get_pixel(3, 49).0[3], 64, "渐变分支保留 c.alpha");
+    }
+
+    /// 回归：`draw_str_rgba` 必须把 alpha 写进透明底（`draw_str` 只写 RGB，等于不可见）。
+    #[test]
+    fn draw_str_rgba_writes_alpha() {
+        let mut c = Canvas::new(200, 60, [255, 255, 255, 0]);
+        let f = font();
+        c.draw_str_rgba(0, 0, "koipy", [0, 0, 0], 32, &f, f.scaled().ascent());
+        let max_alpha = (0..c.width())
+            .flat_map(|x| (0..c.height()).map(move |y| (x, y)))
+            .map(|(x, y)| c.get_pixel(x, y)[3])
+            .max()
+            .unwrap_or(0);
+        assert_eq!(max_alpha, 32, "alpha 应等于传入值（PIL: fill alpha × 覆盖率）");
     }
 
     #[test]

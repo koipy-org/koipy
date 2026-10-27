@@ -344,12 +344,13 @@ impl ProDraw {
             let speedblock_y = start_y + (inner.cfg.linespace - ratio_height);
             let j = bisect_right(&speed_interval, *speed_v).saturating_sub(1);
             let c = &inner.color.speed[j];
-            let block = Canvas::gradient_block(
+            let block = Canvas::c_block_grad(
                 inner.cfg.speed_block_width,
                 ratio_height,
                 getrgb(&c.value)?,
                 getrgb(&c.end_color)?,
                 c.alpha.clamp(0, 255) as u8,
+                inner.end_color_flag,
             );
             img.alpha_composite(&block, speedblock_x, speedblock_y);
             speedblock_x += inner.cfg.speed_block_width;
@@ -382,12 +383,13 @@ impl ProDraw {
                 } else {
                     let c = inner.hit_color(key, content);
                     let c = ColorResolver::resolve_background_color(&style_map, key, t, &c, Some(s_idx));
-                    let block = Canvas::gradient_block(
+                    let block = Canvas::c_block_grad(
                         width_list[i],
                         ls,
                         getrgb(&c.value)?,
                         getrgb(&c.end_color)?,
                         c.alpha.clamp(0, 255) as u8,
+                        inner.end_color_flag,
                     );
                     img.alpha_composite(&block, width, current_y);
                 }
