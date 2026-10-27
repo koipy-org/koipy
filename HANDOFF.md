@@ -131,6 +131,23 @@ ResultCleaner、pyrogram 兼容的 Markdown 解析等），并做了绘图性能
 
 ---
 
+### 3.4 第六轮：实机报障修复（2026-10-27）
+
+负责人又报了三处「配置/交互没生效」，均已修复并加了回归守卫（细节见
+`docs/compat/known-issues.md` 的 FIX-005 ~ FIX-008）：
+
+| 项 | 根因 | 修复 |
+| --- | --- | --- |
+| 绘图水印配置完全不生效 | `draw_watermark` 用 `draw_str` 在透明底上画字，只写 RGB、alpha 恒 0 → 合成不出任何东西 | 新增 `Canvas::draw_str_rgba`（覆盖率 × alpha 写入 alpha 通道，对齐 PIL 实测行为） |
+| `endColorsSwitch: false` 仍然渐变 | `KoiDraw::end_color_flag` 读了但没人用，5 处色块一律 `gradient_block` | 新增 `Canvas::c_block_grad/color_block`，5 处调用点全部接线 |
+| 进度期间没有「🛑中止测试」 | `SubmitTask` 发的是无键盘的「⏳任务已提交」；观察者照搬 guest 的 `contain_speed()` 判断；多后端传 `None` | 先 plan 再按原版发 submission 文案+键盘；`with_stop_button` 恒 true；多后端按 is_speed 传 `STOP_IKM` |
+| （排查中发现）拓扑表行序反了 | `sort_value_desc` 用「反转字符串后升序」近似降序，方向整体反 | 改用 `cmp_value_desc` 比较器；FIX-004 的回归测试随之转绿 |
+
+> 质量门：`cargo clippy --workspace --all-targets -D warnings` 0 告警；
+> `cargo test --workspace -j 2` 仅剩既有的 `perf_bench_all`（需 `PERF_CONFIG`）为红。
+
+---
+
 ## 4. 未完成 / 未验证
 
 ### 4.1 当前工作区状态（2026-10-12，**未提交**）
