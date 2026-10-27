@@ -632,24 +632,40 @@ async fn send_action(
             Ok(())
         }
         Action::SubmitTask { command, args, options } => {
-            // 原版流程：先回执（拿到 bot 自己那条消息），再异步执行并编辑它。
-            let sent = send_reply_with_markup(client, message, "⏳任务已提交", Format::Plain, None, mode).await?;
+            // 原版 `submit.py::submit_chat` 的顺序：**先**构造 slavereq，再用
+            // `_submission_text` + `_submission_keyboard` 发回执 —— 回执从一开始就带
+            // 「实时渲染 / 🛑中止测试」键盘，测试期间随时能中止。
+            // （此前先发一条没有键盘的「⏳任务已提交」，进度编辑又只在测速项时补
+            //   STOP_IKM，于是 ping/topo 任务全程没有中止按钮。）
             let ctx = context_from_message(message);
+            let Some(executor) = state.task_executor() else {
+                send_reply(
+                    client,
+                    message,
+                    "❌任务执行链路尚未接入".to_string(),
+                    Format::Plain,
+                    mode,
+                )
+                .await?;
+                return Ok(());
+            };
+            let plan = match executor.plan(&ctx, state, &command, &args, &options) {
+                Ok(plan) => plan,
+                Err(text) => {
+                    send_reply(client, message, text, Format::Plain, mode).await?;
+                    return Ok(());
+                }
+            };
+            let lang = state.language();
+            let text = crate::query::submission_text(&lang, &plan.request);
+            let buttons = crate::query::submission_keyboard(&lang, &plan.request);
+            let input = build_input(&text, Format::Plain, mode).reply_markup(ops::markup_from_buttons(&buttons));
+            let sent = message.reply(input).await.map_err(Error::from)?;
             let chat_id = message.peer_id().bot_api_dialog_id_unchecked();
             let job_state = std::sync::Arc::clone(state);
             let job_client = client.clone();
             tokio::spawn(async move {
-                crate::miaospeed::job::run_task_job(
-                    job_client,
-                    job_state,
-                    ctx,
-                    chat_id,
-                    sent.id(),
-                    command,
-                    args,
-                    options,
-                )
-                .await;
+                crate::miaospeed::job::run_task_job(job_client, job_state, chat_id, sent.id(), plan).await;
             });
             Ok(())
         }

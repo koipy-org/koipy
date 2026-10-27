@@ -297,7 +297,7 @@ impl SingleBackendProgressObserver {
         }
     }
 
-    fn stop_keyboard(&self) -> Option<Vec<Vec<InlineButton>>> {
+    pub(crate) fn stop_keyboard(&self) -> Option<Vec<Vec<InlineButton>>> {
         // 对应原版 `keyboard = STOP_IKM if contain_speed() else None`：
         // 文案/回调统一走 `ui::stop_ikm`（此前误用硬编码串 `koipy:speedstop`）。
         self.with_stop_button.then(|| super::ui::stop_ikm(self.lang.as_ref()))

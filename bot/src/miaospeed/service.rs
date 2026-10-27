@@ -193,7 +193,10 @@ impl MiaoSpeedTaskService {
             crate::miaospeed::progress::SingleBackendProgressObserver::new(self.lang.clone(), self.keys.clone());
         observer.sink = sink;
         observer.core_label = crate::miaospeed::progress::task_core_label(request);
-        observer.with_stop_button = request.contain_speed();
+        // 原版 chat 路径的进度键盘恒为 `CONNTESTIKM(2)`（实时渲染 + 🛑中止测试），
+        // **与测项无关**；此前照搬了 guest 内联路径的 `STOP_IKM if contain_speed()`，
+        // 于是 ping/topo 任务的进度编辑会把中止按钮抹掉。
+        observer.with_stop_button = true;
         observer
     }
 
@@ -337,12 +340,15 @@ impl MiaoSpeedTaskService {
             .iter()
             .map(|s| (s.id.clone().unwrap_or_default(), s.comment.clone()))
             .collect();
+        // 原版 `MultiBackendProgressObserver(..., STOP_IKM if is_speed else None, ...)`：
+        // 多后端测速同样要在进度消息上保留「🛑中止测试」。
+        let multi_keyboard = is_speed.then(|| super::ui::stop_ikm(self.lang.as_ref()));
         let multi_observer = Arc::new(tokio::sync::Mutex::new(MultiBackendProgressObserver::new(
             task_request.task.botMsgChatID.unwrap_or(0),
             task_request.task.botMsgID.unwrap_or(0),
             task_request.proxies.len(),
             &comments,
-            None,
+            multi_keyboard,
             self.lang.clone(),
             // 线上路径：多后端进度同样走「编辑队列」。
             self.progress_sink_for(task_request),
@@ -528,6 +534,43 @@ async fn run_backend(
                 },
                 request_config: built_config.to_wire_value(),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::miaospeed::task_types::TaskRequest;
+
+    fn service() -> MiaoSpeedTaskService {
+        MiaoSpeedTaskService::new(
+            Arc::new(ConnectionRegistry::default()),
+            Arc::new(crate::state::builtin_language()),
+        )
+    }
+
+    /// 原版 chat 路径的进度键盘恒为 `CONNTESTIKM(2)`：无论测项是什么都带「🛑中止测试」。
+    ///
+    /// 回归：此前 `with_stop_button = contain_speed()`，ping/topo 任务的进度编辑会把
+    /// 中止按钮抹掉，测试期间无从取消。
+    #[test]
+    fn single_observer_always_keeps_stop_button() {
+        for items in [&["ping"][..], &["download"][..], &["topo"][..]] {
+            let mut request = TaskRequest::default();
+            for name in items {
+                request.items.push(koipy_core::types::items::ItemType {
+                    name: (*name).to_string(),
+                    script: None,
+                });
+            }
+            let observer = service().build_single_observer(&request, None);
+            assert!(observer.with_stop_button, "测项 {items:?} 的进度观察者必须保留中止按钮");
+            let board = observer.stop_keyboard().expect("应生成中止键盘");
+            assert_eq!(board.len(), 1);
+            assert_eq!(board[0][0].callback_data, crate::query::Api::SPEED_STOP);
         }
     }
 }

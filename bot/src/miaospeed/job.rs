@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::command::MessageContext;
 use crate::miaospeed::publishing;
 use crate::queue::MessageOps;
 use crate::queue::ws_message::{ImageData, ImageSendPriority};
@@ -15,16 +14,16 @@ use crate::state::AppState;
 use crate::telegram::ops::TelegramOps;
 
 /// 执行一次任务并把进度/结果回传到 `bot_msg_id`。
+///
+/// `plan` 由调用方（telegram 层）在**发回执之前**构造好：原版
+/// `submit.py::submit_chat` 也是先有 `slavereq` 才能拼出带键盘的提交文案。
 #[allow(clippy::too_many_arguments)]
 pub async fn run_task_job(
     client: grammers_client::Client,
     state: Arc<AppState>,
-    ctx: MessageContext,
     chat_id: i64,
     bot_msg_id: i32,
-    command: String,
-    args: Vec<String>,
-    options: Value,
+    plan: crate::command::impls::task::TaskPlan,
 ) {
     let mut ops = TelegramOps::new(client, crate::telegram::resolve_parse_mode(&state.config()));
     let Some(executor) = state.task_executor() else {
@@ -32,13 +31,7 @@ pub async fn run_task_job(
         return;
     };
 
-    let mut plan = match executor.plan(&ctx, &state, &command, &args, &options) {
-        Ok(plan) => plan,
-        Err(text) => {
-            edit(&mut ops, chat_id, bot_msg_id, &text).await;
-            return;
-        }
-    };
+    let mut plan = plan;
 
     // 任务会话登记（对应原版 `submit.py::_create_chat_context` + `track`）：
     // 回执消息坐标 → task_id，供「停止测速」回调反查连接键。守卫析构即注销。
@@ -64,7 +57,7 @@ pub async fn run_task_job(
         return;
     }
     // 2) 执行（MS-03 单后端 / MS-04 多后端）。
-    let invoker = ctx.sender_id.map(|id| id.to_string()).unwrap_or_default();
+    let invoker = plan.request.task.creator.map(|id| id.to_string()).unwrap_or_default();
     // 对应 `submit.py:184`：准备就绪后按 creator 缓存，供 `/re` 复用。
     if let Some(creator) = plan.request.task.creator {
         crate::cache::store_slave_request(creator, &plan.request);
