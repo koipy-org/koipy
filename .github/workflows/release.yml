@@ -28,7 +28,7 @@ jobs:
           echo "KOIPY_TAG=v${VER}"
 
   build:
-    needs: [version, create-release]
+    needs: [version]
     strategy:
       fail-fast: false
       matrix:
@@ -65,10 +65,15 @@ jobs:
       # 编译，否则会拿 glibc 的 gcc 编出 ABI 不匹配的静态库。
       - name: Install musl toolchain
         if: matrix.platform == 'linux'
+        uses: awalsh128/cache-apt-pkgs-action@v1
+        with:
+          packages: musl-tools
+          version: 1.0
+
+      - name: Point musl targets at musl-gcc
+        if: matrix.platform == 'linux'
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
           {
             echo "CC_x86_64_unknown_linux_musl=musl-gcc"
             echo "CC_aarch64_unknown_linux_musl=musl-gcc"
@@ -130,6 +135,7 @@ jobs:
           cat "${ARCHIVE}.sha256"
 
       # 工件保留期取 GitHub 允许的最短值（1 天），避免长期占用 artifact 配额。
+      # 三个平台并行上传，最后由 publish job 统一下载后发 release。
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -141,45 +147,32 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-      # 工件只留 1 天，长期保存靠 release；--clobber 让重跑时覆盖同名资产
-      # 而不是报 already exists。
-      - name: Upload to release
-        shell: bash
-        working-directory: dist
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          gh release upload "${{ needs.version.outputs.tag }}" \
-            koipy-${{ matrix.platform }}-${{ matrix.arch }}-* --clobber
-          gh release view "${{ needs.version.outputs.tag }}" --json assets --jq '.assets[].name'
-
-  # 必须先建好空 release：三个 build job 并行上传资产，如果让它们各自
-  # createRelease，会互相撞 422（already_exists）。
-  create-release:
-    needs: version
+  # 三个平台各自上传资产会互相撞 422，所以统一在这里收口：
+  # 先取回全部工件，再一次性建 release。build 全绿才会执行。
+  publish:
+    needs: [version, build]
     runs-on: ubuntu-24.04
     steps:
-      - name: Ensure release exists
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List assets
         shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # 本 job 不 checkout，没有 .git，gh 无法自行推断仓库，必须显式指定。
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.version.outputs.tag }}
-        run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "release $TAG already exists, reuse it"
-          else
-            # tag 已存在但 release 还没建时，带 --target 会报错，去掉重试一次。
-            gh release create "$TAG" \
-              --target "${{ github.sha }}" \
-              --title "$TAG" \
-              --generate-notes ||
-            gh release create "$TAG" \
-              --title "$TAG" \
-              --generate-notes
-          fi
+        run: ls -lh dist
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
 
   # docker:
   #   needs: version
