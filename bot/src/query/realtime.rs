@@ -7,6 +7,9 @@
 //!
 //! 鉴权（`call.from_user.id in CONFIG.user`）与 I/O 留在 telegram 层。
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use crate::miaospeed::progress::ProgressLang;
 use crate::miaospeed::ui::{conntest_ikm, conntest_ikm2};
 use crate::query::{Api, InlineButton, strip_scheme};
@@ -28,6 +31,35 @@ pub fn realtime_toggle_target(first_button_data: &str) -> RealtimeKeyboard {
     } else {
         RealtimeKeyboard::Normal
     }
+}
+
+/// 「实时渲染」开关的进程级状态：`(chat_id, message_id) -> 是否开启`。
+///
+/// 原版每次发进度都去读 `bot_message.reply_markup.inline_keyboard[0][0]` 判断当前
+/// 状态（一次 `get_messages` RPC）；grammers 侧读不到已有按钮，且每次进度都发 RPC
+/// 代价太大，因此改为在点击回调时记下状态。任务结束时由
+/// [`clear_realtime_state`] 清掉，避免残留。
+fn realtime_states() -> &'static Mutex<HashMap<(i64, i64), bool>> {
+    static STATES: OnceLock<Mutex<HashMap<(i64, i64), bool>>> = OnceLock::new();
+    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 记录某条任务消息的实时渲染开关状态。
+pub fn set_realtime_enabled(chat_id: i64, message_id: i64, enabled: bool) {
+    let mut guard = realtime_states().lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert((chat_id, message_id), enabled);
+}
+
+/// 读取某条任务消息的实时渲染开关状态（默认关闭）。
+pub fn realtime_enabled(chat_id: i64, message_id: i64) -> bool {
+    let guard = realtime_states().lock().unwrap_or_else(|e| e.into_inner());
+    guard.get(&(chat_id, message_id)).copied().unwrap_or(false)
+}
+
+/// 任务结束时清理状态（`delete_task_messages` 调用）。
+pub fn clear_realtime_state(chat_id: i64, message_id: i64) {
+    let mut guard = realtime_states().lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(&(chat_id, message_id));
 }
 
 /// 按目标键盘构建按钮矩阵（对应原版 `edit_reply_markup(CONNTESTIKM/2)`）。
@@ -61,6 +93,15 @@ mod tests {
             realtime_toggle_target("koipy:/api/speed?action=realtime"),
             RealtimeKeyboard::Realtime
         );
+    }
+
+    #[test]
+    fn realtime_state_roundtrip() {
+        assert!(!realtime_enabled(1, 2), "默认关闭");
+        set_realtime_enabled(1, 2, true);
+        assert!(realtime_enabled(1, 2));
+        clear_realtime_state(1, 2);
+        assert!(!realtime_enabled(1, 2), "清理后回到关闭");
     }
 
     #[test]

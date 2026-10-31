@@ -254,6 +254,12 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
             let target = crate::query::realtime_toggle_target(&String::from_utf8_lossy(query.data()));
             let lang = state.language();
             let buttons = crate::query::realtime_keyboard(target, &*lang);
+            // 记下开关状态：后续的进度编辑要沿用（原版是每次读消息上的按钮判断）。
+            crate::query::set_realtime_enabled(
+                msg.peer_id().bot_api_dialog_id_unchecked(),
+                i64::from(msg.id()),
+                target == crate::query::RealtimeKeyboard::Realtime,
+            );
             msg.edit(reedit_input(msg).reply_markup(markup_from_buttons(&buttons)))
                 .await
                 .map_err(crate::Error::from)

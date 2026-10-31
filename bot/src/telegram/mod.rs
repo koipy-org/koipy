@@ -872,6 +872,8 @@ pub(crate) async fn delete_task_messages(
     bot_msg_id: i32,
     user_msg_id: Option<i64>,
 ) {
+    // 任务结束：清掉这条消息的实时渲染开关状态。
+    crate::query::clear_realtime_state(chat_id, i64::from(bot_msg_id));
     let _ = ops.delete_message(chat_id, bot_msg_id, true).await;
     let is_private = matches!(
         grammers_client::session::types::PeerId::from_bot_api_dialog_id(chat_id).map(|p| p.kind()),

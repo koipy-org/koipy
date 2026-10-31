@@ -182,8 +182,8 @@ impl MiaoSpeedTaskService {
 
     /// 构造单后端进度观察者（对应原版 `SingleBackendProgressObserver(...)`）。
     ///
-    /// 原版在 `on_progress` 里从 `request` 现算 `task_core_label` 与
-    /// `contain_speed()`；Rust 侧观察者不持有 request，故在此注入。
+    /// 原版在 `on_progress` 里从 `request` 现算 `task_core_label`、`contain_speed()`
+    /// 与实时渲染的前置条件；Rust 侧观察者不持有 request，故在此注入。
     fn build_single_observer(
         &self,
         request: &TaskRequest,
@@ -193,10 +193,23 @@ impl MiaoSpeedTaskService {
             crate::miaospeed::progress::SingleBackendProgressObserver::new(self.lang.clone(), self.keys.clone());
         observer.sink = sink;
         observer.core_label = crate::miaospeed::progress::task_core_label(request);
-        // 原版 chat 路径的进度键盘恒为 `CONNTESTIKM(2)`（实时渲染 + 🛑中止测试），
-        // **与测项无关**；此前照搬了 guest 内联路径的 `STOP_IKM if contain_speed()`，
-        // 于是 ping/topo 任务的进度编辑会把中止按钮抹掉。
-        observer.with_stop_button = true;
+        observer.chat_id = request.task.botMsgChatID.unwrap_or(0);
+        observer.message_id = request.task.botMsgID.unwrap_or(0);
+        // 实时渲染的静态条件，对应原版 `RealtimeRenderer.render` 开头的早退判断：
+        // `metadata.total > 1` / `output ∉ {image, video}` / `not contain_speed()` → 直接返回。
+        // 单后端与节点数额度在发进度时按 `client` 现算（见 `progress_keyboard`）。
+        let output = request
+            .runtime
+            .output
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(crate::miaospeed::task_types::OUTPUT_IMAGE);
+        observer.realtime_possible = request.contain_speed()
+            && matches!(
+                output,
+                crate::miaospeed::task_types::OUTPUT_IMAGE | crate::miaospeed::task_types::OUTPUT_VIDEO
+            );
         observer
     }
 
@@ -544,6 +557,7 @@ mod tests {
 
     use super::*;
     use crate::miaospeed::task_types::TaskRequest;
+    use koipy_core::miaospeed::{SlaveRequest, SlaveRequestBasics, SlaveRequestMatrixEntry, SlaveRequestOptions};
 
     fn service() -> MiaoSpeedTaskService {
         MiaoSpeedTaskService::new(
@@ -552,25 +566,122 @@ mod tests {
         )
     }
 
-    /// 原版 chat 路径的进度键盘恒为 `CONNTESTIKM(2)`：无论测项是什么都带「🛑中止测试」。
-    ///
-    /// 回归：此前 `with_stop_button = contain_speed()`，ping/topo 任务的进度编辑会把
-    /// 中止按钮抹掉，测试期间无从取消。
-    #[test]
-    fn single_observer_always_keeps_stop_button() {
-        for items in [&["ping"][..], &["download"][..], &["topo"][..]] {
-            let mut request = TaskRequest::default();
-            for name in items {
-                request.items.push(koipy_core::types::items::ItemType {
-                    name: (*name).to_string(),
-                    script: None,
-                });
-            }
-            let observer = service().build_single_observer(&request, None);
-            assert!(observer.with_stop_button, "测项 {items:?} 的进度观察者必须保留中止按钮");
-            let board = observer.stop_keyboard().expect("应生成中止键盘");
-            assert_eq!(board.len(), 1);
-            assert_eq!(board[0][0].callback_data, crate::query::Api::SPEED_STOP);
+    fn request_with(items: &[&str], output: Option<&str>) -> TaskRequest {
+        let mut request = TaskRequest::default();
+        request.task.botMsgChatID = Some(100);
+        request.task.botMsgID = Some(7);
+        request.runtime.output = output.map(str::to_string);
+        for name in items {
+            request.items.push(koipy_core::types::items::ItemType {
+                name: (*name).to_string(),
+                script: None,
+            });
         }
+        request
+    }
+
+    /// 不连网的客户端：只用它的 `nodes.len()` / `metadata.total` 做键盘判定。
+    fn client_with(nodes: usize, total: usize) -> crate::miaospeed::client::MiaoSpeedClient {
+        let slave = koipy_core::config::model::MiaoSpeedSlave {
+            address: Some("127.0.0.1:9".to_string()),
+            tls: false,
+            token: Some("t".to_string()),
+            ..Default::default()
+        };
+        let request = SlaveRequest {
+            Options: SlaveRequestOptions {
+                Filter: String::new(),
+                Matrices: vec![SlaveRequestMatrixEntry::ping()],
+            },
+            Basics: SlaveRequestBasics {
+                ID: "t".to_string(),
+                Slave: "fake".to_string(),
+                SlaveName: "fake".to_string(),
+                Invoker: String::new(),
+                Version: String::new(),
+            },
+            ..Default::default()
+        };
+        let nodes = (0..nodes)
+            .map(|i| serde_json::json!({ "name": format!("n{i}") }))
+            .collect();
+        crate::miaospeed::client::MiaoSpeedClient::new(
+            slave,
+            request,
+            nodes,
+            crate::miaospeed::domain::BackendRunMetadata { index: 0, total },
+        )
+        .unwrap()
+    }
+
+    fn callbacks(board: &[Vec<crate::query::InlineButton>]) -> Vec<String> {
+        board.iter().flatten().map(|b| b.callback_data.clone()).collect()
+    }
+
+    /// 中止按钮：无论测项是什么，进度键盘都必须带「🛑中止测试」。
+    #[test]
+    fn progress_keyboard_always_has_stop_button() {
+        for items in [&["TEST_PING_RTT"][..], &["SPEED_AVERAGE"][..], &["GEOIP_INBOUND"][..]] {
+            let observer = service().build_single_observer(&request_with(items, None), None);
+            let board = observer.progress_keyboard(&client_with(3, 1));
+            assert!(
+                callbacks(&board).iter().any(|c| c == crate::query::Api::SPEED_STOP),
+                "测项 {items:?} 的进度键盘必须带中止按钮"
+            );
+        }
+    }
+
+    /// 实时渲染按钮的出现条件：单后端 + 测速 + 输出 image/video + 节点数不超额度。
+    #[test]
+    fn progress_keyboard_realtime_gating() {
+        // 非测速（只有 ping）：不出现实时按钮。
+        let observer = service().build_single_observer(&request_with(&["TEST_PING_RTT"], None), None);
+        assert_eq!(
+            callbacks(&observer.progress_keyboard(&client_with(3, 1))),
+            vec![crate::query::Api::SPEED_STOP]
+        );
+
+        // 测速 + image：出现实时按钮（默认关闭态 → SPEED_REALTIME）。
+        let observer = service().build_single_observer(&request_with(&["SPEED_AVERAGE"], None), None);
+        assert_eq!(
+            callbacks(&observer.progress_keyboard(&client_with(3, 1))),
+            vec![crate::query::Api::SPEED_REALTIME, crate::query::Api::SPEED_STOP]
+        );
+
+        // 输出 json：实时渲染无意义 → 不出现。
+        let observer = service().build_single_observer(&request_with(&["SPEED_AVERAGE"], Some("json")), None);
+        assert_eq!(
+            callbacks(&observer.progress_keyboard(&client_with(3, 1))),
+            vec![crate::query::Api::SPEED_STOP]
+        );
+
+        // 节点数超过实时额度（默认 40）→ 不出现。
+        let observer = service().build_single_observer(&request_with(&["SPEED_AVERAGE"], None), None);
+        assert_eq!(
+            callbacks(&observer.progress_keyboard(&client_with(41, 1))),
+            vec![crate::query::Api::SPEED_STOP]
+        );
+
+        // 多后端 → 不出现（原版 `metadata.total > 1` 直接返回）。
+        assert_eq!(
+            callbacks(&observer.progress_keyboard(&client_with(3, 2))),
+            vec![crate::query::Api::SPEED_STOP]
+        );
+    }
+
+    /// 用户点过「实时渲染」后，后续进度编辑要沿用开启态（CONNTESTIKM2）。
+    #[test]
+    fn progress_keyboard_follows_realtime_toggle_state() {
+        let observer = service().build_single_observer(&request_with(&["SPEED_AVERAGE"], None), None);
+        crate::query::set_realtime_enabled(100, 7, true);
+        assert_eq!(
+            callbacks(&observer.progress_keyboard(&client_with(3, 1))),
+            vec![crate::query::Api::SPEED_REALTIME2, crate::query::Api::SPEED_STOP]
+        );
+        crate::query::clear_realtime_state(100, 7);
+        assert_eq!(
+            callbacks(&observer.progress_keyboard(&client_with(3, 1))),
+            vec![crate::query::Api::SPEED_REALTIME, crate::query::Api::SPEED_STOP]
+        );
     }
 }

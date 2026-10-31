@@ -267,8 +267,13 @@ pub struct SingleBackendProgressObserver {
     pub update_interval_secs: f64,
     pub lang: Arc<dyn ProgressLang>,
     pub keys: ResultKeys,
-    /// 是否带「停止测试」按钮（对应 contain_speed 时的 STOP_IKM）。
-    pub with_stop_button: bool,
+    /// 实时渲染的**静态前置条件**：测速项 + 输出形态是 image/video
+    /// （对应原版 `RealtimeRenderer.render` 开头那段早退判断；单后端条件在
+    /// 发布时按 `client.metadata.total` 判定）。
+    pub realtime_possible: bool,
+    /// 任务消息坐标：用于读取「实时渲染」开关的当前状态。
+    pub chat_id: i64,
+    pub message_id: i64,
     /// 对应原版 `task_core_label(request)`：1=速度 / 2=拓扑 / 3=连通性。
     /// 原版由 observer 从 request 现算；Rust 侧在构造时注入（observer 不持有 request）。
     pub core_label: i32,
@@ -278,7 +283,7 @@ impl std::fmt::Debug for SingleBackendProgressObserver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SingleBackendProgressObserver")
             .field("update_interval_secs", &self.update_interval_secs)
-            .field("with_stop_button", &self.with_stop_button)
+            .field("realtime_possible", &self.realtime_possible)
             .field("core_label", &self.core_label)
             .finish_non_exhaustive()
     }
@@ -292,15 +297,35 @@ impl SingleBackendProgressObserver {
             update_interval_secs: 4.0,
             lang,
             keys,
-            with_stop_button: false,
+            realtime_possible: false,
+            chat_id: 0,
+            message_id: 0,
             core_label: 0,
         }
     }
 
-    pub(crate) fn stop_keyboard(&self) -> Option<Vec<Vec<InlineButton>>> {
-        // 对应原版 `keyboard = STOP_IKM if contain_speed() else None`：
-        // 文案/回调统一走 `ui::stop_ikm`（此前误用硬编码串 `koipy:speedstop`）。
-        self.with_stop_button.then(|| super::ui::stop_ikm(self.lang.as_ref()))
+    /// 进度消息的键盘（对应原版 `SingleBackendProgressObserver.on_progress` 里那段选择）。
+    ///
+    /// 原版逻辑：`keyboard = CONNTESTIKM2 if realtime_enabled else CONNTESTIKM`，
+    /// 实时渲染真正开始时才渲染图片；Rust 侧把「按钮」和「渲染」解耦 ——
+    /// 按钮只在**后端真的开始测试**（第一条进度帧）且条件满足时出现：
+    ///
+    /// - 单后端（`client.metadata.total <= 1`）；
+    /// - 测速项 + `runtime.output ∈ {image, video}`（`realtime_possible`）；
+    /// - 节点数不超过实时额度（原版超限时另发一条提示，且不渲染实时图）。
+    ///
+    /// 不满足时只保留「🛑中止测试」（chat 路径恒有）。
+    pub(crate) fn progress_keyboard(&self, client: &MiaoSpeedClient) -> Vec<Vec<InlineButton>> {
+        let lang = self.lang.as_ref();
+        let limit = realtime_limit(client.metadata.total, super::ui::REALTIME_LIMIT);
+        if !self.realtime_possible || client.metadata.total > 1 || client.nodes.len() > limit {
+            return super::ui::stop_ikm(lang);
+        }
+        if crate::query::realtime_enabled(self.chat_id, self.message_id) {
+            super::ui::conntest_ikm2(lang)
+        } else {
+            super::ui::conntest_ikm(lang)
+        }
     }
 
     fn progress_text(&self, client: &MiaoSpeedClient, queuing: i64, backend_comment: &str) -> String {
@@ -357,8 +382,8 @@ impl ProgressObserver for SingleBackendProgressObserver {
         response: &'a SlaveResponse,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         Box::pin(async move {
-            let keyboard = self.stop_keyboard();
-            self.publish_text_if_due(client, response.Progress.Queuing, keyboard, &self.keys)
+            let keyboard = self.progress_keyboard(client);
+            self.publish_text_if_due(client, response.Progress.Queuing, Some(keyboard), &self.keys)
                 .await
         })
     }

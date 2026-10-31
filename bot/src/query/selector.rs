@@ -880,17 +880,19 @@ pub fn submission_text(pack: &LanguagePack, request: &TaskRequest) -> String {
     )
 }
 
-/// 原版 `TaskSubmissionService._submission_keyboard`。
-pub fn submission_keyboard(pack: &LanguagePack, request: &TaskRequest) -> Vec<Vec<InlineButton>> {
-    let (text, data) = if request.runtime.realtime {
-        (pack_text(pack, "realtime2", ""), Api::SPEED_REALTIME2)
-    } else {
-        (pack_text(pack, "realtime", ""), Api::SPEED_REALTIME)
-    };
-    vec![
-        vec![InlineButton::localized(&text, data)],
-        vec![atomic(pack, "task_stop_1", "{c:danger}🛑中止测试{}", Api::SPEED_STOP)],
-    ]
+/// 原版 `TaskSubmissionService._submission_keyboard` 的**中止按钮**部分。
+///
+/// 与原版的差异（负责人 2026-10-31 要求）：提交回执**不再**带「实时渲染」按钮。
+/// 原版从提交那一刻就显示实时开关，但此时后端还没开始测、实时渲染根本无从谈起；
+/// 现在改为「后端真的开始测试（第一条进度帧）+ 条件满足」时才由
+/// `SingleBackendProgressObserver::progress_keyboard` 补上该按钮。
+pub fn submission_keyboard(pack: &LanguagePack, _request: &TaskRequest) -> Vec<Vec<InlineButton>> {
+    vec![vec![atomic(
+        pack,
+        "task_stop_1",
+        "{c:danger}🛑中止测试{}",
+        Api::SPEED_STOP,
+    )]]
 }
 
 #[cfg(test)]
@@ -1131,7 +1133,10 @@ mod tests {
         assert_eq!(locked[2][1].callback_data, Api::SCRIPT_OK);
     }
 
-    /// 提交回执文案：含任务名、测项数与空进度条；键盘首行是实时开关、末行是停止。
+    /// 提交回执文案：含任务名、测项数与空进度条；键盘只有「🛑中止测试」。
+    ///
+    /// 「实时渲染」按钮不在这里出现 —— 它要等后端真的开始测试、且条件满足时
+    /// 才由 `SingleBackendProgressObserver::progress_keyboard` 补上。
     #[test]
     fn submission_receipt_shape() {
         let mut request = TaskRequest::default();
@@ -1143,12 +1148,14 @@ mod tests {
         assert!(text.contains("`]"));
 
         let board = submission_keyboard(&pack(), &request);
-        assert_eq!(board[0][0].callback_data, Api::SPEED_REALTIME);
-        assert_eq!(board[1][0].callback_data, Api::SPEED_STOP);
+        assert_eq!(board.len(), 1, "只应有一行按钮");
+        assert_eq!(board[0].len(), 1, "只应有中止按钮");
+        assert_eq!(board[0][0].callback_data, Api::SPEED_STOP);
 
+        // 即使 runtime.realtime=true 也不在回执上显示实时开关。
         request.runtime.realtime = true;
         let board = submission_keyboard(&pack(), &request);
-        assert_eq!(board[0][0].callback_data, Api::SPEED_REALTIME2);
+        assert_eq!(board[0][0].callback_data, Api::SPEED_STOP);
     }
 
     /// `script_names` 排除 GEO_ITEMS。

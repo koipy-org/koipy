@@ -26,7 +26,10 @@ pub use callback_uri::{KOIPY_SCHEME, build, build_from_api, parse_callback, stri
 pub use keyboard::{
     CALLBACK_DATA_MAX_LENGTH, ConfigButtonLabel, InlineButton, PageLang, build_callback_data, page_frame,
 };
-pub use realtime::{RealtimeKeyboard, realtime_keyboard, realtime_toggle_target};
+pub use realtime::{
+    RealtimeKeyboard, clear_realtime_state, realtime_enabled, realtime_keyboard, realtime_toggle_target,
+    set_realtime_enabled,
+};
 pub use selector::{
     BUILTIN_TASK_TYPES, INVITE_TASK_ALIASES, InviteOption, SelectionCache, TaskFlowStage, VisibleSlave,
     build_invite_options, find_invite_command, get_invite_task_types, invite_builtin_texts, invite_item_selection,
