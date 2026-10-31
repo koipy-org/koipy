@@ -557,6 +557,32 @@ mod tests {
         assert_eq!(max_alpha, 32, "alpha 应等于传入值（PIL: fill alpha × 覆盖率）");
     }
 
+    /// 回归（FIX-009）：字号按 PIL 的 em 语义缩放后，`draw_str` 的墨迹位置应与
+    /// PIL `ImageDraw.text((10, 10), "测试ABC", font=truetype(f, 38))` 一致
+    /// （PIL 实测墨迹 bbox `(11, 20, 155, 55)`；容差 2px 给 FreeType 取整差异）。
+    #[test]
+    fn text_ink_position_matches_pil() {
+        let mut c = Canvas::new(400, 200, [0, 0, 0, 0]);
+        let f = font();
+        c.draw_str(10, 10, "测试ABC", [255, 255, 255], &f, f.scaled().ascent());
+        let mut bbox: Option<(i64, i64, i64, i64)> = None;
+        for y in 0..c.height() as i64 {
+            for x in 0..c.width() as i64 {
+                if c.get_pixel(x as u32, y as u32)[0] > 0 {
+                    bbox = Some(match bbox {
+                        None => (x, y, x, y),
+                        Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+                    });
+                }
+            }
+        }
+        let (x0, y0, x1, y1) = bbox.expect("应有墨迹");
+        assert!((y0 - 20).abs() <= 2, "墨迹上边界应≈20（PIL），实际 {y0}");
+        assert!((y1 - 55).abs() <= 2, "墨迹下边界应≈55（PIL），实际 {y1}");
+        assert!((x1 - 155).abs() <= 3, "墨迹右边界应≈155（PIL），实际 {x1}");
+        assert!(x0 >= 10, "墨迹左边界不应越过锚点，实际 {x0}");
+    }
+
     #[test]
     fn text_drawing_puts_ink() {
         let mut c = Canvas::new(400, 80, [255, 255, 255, 255]);

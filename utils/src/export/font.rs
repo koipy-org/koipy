@@ -46,8 +46,30 @@ impl KoiFont {
     }
 
     /// 缩放视图（生命周期绑定到 `&self`）。
+    ///
+    /// ⚠️ 这里**不能**直接 `font.as_scaled(size)`：ab_glyph 的 [`PxScale`] 语义是
+    /// 「ascent + descent 的总高度」，而 PIL/FreeType 的 `size`（`ImageFont.truetype(f, size)`）
+    /// 是 **em 方框的像素高度**。两者差一个 `height_unscaled / units_per_em` 系数
+    /// （本字体 hhea 1060/-340、unitsPerEm 1000 → 1.4 倍）。
+    ///
+    /// 用 `as_scaled(size)` 的实际后果（实测）：
+    /// - 字形只按 38/1400 缩放 → em 只有 27px，比原版小 28.6%（整图宽度 1056 vs 1497）；
+    /// - `ascent()` 只有 28.8px（PIL 41px）→ baseline 偏上约 12px，
+    ///   表格里文字看着「贴着上半行、不居中」（FIX-009）。
+    ///
+    /// 因此按 PIL 语义换算：`scale = size × height_unscaled / units_per_em`。
     pub fn scaled(&self) -> PxScaleFont<&FontVec> {
-        self.font.as_scaled(self.size as f32)
+        let units_per_em = self.font.units_per_em().unwrap_or(1000.0);
+        let height = self.font.height_unscaled();
+        let px = if units_per_em > 0.0 && height > 0.0 {
+            self.size as f32 * height / units_per_em
+        } else {
+            self.size as f32
+        };
+        PxScaleFont {
+            font: &self.font,
+            scale: ab_glyph::PxScale::from(px),
+        }
     }
 
     /// 对应 `font.getbbox(text)` 的 `(x1, y1)`（右/下边界，原版直接当宽高用）。
@@ -107,6 +129,32 @@ mod tests {
     use super::*;
 
     const FONT: &[u8] = include_bytes!("../../../resources/alibaba-Regular.otf");
+
+    /// 回归（FIX-009）：`size` 必须按 **PIL 的 em 语义**缩放。
+    ///
+    /// `as_scaled(size)` 是 ab_glyph 的「ascent+descent 高度」语义，本字体
+    /// （hhea 1060/-340，unitsPerEm 1000）会让字形只有 71.4% 大、ascent 只有 28.8px，
+    /// 于是整图偏窄、文字偏上（表格里看着不居中）。
+    #[test]
+    fn scaled_matches_pil_em_semantics() {
+        let font = KoiFont::from_bytes(FONT.to_vec(), 38).unwrap();
+        let scaled = font.scaled();
+        // 基准值来自原版：`ImageFont.truetype(f, 38).getmetrics() == (41, 13)`
+        // （FreeType 会把 40.28 / 12.92 四舍五入到整数像素）。
+        assert!(
+            (scaled.ascent() - 41.0).abs() <= 1.0,
+            "ascent 应≈41（PIL），实际 {}",
+            scaled.ascent()
+        );
+        assert!(
+            (scaled.descent() + 13.0).abs() <= 1.0,
+            "descent 应≈-13（PIL），实际 {}",
+            scaled.descent()
+        );
+        // 全角 CJK 的 advance = 1em = size。
+        let adv = scaled.h_advance(scaled.glyph_id('中'));
+        assert!((adv - 38.0).abs() <= 1.0, "CJK advance 应≈38，实际 {adv}");
+    }
 
     #[test]
     fn loads_and_measures() {
