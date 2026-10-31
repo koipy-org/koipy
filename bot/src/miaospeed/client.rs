@@ -289,6 +289,13 @@ impl MiaoSpeedClient {
                 }
             };
             match incoming {
+                // 用户点了「🛑中止测试」：必须**主动发 Close(GOING_AWAY)** 再收尾。
+                // 原版是 `ws.close(code=WSCloseCode.GOING_AWAY)`；直接 drop socket 只会
+                // 让 TCP 半关闭，后端收不到关闭帧就会把任务继续跑完（FIX-010）。
+                IncomingMessage::Cancelled => {
+                    close_going_away(&mut sink).await;
+                    return Err(BackendError::Connection(lang.ws_conn_err6().to_string()));
+                }
                 IncomingMessage::Closed => {
                     return Err(BackendError::Connection(lang.ws_conn_err6().to_string()));
                 }
@@ -460,7 +467,7 @@ async fn next_message(
     match cancel_rx {
         Some(rx) => tokio::select! {
             msg = next => msg,
-            _ = rx.recv() => IncomingMessage::Closed,
+            _ = rx.recv() => IncomingMessage::Cancelled,
         },
         None => next.await,
     }

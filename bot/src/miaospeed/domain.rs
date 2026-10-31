@@ -64,5 +64,11 @@ pub enum IncomingMessage {
     Text(String),
     Binary,
     Closed,
+    /// 用户点了「🛑中止测试」（取消令牌触发）。
+    ///
+    /// 与 [`Self::Closed`] 分开，是因为两者的**收尾动作不同**：用户取消时必须
+    /// 先发 WebSocket Close(GOING_AWAY) 帧（对应原版 `ws.close(code=GOING_AWAY)`），
+    /// 后端收到才会立刻丢弃任务；对端自己断开时则无需再发。
+    Cancelled,
     Other,
 }

@@ -94,6 +94,8 @@ enum Step {
     Frame(String),
     Hold,
     Close,
+    /// 保持连接直到客户端关闭，并把收到的 Close 帧 (code, reason) 记到槽里。
+    HoldRecordingClose(Arc<Mutex<Option<(u16, String)>>>),
 }
 
 fn result_frame(version: &str) -> String {
@@ -171,6 +173,15 @@ async fn handle_conn(ws: WebSocketStream<tokio::net::TcpStream>, script: Vec<Ste
                 let _ = sink.close().await;
                 return;
             }
+            Step::HoldRecordingClose(slot) => {
+                while let Some(Ok(msg)) = stream.next().await {
+                    if let Message::Close(Some(frame)) = msg {
+                        *slot.lock().unwrap() = Some((u16::from(frame.code), frame.reason.to_string()));
+                        return;
+                    }
+                }
+                return;
+            }
         }
     }
     // 脚本走完后保持读取，直到对端关闭。
@@ -224,7 +235,7 @@ fn make_client(port: u16) -> MiaoSpeedClient {
 #[tokio::test]
 async fn start_receives_progress_and_result() {
     let port = spawn_fake_server(vec![Step::Frame(progress_frame(1)), Step::Frame(result_frame("9.9.9"))]).await;
-    let registry = Arc::new(ConnectionRegistry::new());
+    let registry = Arc::new(ConnectionRegistry::isolated());
     let observer = Arc::new(RecordingObserver::default());
 
     let mut client = make_client(port);
@@ -249,7 +260,7 @@ async fn start_receives_progress_and_result() {
 #[tokio::test]
 async fn start_error_frame_writes_result_error() {
     let port = spawn_fake_server(vec![Step::Frame(json!({"Error": "boom"}).to_string())]).await;
-    let registry = Arc::new(ConnectionRegistry::new());
+    let registry = Arc::new(ConnectionRegistry::isolated());
     let observer = Arc::new(RecordingObserver::default());
 
     let mut client = make_client(port);
@@ -268,7 +279,7 @@ async fn start_error_frame_writes_result_error() {
 #[tokio::test]
 async fn start_closed_connection_reports_ws_err6() {
     let port = spawn_fake_server(vec![Step::Close]).await;
-    let registry = Arc::new(ConnectionRegistry::new());
+    let registry = Arc::new(ConnectionRegistry::isolated());
 
     let mut client = make_client(port);
     let result = tokio::time::timeout(
@@ -285,7 +296,7 @@ async fn start_closed_connection_reports_ws_err6() {
 #[tokio::test]
 async fn registry_stop_cancels_running_session() {
     let port = spawn_fake_server(vec![Step::Hold]).await;
-    let registry = Arc::new(ConnectionRegistry::new());
+    let registry = Arc::new(ConnectionRegistry::isolated());
     let registry_for_task = registry.clone();
 
     let mut client = make_client(port);
@@ -304,6 +315,44 @@ async fn registry_stop_cancels_running_session() {
 
     let error = result.data.get("error").and_then(Value::as_str).unwrap_or("");
     assert_eq!(error, "❌错误: ❌连接断开:");
+}
+
+/// FIX-010 回归：用户点「🛑中止测试」时，客户端必须发 **Close(GOING_AWAY=1001)** 帧。
+///
+/// 原版 `ws.close(code=WSCloseCode.GOING_AWAY)` 会让后端立刻丢弃任务；
+/// 只 drop socket（无关闭帧）时后端会继续把任务跑完 —— 实机现象就是
+/// 「点了中止，后端还在测」。
+#[tokio::test]
+async fn registry_stop_sends_going_away_close_frame() {
+    let slot: Arc<Mutex<Option<(u16, String)>>> = Arc::new(Mutex::new(None));
+    let port = spawn_fake_server(vec![Step::HoldRecordingClose(slot.clone())]).await;
+    let registry = Arc::new(ConnectionRegistry::isolated());
+    let registry_for_task = registry.clone();
+
+    let mut client = make_client(port);
+    let task = tokio::spawn(async move { client.start("task-1", &registry_for_task, None, &FakeLang).await });
+
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let stop_text = registry.stop("task-1", 0);
+    assert!(!stop_text.contains("❌"), "取消不应报错: {stop_text}");
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .expect("取消后会话应结束")
+        .expect("任务不应 panic");
+    assert!(result.data.get("error").is_some(), "取消应结束任务");
+
+    // 等 fake server 把 Close 帧读出来。
+    let mut recorded = None;
+    for _ in 0..50 {
+        if let Some(v) = slot.lock().unwrap().clone() {
+            recorded = Some(v);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (code, _reason) = recorded.expect("服务端应收到 Close 帧");
+    assert_eq!(code, 1001, "关闭码必须是 GOING_AWAY(1001)，实际 {code}");
 }
 
 #[tokio::test]
