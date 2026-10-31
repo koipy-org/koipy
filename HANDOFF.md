@@ -148,6 +148,18 @@ ResultCleaner、pyrogram 兼容的 Markdown 解析等），并做了绘图性能
 
 ---
 
+### 3.5 第七轮：实机报障修复（2026-10-31）
+
+| 项 | 根因 | 修复 |
+| --- | --- | --- |
+| 绘图文字偏上/偏小 | `KoiFont::scaled()` 用 ab_glyph 的 `as_scaled`（PxScale=ascent+descent 高度），字号只有 PIL 的 71%、baseline 高 12px | 按 PIL 的 em 语义换算 `scale = size × height/units_per_em`；实测与原版差 1px |
+| 中止后后端仍在测 | 取消时直接 drop socket，没发 WebSocket Close 帧（原版 `ws.close(GOING_AWAY)`） | `IncomingMessage::Cancelled` + `close_going_away` 后再收尾 |
+| 实时渲染按钮时机 | 提交回执就挂按钮、进度编辑又抹掉 | 回执只留中止；第一条进度帧按「单后端 + 测速 + image/video + 节点额度」决定是否补按钮，开关状态进程级记录 |
+
+> 仍未接：实时图片渲染（`RealtimeHook` 桩）、`/demo` 示例图。
+
+---
+
 ## 4. 未完成 / 未验证
 
 ### 4.1 当前工作区状态（2026-10-12，**未提交**）
