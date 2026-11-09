@@ -5,6 +5,7 @@
 //! dataclass 声明顺序逐字段复刻，不能重排。
 
 pub mod reverse;
+pub mod reverse_pool;
 pub mod signature;
 pub mod transport;
 pub mod types;
@@ -13,10 +14,15 @@ pub use reverse::{
     DEFAULT_REVERSE_HEARTBEAT_SECS, ReverseAck, ReverseDecodeError, ReverseError, ReverseFrame, ReverseHello,
     ReverseScale, ReverseScaleAck, ReverseSigner,
 };
+pub use reverse_pool::{
+    ReverseEndpoint, ReverseEndpointConfig, ReverseHandshake, ReversePool, ReversePoolError, ReverseSupervisor,
+    SessionFrame, SessionLease, global_pool, global_supervisor,
+};
 pub use signature::{DEFAULT_BUILD_TOKEN, hash_ms, sign_request};
 pub use transport::{
     MiaoSpeedEndpoint, MiaoSpeedReverseTransport, MiaoSpeedTlsConfig, MiaoSpeedTransport, MiaoSpeedWsTransport,
-    SslContextSpec, SslParam, create_miaospeed_transport, default_user_agent, is_local_address,
+    SocketFrame, SslContextSpec, SslParam, TaskSocket, create_miaospeed_transport, default_user_agent,
+    is_local_address,
 };
 pub use types::{
     MatrixResponse, MiaoSpeedSchemeData, MihomoDnsInjector, ProxyInfo, Script, ScriptType, SlaveEntrySlot,

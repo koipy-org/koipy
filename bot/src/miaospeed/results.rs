@@ -203,6 +203,14 @@ impl ResultAccumulator {
         info
     }
 
+    /// 当前进度表的**快照**（不消费内部状态），供实时渲染使用。
+    ///
+    /// 对应原版 `RealtimeRenderer._clean_result(client, request)` 里读
+    /// `client.accumulator.progress_data` 的那一步。
+    pub fn snapshot(&self) -> Map<String, Value> {
+        self.progress_data.clone()
+    }
+
     /// `start()` 收尾时取最终结果。
     pub fn take_final_result(&mut self) -> Map<String, Value> {
         self.final_data.take().unwrap_or_default()

@@ -15,6 +15,7 @@
 //! 这些工具不允许在运行时依赖 Python。
 
 pub mod claude_region;
+pub mod manifest;
 pub mod miaospeed;
 pub mod pkg;
 pub mod release;
@@ -77,6 +78,11 @@ pub enum Command {
         #[command(subcommand)]
         action: claude_region::ClaudeRegionAction,
     },
+    /// BASE-01：tracked 源/资源清单 + SHA-256（可离线重放校验）。
+    Manifest {
+        #[command(subcommand)]
+        action: manifest::ManifestAction,
+    },
 }
 
 /// 入口：解析命令行并分发。
@@ -90,5 +96,6 @@ pub fn run() -> anyhow::Result<()> {
         Command::Miaospeed { action } => miaospeed::run(action),
         Command::Release { action } => release::run(action),
         Command::ClaudeRegion { action } => claude_region::run(action),
+        Command::Manifest { action } => manifest::run(action),
     }
 }

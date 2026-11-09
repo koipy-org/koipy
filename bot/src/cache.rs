@@ -14,7 +14,6 @@
 
 use std::sync::{Arc, LazyLock, Mutex};
 
-use koipy_core::cleaner::ClashCleaner;
 use koipy_core::types::cache::{
     CheckSlaveCache, LastUpdatedOrderedMap, TaskSession, TaskSessionRepository, TimedBoundedCache,
 };
@@ -48,8 +47,12 @@ pub type DynTaskSession = Arc<dyn TaskSession>;
 type AcceptCache = LastUpdatedOrderedMap<String, SelectionCache>;
 /// `SLAVE_REQ_CACHE` 的值形态（原版是 `SlaveRequest`）。
 type SlaveReqCache = LastUpdatedOrderedMap<String, TaskRequest>;
-/// `SUB_CACHE` 的值形态（原版是 `(ClashCleaner, time.time())`）。
-type SubCache = BoundedOrderedMap<String, (Arc<ClashCleaner>, f64)>;
+/// `SUB_CACHE` 的值形态：`(原始订阅文本, 写入时间)`。
+///
+/// 原版存 `(deepcopy(ClashCleaner), time.time())`；Rust 的 `ClashCleaner` 不是 `Clone`
+/// （内含解析后的 YAML 树，深拷贝代价也不低），而缓存要解决的其实是**重复拉取**，
+/// 所以这里存原始文本、命中后重新清洗一次（纯 CPU，无网络）。
+type SubCache = BoundedOrderedMap<String, (String, f64)>;
 /// 邀请消息缓存（被邀请人原消息 / bot 消息）。
 type InviteMsgCache = TimedBoundedCache<String, MessageHandle>;
 /// 邀请会话缓存。
@@ -225,6 +228,15 @@ pub fn load_slave_request(creator: i64) -> Option<TaskRequest> {
     cache.get(&creator.to_string()).cloned()
 }
 
+/// 读取最近一次 `/checkslave(s)` 的结果（对应原版 `CHECK_SLAVE_CACHE.get(UNIQ_KEY)`）。
+pub fn latest_check_slave() -> Option<koipy_core::types::ipcheck::NetworkMetricResult> {
+    let cache = PROCESS_CACHES
+        .check_slave
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.get(CheckSlaveCache::UNIQ_KEY).cloned()
+}
+
 /// 写入 `CHECK_SLAVE_CACHE[UNIQ_KEY]`（对应 `checkslaves.py::check_to_image` 的
 /// `CHECK_SLAVE_CACHE[CHECK_SLAVE_CACHE.UNIQ_KEY] = metric_result`）。
 pub fn store_check_slave(result: &koipy_core::types::ipcheck::NetworkMetricResult) {
@@ -233,6 +245,45 @@ pub fn store_check_slave(result: &koipy_core::types::ipcheck::NetworkMetricResul
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.insert(CheckSlaveCache::UNIQ_KEY, result.clone());
+}
+
+// ---------------------------------------------------------------------------
+// `SUB_CACHE`（订阅正文缓存，TTL = `bot.cacheTime`）
+// ---------------------------------------------------------------------------
+
+/// 对应 `bot/check.py::is_reload` 的**反向**判断：返回可复用的缓存正文。
+///
+/// 原版语义：
+/// ```python
+/// cache_time = CONFIG.bot.cacheTime if 0 <= CONFIG.bot.cacheTime else 60
+/// if cache_time == 0: pass                      # 0 → 每次都重新拉
+/// elif time.time() - sub_time <= CONFIG.bot.cacheTime: need_reload = False
+/// ```
+/// 注意比较用的是**配置原值**（可能是负数），所以负数等价于「永不命中」。
+pub fn cached_sub_raw(url: &str, cache_time: i64, now: f64) -> Option<String> {
+    let effective = if cache_time >= 0 { cache_time } else { 60 };
+    if effective == 0 {
+        return None;
+    }
+    let cache = PROCESS_CACHES
+        .sub
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (raw, stored_at) = cache.get(&url.to_string())?;
+    if now - *stored_at <= cache_time as f64 {
+        Some(raw.clone())
+    } else {
+        None
+    }
+}
+
+/// 写入订阅正文缓存（对应原版 `SUB_CACHE[url_hash] = (clashcleaner, time.time())`）。
+pub fn store_sub_raw(url: &str, raw: &str, now: f64) {
+    let mut cache = PROCESS_CACHES
+        .sub
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.insert(url.to_string(), (raw.to_string(), now));
 }
 
 #[cfg(test)]
@@ -319,5 +370,28 @@ mod tests {
 
         drop(guard);
         assert_eq!(resolve_task_id_for_message(4_242, 99), None, "守卫析构后应注销");
+    }
+    // ---- SUB_CACHE（bot.cacheTime） ----
+
+    #[test]
+    fn sub_cache_respects_ttl() {
+        let url = "https://example.invalid/sub-ttl";
+        store_sub_raw(url, "proxies: []", 1000.0);
+        // 未过期
+        assert_eq!(cached_sub_raw(url, 60, 1030.0).as_deref(), Some("proxies: []"));
+        // 正好等于 TTL 仍算命中（原版 `<=`）
+        assert_eq!(cached_sub_raw(url, 60, 1060.0).as_deref(), Some("proxies: []"));
+        // 过期
+        assert_eq!(cached_sub_raw(url, 60, 1061.0), None);
+    }
+
+    #[test]
+    fn sub_cache_zero_and_negative_ttl_never_hit() {
+        let url = "https://example.invalid/sub-zero";
+        store_sub_raw(url, "x", 10.0);
+        // cacheTime=0 → 每次都重新拉
+        assert_eq!(cached_sub_raw(url, 0, 10.0), None);
+        // 负数 → 原版比较的是配置原值，等价于永不命中
+        assert_eq!(cached_sub_raw(url, -1, 10.0), None);
     }
 }

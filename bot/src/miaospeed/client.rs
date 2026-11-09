@@ -7,21 +7,16 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
-use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use koipy_core::config::model::MiaoSpeedSlave;
 use koipy_core::miaospeed::{
     MiaoSpeedTransport, SlaveRequest as ProtocolRequest, SlaveRequestMatrixEntry, SlaveRequestOptions, SlaveResponse,
-    SslParam, SslType, create_miaospeed_transport,
+    SocketFrame, SslParam, SslType, create_miaospeed_transport,
 };
 
 use super::connections::{ConnectionGuard, ConnectionRegistry};
-use super::domain::{BackendError, BackendRunMetadata, IncomingMessage};
+use super::domain::{BackendError, BackendRunMetadata};
 use super::progress::ProgressObserver;
 use super::request::DEFAULT_BUILD_TOKEN;
 use super::results::ResultAccumulator;
@@ -38,28 +33,6 @@ pub const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// 对应 `ProgressObserver` 的共享句柄。
 pub type SharedObserver = Arc<dyn ProgressObserver>;
-
-/// 关闭原因（对应原版 `ws.close(code=WSCloseCode.GOING_AWAY,
-/// message=b"(EOF)The connection is closed by the peer.")`）。
-const CLOSE_REASON: &str = "(EOF)The connection is closed by the peer.";
-
-/// 优雅关闭 WebSocket：显式发 **1001 GOING_AWAY** 关闭帧，再收尾。
-///
-/// 直接 `sink.close()` 发出的是**不带状态码**的关闭帧，Go 后端（gorilla/websocket）
-/// 会记成 `websocket: close 1005 (no status)`。原版这里带 1001 + 原因文本。
-async fn close_going_away<S>(sink: &mut S)
-where
-    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
-{
-    let frame = CloseFrame {
-        code: CloseCode::Away,
-        reason: CLOSE_REASON.into(),
-    };
-    if sink.send(Message::Close(Some(frame))).await.is_err() {
-        return;
-    }
-    let _ = sink.close().await;
-}
 
 /// 客户端所需的本地化文案访问器（避免 client 直接依赖 AppState）。
 pub trait LangTexts: Send + Sync {
@@ -247,14 +220,13 @@ impl MiaoSpeedClient {
         lang: &dyn LangTexts,
     ) -> Result<(), BackendError> {
         let headers = vec![("User-Agent".to_string(), koipy_core::miaospeed::default_user_agent())];
-        let ws = self
+        let mut socket = self
             .transport
-            .connect(&headers)
+            .open(&headers)
             .await
             .map_err(|e| BackendError::Connection(e.to_string()))?;
-        let (mut sink, mut stream) = ws.split();
 
-        // 反向连接不进注册表（由反向池管理，MS-03 反向池未接入）。
+        // 反向连接不进注册表：它由反向池借还，直接关掉会让后端重拨。
         let mut cancel_rx: Option<mpsc::UnboundedReceiver<()>> = None;
         let _guard = if self.is_reverse {
             None
@@ -271,45 +243,44 @@ impl MiaoSpeedClient {
             let head: String = json.chars().take(600).collect();
             eprintln!("[wire→] len={} head={head}", json.len());
         }
-        sink.send(Message::text(self.request.to_json()))
+        socket
+            .send_text(self.request.to_json())
             .await
             .map_err(|e| BackendError::Connection(format!("send request failed: {e}")))?;
 
         loop {
-            let incoming =
-                tokio::time::timeout(SESSION_IDLE_TIMEOUT, next_message(&mut stream, cancel_rx.as_mut())).await;
-            let incoming = match incoming {
-                Ok(incoming) => incoming,
-                Err(_idle) => {
+            match socket.recv(Some(SESSION_IDLE_TIMEOUT), cancel_rx.as_mut()).await {
+                SocketFrame::Text(text) => {
+                    if self.handle_text(&text, observer.as_ref(), lang).await? {
+                        break;
+                    }
+                }
+                // 用户点了「🛑中止测试」：必须**主动发 Close(GOING_AWAY)** 再收尾。
+                // 原版是 `ws.close(code=WSCloseCode.GOING_AWAY)`；直接 drop socket 只会
+                // 让 TCP 半关闭，后端收不到关闭帧就会把任务继续跑完（FIX-010）。
+                SocketFrame::Cancelled => {
+                    socket.abort().await;
+                    return Err(BackendError::Connection(lang.ws_conn_err6().to_string()));
+                }
+                // 对端关闭 / 传输层报错：原版 `_receive_result` 对 CLOSED/ERROR 帧抛
+                // `BackendConnectionError(ws_conn_err6)`，文案是「WebSocket连接已断开」。
+                SocketFrame::Closed => {
+                    socket.abort().await;
+                    return Err(BackendError::Connection(lang.ws_conn_err6().to_string()));
+                }
+                // 空闲保护超时：原版是 `asyncio.TimeoutError` → `ws_conn_err4 + port`。
+                SocketFrame::Timeout => {
+                    socket.abort().await;
                     return Err(BackendError::Connection(format!(
                         "{}{}",
                         lang.ws_conn_err4(),
                         self.transport.port()
                     )));
                 }
-            };
-            match incoming {
-                // 用户点了「🛑中止测试」：必须**主动发 Close(GOING_AWAY)** 再收尾。
-                // 原版是 `ws.close(code=WSCloseCode.GOING_AWAY)`；直接 drop socket 只会
-                // 让 TCP 半关闭，后端收不到关闭帧就会把任务继续跑完（FIX-010）。
-                IncomingMessage::Cancelled => {
-                    close_going_away(&mut sink).await;
-                    return Err(BackendError::Connection(lang.ws_conn_err6().to_string()));
-                }
-                IncomingMessage::Closed => {
-                    return Err(BackendError::Connection(lang.ws_conn_err6().to_string()));
-                }
-                IncomingMessage::Binary | IncomingMessage::Other => continue,
-                IncomingMessage::Text(text) => {
-                    if self.handle_text(&text, observer.as_ref(), lang).await? {
-                        break;
-                    }
-                }
+                SocketFrame::Binary => continue,
             }
         }
-        if !self.is_reverse {
-            close_going_away(&mut sink).await;
-        }
+        socket.finish_clean().await;
         Ok(())
     }
 
@@ -375,13 +346,12 @@ impl MiaoSpeedClient {
         let mut version = "N/A".to_string();
         let headers = vec![("User-Agent".to_string(), koipy_core::miaospeed::default_user_agent())];
         let started = Instant::now();
-        let ws = match self.transport.connect(&headers).await {
-            Ok(ws) => ws,
+        let mut socket = match self.transport.open(&headers).await {
+            Ok(socket) => socket,
             Err(_) => return (0, version),
         };
-        let (mut sink, mut stream) = ws.split();
         let signed = self.request.signed(&self.token, &self.buildtoken);
-        if sink.send(Message::text(signed.to_json())).await.is_err() {
+        if socket.send_text(signed.to_json()).await.is_err() {
             return (0, version);
         }
         // 读到 Result 或超时为止：进度帧会先于结果到达，反向连接回池后
@@ -390,11 +360,7 @@ impl MiaoSpeedClient {
         let mut data: Option<serde_json::Value> = None;
         while Instant::now() < deadline {
             let remaining = deadline - Instant::now();
-            let next = tokio::time::timeout(remaining, stream.next()).await;
-            let Ok(Some(Ok(message))) = next else {
-                return (0, version);
-            };
-            let Message::Text(text) = message else {
+            let SocketFrame::Text(text) = socket.recv(Some(remaining), None).await else {
                 return (0, version);
             };
             let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -421,7 +387,8 @@ impl MiaoSpeedClient {
         if !response.MiaoSpeedVersion.is_empty() {
             version = response.MiaoSpeedVersion;
         }
-        close_going_away(&mut sink).await;
+        // 干净跑完的 ping 没理由让后端重拨一次
+        socket.finish_clean().await;
         (started.elapsed().as_millis() as i64, version)
     }
 
@@ -446,30 +413,6 @@ impl MiaoSpeedClient {
         };
         let (latency, _) = client.ping().await;
         latency > 0
-    }
-}
-
-/// 从 ws 流读下一帧；取消令牌触发时返回 Closed。
-async fn next_message(
-    stream: &mut futures_util::stream::SplitStream<
-        WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-    >,
-    cancel_rx: Option<&mut mpsc::UnboundedReceiver<()>>,
-) -> IncomingMessage {
-    let next = async {
-        match stream.next().await {
-            Some(Ok(Message::Text(text))) => IncomingMessage::Text(text.to_string()),
-            Some(Ok(Message::Binary(_))) => IncomingMessage::Binary,
-            Some(Ok(_)) => IncomingMessage::Other,
-            Some(Err(_)) | None => IncomingMessage::Closed,
-        }
-    };
-    match cancel_rx {
-        Some(rx) => tokio::select! {
-            msg = next => msg,
-            _ = rx.recv() => IncomingMessage::Cancelled,
-        },
-        None => next.await,
     }
 }
 

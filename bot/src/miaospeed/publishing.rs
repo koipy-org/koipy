@@ -229,7 +229,7 @@ pub fn render_result_image(
                 TopoDraw::render(&cfg, &export_lang, &font, &inbound, &outbound)
                     .map_err(|e| format!("拓扑图渲染失败: {e}"))?
             };
-            return finish(canvas, size);
+            return finish(canvas, size, &config.image.pixelThreshold);
         }
         RenderKind::KoiPro => {
             let table = info_table_from_data(&result.data);
@@ -256,7 +256,7 @@ pub fn render_result_image(
     };
 
     let size = canvas.size();
-    finish(canvas, size)
+    finish(canvas, size, &config.image.pixelThreshold)
 }
 
 fn table_of(data: &Map<String, Value>, key: &str) -> InfoTable {
@@ -266,12 +266,20 @@ fn table_of(data: &Map<String, Value>, key: &str) -> InfoTable {
     }
 }
 
-fn finish(canvas: koipy_core::export::Canvas, size: (u32, u32)) -> Result<RenderedImage, String> {
+/// 收尾：编码 PNG，并按 `image.pixelThreshold` 决定投递形态。
+///
+/// 对应原版 `check.py::ImageDeliveryPolicy.requires_document(size)`：
+/// 宽/高达到阈值就按**文档**（原图）发送，否则按照片（TG 会压缩、自动下载）。
+fn finish(
+    canvas: koipy_core::export::Canvas,
+    size: (u32, u32),
+    pixel_threshold: &str,
+) -> Result<RenderedImage, String> {
     let bytes = canvas.to_png().map_err(|e| format!("PNG 编码失败: {e}"))?;
     Ok(RenderedImage {
         bytes,
         size,
-        force_document: false,
+        force_document: koipy_core::export::requires_document(Some(size), false, pixel_threshold),
     })
 }
 
@@ -401,6 +409,128 @@ pub fn render_result_text(lang: &LanguagePack, result: &TaskResult) -> String {
     )
 }
 
+/// guest 紧凑文本结果的常量（对应原版 `GuestResultPublisher` 的类属性）。
+pub const GUEST_COMPACT_MAX_NODES: usize = 12;
+pub const GUEST_COMPACT_MAX_METRICS: usize = 4;
+pub const GUEST_COMPACT_MAX_TEXT_LENGTH: usize = 3900;
+
+/// guest 内联消息的紧凑文本结果（对应原版 `GuestResultPublisher._compact_text`）。
+///
+/// 与普通聊天路径的退化文本 [`render_result_text`] 不同：guest 只列节点名 +
+/// 前 4 个指标列（按 `result.data` 的列序），上限 12 节点 / 3900 字符。
+#[must_use]
+pub fn guest_compact_text(lang: &LanguagePack, request: &TaskRequest, result: &TaskResult) -> String {
+    let node_key = ResultKeys::from_pack(lang).node_name;
+    let node_names: Vec<&Value> = result
+        .data
+        .get(&node_key)
+        .and_then(Value::as_array)
+        .map(|names| names.iter().collect())
+        .unwrap_or_default();
+    let node_count = node_names.len();
+    // 原版 `request.task.name or lang.test`：空任务名用「连通性测试」兜底。
+    let task_name = if request.task.name.is_empty() {
+        lang.get_or("test", "连通性测试")
+    } else {
+        request.task.name.as_str()
+    };
+    let mut lines = vec![
+        format!("{}: {}", task_name, lang.get_or("success", "成功")),
+        format!("{}{}", lang.get_or("task_name", "'"), request.task.site),
+        format!("{}{}", node_count, lang.get_or("ws_info16", "个节点")),
+        format!(
+            "{} {:.1}s",
+            lang.get_or("time_used", "⏱️测试耗时="),
+            result.timeUsed.max(0.0)
+        ),
+    ];
+    // 前 4 个「值为列表且长度覆盖节点数」的指标列（保持 `result.data` 的列序）。
+    let metric_columns: Vec<(&String, &Vec<Value>)> = result
+        .data
+        .iter()
+        .filter(|(name, values)| {
+            name.as_str() != node_key && values.as_array().is_some_and(|values| values.len() >= node_count)
+        })
+        .filter_map(|(name, values)| values.as_array().map(|values| (name, values)))
+        .take(GUEST_COMPACT_MAX_METRICS)
+        .collect();
+    for (index, node_name) in node_names.iter().enumerate().take(GUEST_COMPACT_MAX_NODES) {
+        let mut metrics = Vec::new();
+        for (metric_name, values) in &metric_columns {
+            let mut value = py_str(values.get(index).unwrap_or(&Value::Null));
+            if value.chars().count() > 48 {
+                value = value.chars().take(45).collect::<String>() + "...";
+            }
+            metrics.push(format!("{metric_name}: {value}"));
+        }
+        let mut line = format!("{}. {}", index + 1, py_str(node_name));
+        if !metrics.is_empty() {
+            line += &format!(" | {}", metrics.join(" | "));
+        }
+        lines.push(line);
+    }
+    if node_count > GUEST_COMPACT_MAX_NODES {
+        lines.push(format!(
+            "... +{}{}",
+            node_count - GUEST_COMPACT_MAX_NODES,
+            lang.get_or("ws_info16", "个节点")
+        ));
+    }
+    let mut text = lines.join("\n");
+    if text.chars().count() > GUEST_COMPACT_MAX_TEXT_LENGTH {
+        text = text.chars().take(GUEST_COMPACT_MAX_TEXT_LENGTH - 3).collect::<String>() + "...";
+    }
+    text
+}
+
+/// JSON 值 → Python `str()` 形态（compact 文本沿用原版的字面量渲染，
+/// `True`/`False`/`None` 不会变成 JSON 的小写形态）。
+fn py_str(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Bool(true) => "True".to_string(),
+        Value::Bool(false) => "False".to_string(),
+        Value::Null => "None".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 对应原版 `check.py::ImageDeliveryPolicy.caption`（guest 结果图的 caption）。
+///
+/// `total_elapsed` 为 0 时不拼（Python 的 truthy 判定）；`additional_caption`
+/// 是 watermark trace 打开时的 `#uid_… #timestamp_…` 行。
+#[must_use]
+pub fn image_delivery_caption(
+    lang: &LanguagePack,
+    elapsed: i64,
+    total_elapsed: i64,
+    additional_caption: Option<&str>,
+) -> String {
+    let mut caption = format!("{} {elapsed}s", lang.get_or("time_used", "⏱️测试耗时="));
+    if total_elapsed != 0 {
+        caption += &format!("{} {total_elapsed}s", lang.get_or("time_used2", "'"));
+    }
+    if let Some(additional) = additional_caption {
+        caption += &format!("\n{additional}");
+    }
+    caption
+}
+
+/// 对应原版 `ResultPublisher.get_caption`：`image.watermark.trace` 打开时
+/// 结果图 caption 追加 `#uid_<creator> #timestamp_<createTime>`。
+#[must_use]
+pub fn result_trace_caption(config: &KoiConfig, request: &TaskRequest) -> Option<String> {
+    if !config.image.watermark.trace {
+        return None;
+    }
+    let creator = request
+        .task
+        .creator
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "None".to_string());
+    Some(format!("#uid_{creator} #timestamp_{}", request.task.createTime as i64))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
@@ -499,6 +629,7 @@ mod sort_tests {
     #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use serde_json::json;
 
     fn lang() -> LanguagePack {
         LanguagePack::from_yaml_str(include_str!("../../../resources/localization/zh-CN.yml")).unwrap()
@@ -595,5 +726,109 @@ mod sort_tests {
         // 未指定 output → 默认 image
         request.runtime.output = None;
         assert_eq!(effective_output(&request), OUTPUT_IMAGE);
+    }
+
+    /// `guest_compact_text`：节点列 + 前 4 个指标列 + 溢出省略行，格式对齐原版。
+    #[test]
+    fn guest_compact_text_lists_nodes_and_metrics() {
+        let lang = lang();
+        let keys = ResultKeys::from_pack(&lang);
+        let mut data = Map::new();
+        data.insert(
+            keys.node_name.clone(),
+            json!([
+                "HK-01", "JP-02", "US-03", "SG-04", "DE-05", "FR-06", "UK-07", "IT-08", "ES-09", "NL-10", "KR-11",
+                "TW-12", "CA-13", "AU-14"
+            ]),
+        );
+        data.insert(
+            "延迟RTT".to_string(),
+            json!([
+                "123ms", "45ms", "999ms", "1ms", "2ms", "3ms", "4ms", "5ms", "6ms", "7ms", "8ms", "9ms", "10ms", "11ms"
+            ]),
+        );
+        data.insert("非列表".to_string(), json!("不是列表"));
+
+        let mut request = TaskRequest::default();
+        request.task.name = "测速".to_string();
+        request.task.site = "example.com".to_string();
+        let result = TaskResult {
+            data,
+            error: None,
+            timeUsed: 12.34,
+            startTime: 0.0,
+            endTime: 12.34,
+        };
+
+        let text = guest_compact_text(&lang, &request, &result);
+        let lines: Vec<&str> = text.split('\n').collect();
+        // 头四行：任务名/站点/节点数/耗时（超过 12 节点追加省略行）。
+        // 注意：语言包里 `task-name` 的文案自带前导换行（原版同样如此），
+        // 所以站点行前会多出一个空行。
+        assert_eq!(lines[0], "测速: 成功");
+        assert_eq!(lines[1], "");
+        assert_eq!(lines[2], "🎉任务名称: example.com");
+        assert_eq!(lines[3], "14个节点");
+        assert!(lines[4].starts_with("⏱️测试耗时="), "{}", lines[4]);
+        assert!(lines[4].ends_with("12.3s"), "{}", lines[4]);
+        // 第 6 行 = 节点 1（指标列只有「延迟RTT」，"非列表" 不是列表被排除）。
+        assert_eq!(lines[5], "1. HK-01 | 延迟RTT: 123ms");
+        assert_eq!(lines[6], "2. JP-02 | 延迟RTT: 45ms");
+        // 节点只列前 12 个，随后是省略行。
+        assert_eq!(lines[16], "12. TW-12 | 延迟RTT: 9ms");
+        assert_eq!(lines[17], "... +2个节点");
+    }
+
+    /// `guest_compact_text`：指标值超 48 字符截成 45 + `...`；空任务名用 lang.test 兜底。
+    #[test]
+    fn guest_compact_text_truncates_long_values() {
+        let lang = lang();
+        let keys = ResultKeys::from_pack(&lang);
+        let long_value = "x".repeat(60);
+        let mut data = Map::new();
+        data.insert(keys.node_name.clone(), json!(["A"]));
+        data.insert("字段".to_string(), json!([long_value]));
+
+        let request = TaskRequest::default();
+        let result = TaskResult {
+            data,
+            error: None,
+            timeUsed: 0.5,
+            startTime: 0.0,
+            endTime: 0.5,
+        };
+
+        let text = guest_compact_text(&lang, &request, &result);
+        let lines: Vec<&str> = text.split('\n').collect();
+        // 空任务名 → lang.test（连通性测试）。
+        assert!(lines[0].starts_with("连通性测试: "), "{}", lines[0]);
+        assert_eq!(lines[5], format!("1. A | 字段: {}...", "x".repeat(45)));
+    }
+
+    /// `image_delivery_caption` / `result_trace_caption`：对齐原版拼接规则。
+    #[test]
+    fn guest_caption_and_trace() {
+        let lang = lang();
+        assert_eq!(image_delivery_caption(&lang, 5, 0, None), "⏱️测试耗时= 5s");
+        // `time-used2` 的文案自带前导换行（原版 `lang.time_used2` 同样如此）。
+        assert_eq!(
+            image_delivery_caption(&lang, 5, 9, None),
+            "⏱️测试耗时= 5s\n⏱️总体耗时= 9s"
+        );
+        assert_eq!(
+            image_delivery_caption(&lang, 5, 9, Some("#uid_42")),
+            "⏱️测试耗时= 5s\n⏱️总体耗时= 9s\n#uid_42"
+        );
+
+        let mut request = TaskRequest::default();
+        request.task.creator = Some(42);
+        request.task.createTime = 1699999999.7;
+        let mut config = KoiConfig::default();
+        assert_eq!(result_trace_caption(&config, &request), None, "trace 默认关");
+        config.image.watermark.trace = true;
+        assert_eq!(
+            result_trace_caption(&config, &request).as_deref(),
+            Some("#uid_42 #timestamp_1699999999")
+        );
     }
 }

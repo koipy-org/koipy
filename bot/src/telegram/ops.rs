@@ -82,10 +82,6 @@ impl TelegramOps {
         Ok(peer)
     }
 
-    /// 退出群组/频道（对应原版 `client.leave_chat(chat_id)`）。
-    ///
-    /// grammers 的 `Client::delete_dialog` 内部按 peer 类型分派
-    /// `channels.LeaveChannel` / `messages.DeleteChatUser`，与 pyrogram 语义一致。
     /// 发一条文本（可带内联键盘、可指定回复目标），返回新消息 id。
     ///
     /// 对应原版 `message.reply(text, reply_markup=...)`；邀请流程里由异步任务调用，
@@ -112,12 +108,69 @@ impl TelegramOps {
         Ok(sent.id())
     }
 
+    /// 退出群组/频道（对应原版 `client.leave_chat(chat_id)`）。
+    ///
+    /// grammers 的 `Client::delete_dialog` 内部按 peer 类型分派
+    /// `channels.LeaveChannel` / `messages.DeleteChatUser`，与 pyrogram 语义一致。
     pub async fn leave_chat(&self, chat_id: i64) -> Result<()> {
         let peer = self.peer(chat_id).await?;
         self.client
             .delete_dialog(peer)
             .await
             .map_err(|e| Error::SignIn(format!("退出群组失败: {e}")))
+    }
+
+    /// 「正在上传照片/文件」提示（对应原版 `app.send_chat_action(chat_id, ChatAction.X)`）。
+    ///
+    /// 原版在**发送图片/文件之前**会先发一个 chat action，让客户端顶部显示
+    /// 「正在上传照片…/正在发送文件…」，避免上传大图时看起来像卡住。三处调用点：
+    /// - `check.py::send_photo`（先判 `requires_document` 再选 action）
+    /// - `check.py::check_json`（JSON 永远走 document）
+    /// - `cron/cron_queue.py::cron_image_send`（按 `force_document` 选 action）
+    ///
+    /// TL 层面就是 `messages.SetTyping`（只影响 UI，不产生消息，失败也无害）；
+    /// 与原版一致：**错误只记日志、不向上传播**，绝不能因为这条提示失败就中断发送。
+    pub async fn send_chat_action(&self, chat_id: i64, document: bool) -> Result<()> {
+        let peer = self.peer(chat_id).await?;
+        let action = if document {
+            tl::enums::SendMessageAction::SendMessageUploadDocumentAction(tl::types::SendMessageUploadDocumentAction {
+                progress: 0,
+            })
+        } else {
+            tl::enums::SendMessageAction::SendMessageUploadPhotoAction(tl::types::SendMessageUploadPhotoAction {
+                progress: 0,
+            })
+        };
+        match self
+            .client
+            .invoke(&tl::functions::messages::SetTyping {
+                peer: peer.into(),
+                top_msg_id: None,
+                action,
+            })
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                // 原版此处同样吞掉异常（`send_chat_action` 不在 try 的关键路径上）。
+                tracing::debug!(error = %error, chat_id, "发送 chat action 失败（已忽略）");
+                Ok(())
+            }
+        }
+    }
+
+    /// 就地替换消息的图片（对应原版 `bot_message.edit_media(InputMediaPhoto(...))`）。
+    ///
+    /// 用于实时渲染：消息 id 不变，因此不需要重绑会话或迁移连接键。
+    pub async fn edit_photo(&self, chat_id: i64, msg_id: i32, data: Vec<u8>, name: &str, caption: &str) -> Result<()> {
+        let peer = self.peer(chat_id).await?;
+        let uploaded = self
+            .client
+            .upload_stream(&mut data.as_slice(), data.len(), name.to_string())
+            .await
+            .map_err(|e| Error::SignIn(format!("实时图上传失败: {e}")))?;
+        let input = with_caption(InputMessage::new().photo(uploaded), Some(caption), self.parse_mode);
+        self.client.edit_message(peer, msg_id, input).await.map_err(Error::from)
     }
 
     /// 用 grammers 发送文档（对应原版 `message.reply_document`）。
@@ -224,6 +277,9 @@ impl MessageOps for TelegramOps {
 impl cron::ImageSender for TelegramOps {
     fn send<'a>(&'a mut self, item: &'a crate::queue::ImageSendItem) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            // 原版 `cron_queue.py::cron_image_send`：先按 `force_document` 发 chat action，
+            // 再真正上传（上传大图会持续几秒，没有这个提示客户端看起来像卡住）。
+            self.send_chat_action(item.chat_id, item.force_document).await?;
             let peer = self.peer(item.chat_id).await?;
             let (caption_text, caption_entities) = super::parse_plain(&item.caption, self.parse_mode);
             let mut input = InputMessage::new().text(caption_text).fmt_entities(caption_entities);

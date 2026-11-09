@@ -15,6 +15,7 @@ pub mod canvas;
 pub mod color;
 pub mod config;
 pub mod data;
+pub mod delivery;
 pub mod font;
 pub mod helper;
 pub mod koi_draw;
@@ -28,6 +29,7 @@ pub use canvas::{Canvas, TextOpts};
 pub use color::{ColorResolver, getrgb};
 pub use config::{DrawConfig, DrawFilter, ExportLang, SlaveReqView};
 pub use data::{CellValue, InfoTable};
+pub use delivery::requires_document;
 pub use emoji::{EmojiSource, OpenmojiLocalSource, TwemojiLocalSource, to_nodes};
 pub use font::{KoiFont, TextMeter};
 pub use koi_draw::{

@@ -15,6 +15,7 @@
 pub mod api;
 pub mod callback_uri;
 pub mod config_selector;
+pub mod guest_view;
 pub mod keyboard;
 pub mod realtime;
 pub mod router;

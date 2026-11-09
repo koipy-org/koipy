@@ -116,3 +116,16 @@ strip = "symbols"
 incremental = false
 overflow-checks = false
 debug = false
+
+# 默认的 dev 构建：只保留行号信息（不生成完整 DWARF）。
+# 完整调试信息会让 `target/debug` 膨胀到几十 GB（本机 E 盘 49G 曾被撑满），
+# 而日常开发只需要「panic 时能定位到文件和行号」。
+# 需要真正断点调试时用 `cargo build --profile debugging`。
+[profile.dev]
+debug = "line-tables-only"
+
+# 完整调试信息（断点 / 变量查看），用法：`cargo build --profile debugging`。
+[profile.debugging]
+inherits = "dev"
+debug = true
+

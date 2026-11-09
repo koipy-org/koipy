@@ -25,6 +25,7 @@ use crate::queue::MessageOps;
 use crate::state::AppState;
 
 pub mod callback;
+pub mod guest;
 pub mod invite;
 pub mod ops;
 
@@ -170,7 +171,11 @@ pub async fn run(
 
     // 任务执行器（MS-03/04）：`/test` `/speed` 等指令经它真实执行。
     let connection_registry = std::sync::Arc::new(crate::miaospeed::ConnectionRegistry::new());
-    crate::miaospeed::executor::install_task_executor(&state, std::sync::Arc::clone(&connection_registry));
+    crate::miaospeed::executor::install_task_executor(
+        &state,
+        std::sync::Arc::clone(&connection_registry),
+        Some(client.clone()),
+    );
 
     // 三个启动期后台任务（对应原版 `init_bot.py::main` 里的 `BACKGROUND_TASKS.create(...)`）：
     // 同步自定义指令到 TG、记录一次连接延迟、拉取订阅黑名单。都是一次性任务。
@@ -355,18 +360,18 @@ async fn handle_update(
             };
 
             match command::decide(&context, &env, registry, flood_limiter) {
-                Decision::Handle(invocation) => {
+                Decision::Handle { invocation, handler } => {
                     debug!(
                         command = %invocation.name,
                         chat_id = context.chat_id,
                         "命中指令"
                     );
-                    let Some(handler) = registry.get(&invocation.name) else {
-                        return Ok(false);
-                    };
                     // 回复消息 URL 兜底（原版 `task.py::process` 的 `guess_text(message)`）：
                     // 任务类指令且没有位置参数时，取被回复消息的文本作为订阅地址来源。
-                    if needs_reply_text(&invocation.name)
+                    //
+                    // 「是不是任务类」要在**配置动态清单**里判，不能只看内置清单：
+                    // 配置里 `rule: ping` 新建的 `/ping` 同样走 task_stub、同样吃 guess_text。
+                    if needs_reply_text(&invocation.name, &config)
                         && invocation.args.is_empty()
                         && context.reply_to_message_id.is_some()
                     {
@@ -413,6 +418,16 @@ async fn handle_update(
                 }
             }
         }
+        // guest（内联）查询：grammers 的 `Update` 没有专门变体，落在 `Raw` 里。
+        Update::Raw(raw) => {
+            if let grammers_client::tl::enums::Update::BotGuestChatQuery(query) = raw.raw {
+                let job_client = client.clone();
+                let job_state = std::sync::Arc::clone(state);
+                tokio::spawn(async move {
+                    crate::telegram::guest::handle_guest_query(job_client, job_state, query).await;
+                });
+            }
+        }
         Update::CallbackQuery(query) => {
             // callback 执行 + 应答（避免客户端转圈）都在 callback 模块完成。
             callback::handle_callback(client, state, query).await?;
@@ -453,9 +468,12 @@ fn context_from_message(message: &grammers_client::message::Message) -> MessageC
     }
 }
 
-/// 是否任务类指令（原版 `TASK_HANDLER_BUILD_IN_LIST`）。
-fn is_task_handler(name: &str) -> bool {
-    crate::command::impls::TASK_HANDLERS.contains(&name)
+/// 是否任务类指令（原版 `TASK_HANDLER_LIST`，即按配置动态增删后的清单）。
+///
+/// 注意不能用内置常量 `TASK_HANDLERS`：配置里 `rule: ping` 新建的 `/ping`
+/// 也走同一个 `task_handler`（见 `command::decide`），同样算任务类。
+fn is_task_handler(name: &str, config: &koipy_core::config::KoiConfig) -> bool {
+    crate::command::impls::task_handler_list(config).contains(name)
 }
 
 /// 该 `chat_id` 是否私聊（原版 `message.chat.type == ChatType.PRIVATE`）。
@@ -468,8 +486,8 @@ pub(crate) fn is_private_chat(chat_id: i64) -> bool {
 
 /// 需要「被回复消息文本」兜底的指令：任务类 + `/re`
 /// （原版 `repeat.py` 同样直接读 `message.reply_to_message`）。
-fn needs_reply_text(name: &str) -> bool {
-    is_task_handler(name) || name == "re"
+fn needs_reply_text(name: &str, config: &koipy_core::config::KoiConfig) -> bool {
+    is_task_handler(name, config) || name == "re"
 }
 
 /// 取被回复消息的文本（对应原版 `guess_text` 的 `msg.reply_to_message.text` 分支）。
@@ -520,7 +538,9 @@ pub fn resolve_parse_mode(config: &koipy_core::config::KoiConfig) -> ParseMode {
 }
 
 /// 中性实体 → grammers 的 `tl::enums::MessageEntity`。
-fn to_tl_entities(entities: &[koipy_core::localization::TextEntity]) -> Vec<grammers_client::tl::enums::MessageEntity> {
+pub(crate) fn to_tl_entities(
+    entities: &[koipy_core::localization::TextEntity],
+) -> Vec<grammers_client::tl::enums::MessageEntity> {
     use grammers_client::tl;
     use koipy_core::localization::EntityKind;
 
@@ -665,7 +685,7 @@ async fn send_action(
             let job_state = std::sync::Arc::clone(state);
             let job_client = client.clone();
             tokio::spawn(async move {
-                crate::miaospeed::job::run_task_job(job_client, job_state, chat_id, sent.id(), plan).await;
+                crate::miaospeed::job::run_task_job(job_client, job_state, ctx, chat_id, sent.id(), plan).await;
             });
             Ok(())
         }
@@ -721,8 +741,13 @@ async fn send_action(
             name,
             caption,
             delete_after_secs,
+            force_document,
         } => {
             let chat_id = message.peer_id().bot_api_dialog_id_unchecked();
+            // 原版 `check.py::send_photo`：按 `requires_document` 的结果先发对应 chat action
+            // （照片 → UPLOAD_PHOTO，文件 → UPLOAD_DOCUMENT），再上传。
+            let ops = ops::TelegramOps::new(client.clone(), resolve_parse_mode(&state.config()));
+            ops.send_chat_action(chat_id, force_document).await?;
             let uploaded = client
                 .upload_stream(&mut data.as_slice(), data.len(), name)
                 .await
@@ -733,7 +758,12 @@ async fn send_action(
                 let (plain, entities) = parse_plain(caption, mode);
                 input = input.text(plain).fmt_entities(entities);
             }
-            let sent = message.respond(input.photo(uploaded)).await.map_err(Error::from)?;
+            let input = if force_document {
+                input.document(uploaded)
+            } else {
+                input.photo(uploaded)
+            };
+            let sent = message.respond(input).await.map_err(Error::from)?;
             if let Some(secs) = delete_after_secs {
                 state.cron_hub().delete_queue.put(chat_id, sent.id(), secs, false);
             }
@@ -746,9 +776,10 @@ async fn send_action(
         } => {
             // /log 以 document 发送；发送完成登记自动删除。
             let chat_id = message.peer_id().bot_api_dialog_id_unchecked();
-            let sent = ops::TelegramOps::new(client.clone(), resolve_parse_mode(&state.config()))
-                .send_document(chat_id, &source, caption.as_deref())
-                .await?;
+            let ops = ops::TelegramOps::new(client.clone(), resolve_parse_mode(&state.config()));
+            // 原版 `check.py::check_json` 在 `send_document` 之前固定发 UPLOAD_DOCUMENT。
+            ops.send_chat_action(chat_id, true).await?;
+            let sent = ops.send_document(chat_id, &source, caption.as_deref()).await?;
             if let Some(secs) = delete_after_secs {
                 state.cron_hub().delete_queue.put(chat_id, sent.1, secs, false);
             }
@@ -842,12 +873,40 @@ pub(crate) async fn run_selected_task_job(
         edit_task_message(&mut tg, chat_id, bot_msg_id, &err).await;
         return;
     }
+    // CB-01：选择器路径没有原始 Message，这里用请求里的任务坐标合成一个最小上下文。
+    let hook_ctx = crate::command::MessageContext {
+        chat_id,
+        message_id: request.task.messageID.unwrap_or(i64::from(bot_msg_id)) as i32,
+        sender_id: request.task.creator,
+        sender_username: None,
+        text: String::new(),
+        chat_kind: crate::command::ChatKind::Private,
+        reply_to_message_id: None,
+        reply_to_sender_id: None,
+        replies_to_bot: false,
+        reply_text: None,
+    };
+    let hooks = crate::callbacks::HookRunner::new(&config, &lang);
+    if let Some(hooks) = &hooks {
+        if !hooks
+            .on_message(&mut tg, &state, &hook_ctx, &request, chat_id, bot_msg_id)
+            .await
+        {
+            return;
+        }
+        if !hooks
+            .on_pre_send(&mut tg, &state, &hook_ctx, &mut request, chat_id, bot_msg_id)
+            .await
+        {
+            return;
+        }
+    }
     let invoker = request.task.creator.map(|id| id.to_string()).unwrap_or_default();
     // 对应 `submit.py:184`：把准备就绪的请求按 creator 缓存，供 `/re` 复用。
     if let Some(creator) = request.task.creator {
         crate::cache::store_slave_request(creator, &request);
     }
-    let result = match executor.execute(&mut request, koipy_core::VERSION, &invoker).await {
+    let mut result = match executor.execute(&mut request, koipy_core::VERSION, &invoker).await {
         Ok(result) => result,
         Err(err) => {
             tracing::warn!(error = %err, "任务执行失败");
@@ -856,6 +915,11 @@ pub(crate) async fn run_selected_task_job(
         }
     };
 
+    if let Some(hooks) = &hooks {
+        hooks
+            .on_result(&mut tg, &state, &hook_ctx, &request, &mut result, chat_id, bot_msg_id)
+            .await;
+    }
     crate::miaospeed::job::publish_result(&mut tg, &state, &request, &result, chat_id, bot_msg_id).await;
     // 原版 `send_photo_queued`：产物入队后立即删回执；群组里连用户那条指令一起删。
     delete_task_messages(&mut tg, chat_id, bot_msg_id, request.task.messageID).await;

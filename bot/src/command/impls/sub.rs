@@ -281,7 +281,7 @@ fn render_metrics_png(
     include: &str,
     exclude: &str,
     measure_secs: i64,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, (u32, u32))> {
     use koipy_core::export::config::DrawConfig;
     use koipy_core::export::font::KoiFont;
     use koipy_core::export::metrics_draw::NetworkMetricsDraw;
@@ -303,7 +303,8 @@ fn render_metrics_png(
     let font = KoiFont::from_bytes(font_bytes, cfg.frontsize).ok()?;
     let pack = state.language();
     let mut draw = NetworkMetricsDraw::new(result, cfg, &pack, font).ok()?;
-    draw.draw().ok()
+    // 连尺寸一起返回：调用方要按 `image.pixelThreshold` 选照片/文件。
+    draw.draw_with_size().ok()
 }
 
 /// `/checkslave` `/checkslaves` —— 后端连通性体检（原版 `checkslaves.py::check`）。
@@ -386,11 +387,18 @@ pub fn checkslaves(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
                 });
             } else {
                 match render_metrics_png(state, &result, include, exclude, measure_secs) {
-                    Some(png) => actions.push(Action::SendImage {
+                    Some((png, size)) => actions.push(Action::SendImage {
                         data: png,
                         name: "checkslaves.png".to_string(),
                         caption: Some(lang_text(state, "checkslaves_report")),
                         delete_after_secs: None,
+                        // 原版 `check_photo(..., size, ...)` 内部同样走
+                        // `ImageDeliveryPolicy.requires_document`。
+                        force_document: koipy_core::export::requires_document(
+                            Some(size),
+                            false,
+                            &state.config().image.pixelThreshold,
+                        ),
                     }),
                     // 字体或资源缺失时退化为文本。
                     None => actions.push(Action::plain(build_text_report(state, &ws_slave, &results))),
@@ -524,6 +532,26 @@ mod tests {
         AppState::new(config, builtin_language())
     }
 
+    /// `/checkslave(s)` 全链路测试的串行锁 + 全局状态重置。
+    ///
+    /// `checkslaves` 读写两个**进程级**静态：`check_time_cache()`（文本报告缓存）与
+    /// `safe_lock()`（并发互斥）。cargo test 默认多线程并发跑测试，这两个全局量会
+    /// 让不同测试互相干扰，表现为「偶发」失败：
+    ///
+    /// - 别人存过缓存 → 本测试走 `cached_check_text` 提前返回，拿不到 JSON 文档；
+    /// - 别人正持锁 → `try_lock` 失败，只回「正在检查中」，同样没有 JSON。
+    ///
+    /// 这类失败与网络无关（测试没有 tokio runtime，`ping` 恒为 `(0, "N/A")`）。
+    /// 所以每次进测试先拿串行锁（保证同一时刻只有一个测试在用全局状态），
+    /// 并把缓存清空（保证起点确定）。`safe_lock` 是同步锁且持锁区间内不含
+    /// `await`，前一测试退出作用域即释放，串行化后不会再被 `try_lock` 拒。
+    fn checkslaves_guard() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        check_time_cache().lock().unwrap_or_else(|p| p.into_inner()).clear();
+        guard
+    }
+
     fn only_text(actions: Vec<Action>) -> String {
         match actions.into_iter().next() {
             Some(Action::Reply { text, .. })
@@ -618,6 +646,7 @@ mod tests {
     /// 原版 `cmd_opt.get("slaves", cmd_opt.get("slave", None))`：单个 `?slave=` 也要生效。
     #[test]
     fn checkslaves_accepts_single_slave_option() {
+        let _guard = checkslaves_guard();
         let st = state_with(
             "user: [2]\nslaveConfig:\n  slaves:\n    - id: s1\n      type: miaospeed\n      comment: US-01\n      address: 'a:1'\n    - id: s2\n      type: miaospeed\n      comment: HK-01\n      address: 'b:2'\n",
         );

@@ -203,20 +203,71 @@ impl TaskExecutor for MiaoSpeedTaskExecutor {
             result.map_err(|e| e.to_string())
         })
     }
+
+    fn execute_with_observer<'a>(
+        &'a self,
+        request: &'a mut TaskRequest,
+        app_version: &'a str,
+        invoker: &'a str,
+        observer: Option<crate::miaospeed::client::SharedObserver>,
+    ) -> futures_util::future::BoxFuture<'a, Result<TaskResult, String>> {
+        Box::pin(async move {
+            // 多后端也走 `execute`：它会按后端数量自己分派，观察者一路透传。
+            self.service
+                .execute(request, app_version, invoker, observer)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn execute_with_sink<'a>(
+        &'a self,
+        request: &'a mut TaskRequest,
+        app_version: &'a str,
+        invoker: &'a str,
+        sink: Option<std::sync::Arc<dyn crate::miaospeed::progress::ProgressSink>>,
+    ) -> futures_util::future::BoxFuture<'a, Result<TaskResult, String>> {
+        Box::pin(async move {
+            self.service
+                .execute_with_sink(request, app_version, invoker, sink)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
 }
 
 /// 把执行器挂到 AppState（`/test` 等指令经它从「未接入」切到真实执行）。
-pub fn install_task_executor(state: &AppState, registry: Arc<ConnectionRegistry>) {
+pub fn install_task_executor(
+    state: &AppState,
+    registry: Arc<ConnectionRegistry>,
+    tg_client: Option<grammers_client::Client>,
+) {
     let config = state.config();
     // 接上进度文本出口（`CronHub::edit_queue`）：否则任务跑起来也没有任何进度编辑。
     // 接上真实结果清洗（`ResultCleaner`）：否则延迟列没有 `ms`、速度不换算、
     // 「每秒速度」不缩放 → 绘图色块全错。
-    let service = MiaoSpeedTaskService::new(registry, state.language())
+    let cleaner: Arc<dyn crate::miaospeed::service::ResultCleanHook> = Arc::new(
+        crate::miaospeed::service::CoreResultCleaner::new(state.language(), &config.image.speedFormat),
+    );
+    let resources = state
+        .resources_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("resources"));
+    let mut service = MiaoSpeedTaskService::new(registry, state.language())
         .with_progress_hub(state.cron_hub())
-        .with_cleaner(Arc::new(crate::miaospeed::service::CoreResultCleaner::new(
-            state.language(),
-            &config.image.speedFormat,
-        )));
+        .with_cleaner(cleaner.clone());
+    // 实时渲染需要 Telegram 客户端；离线场景（示例/测试）没有客户端，跳过。
+    if let Some(tg_client) = tg_client {
+        let realtime: Arc<dyn crate::miaospeed::realtime::RealtimeFactory> =
+            Arc::new(crate::miaospeed::realtime::TelegramRealtimeFactory::new(
+                tg_client,
+                Arc::clone(&config),
+                state.language(),
+                resources,
+                cleaner,
+                koipy_core::VERSION,
+            ));
+        service = service.with_realtime_factory(realtime);
+    }
     state.set_task_executor(Arc::new(MiaoSpeedTaskExecutor {
         service: Arc::new(service),
     }));

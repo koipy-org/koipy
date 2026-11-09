@@ -635,16 +635,29 @@ pub fn script_names(config: &KoiConfig) -> Vec<String> {
 }
 
 /// 原版 `TaskSelectionCatalog.visible_slaves()`：配置里所有未 hidden 且 ready 的后端，
-/// comment 按 `slaveConfig.showID` 追加 `(id)`。
-///
-/// **退化说明**：原版先经 `NetworkMetricResult.resolve_slave_list` 应用
-/// `CHECK_SLAVE_CACHE` 的健康检查（status/ms 前缀 + autoHideOnFailure）。
-/// 本仓健康检查缓存未接线，故跳过该前缀与自动隐藏，仅保留 `showID` 与 hidden 过滤。
+/// comment 先按最近一次体检结果加状态前缀（`healthCheck.showStatusStyle`），
+/// 再按 `slaveConfig.showID` 追加 `(id)`。
 pub fn visible_slaves(config: &KoiConfig) -> Vec<VisibleSlave> {
+    visible_slaves_with(config, crate::cache::latest_check_slave().as_ref())
+}
+
+/// [`visible_slaves`] 的纯函数版本（体检结果由调用方注入，便于离线单测）。
+///
+/// 对应原版 `NetworkMetricResult.resolve_slave_list(CONFIG.slaveConfig)`：
+/// - `showStatusStyle`：`number` → 前缀 `(url_test ms)`；`emoji` → 前缀 `status`；
+///   `default`（及其它值）→ 不加前缀；
+/// - `autoHideOnFailure`：状态是 `DEAD`/`INVAILD` 时把该后端隐藏。
+///
+/// 前缀只在「有体检结果 + status 非空 + avg_rtt 非 0」时生效（与原版条件一致）。
+pub fn visible_slaves_with(
+    config: &KoiConfig,
+    metric: Option<&koipy_core::types::ipcheck::NetworkMetricResult>,
+) -> Vec<VisibleSlave> {
     let show_id = config.slaveConfig.showID;
+    let health = &config.slaveConfig.healthCheck;
     let mut out = Vec::new();
     for parsed in config.slaveConfig.parsed_slaves() {
-        let (id, comment, hidden, ready) = match &parsed {
+        let (id, comment, mut hidden, ready) = match &parsed {
             ParsedSlave::MiaoSpeed(s) => (s.id.clone().unwrap_or_default(), s.comment.clone(), s.hidden, s.ready()),
             ParsedSlave::AiohttpWs(s) => (
                 s.id.clone().unwrap_or_default(),
@@ -653,10 +666,27 @@ pub fn visible_slaves(config: &KoiConfig) -> Vec<VisibleSlave> {
                 !(s.id.is_none() || s.r#type.is_none() || s.address.is_none() || s.token.is_none()),
             ),
         };
+        let mut comment = comment;
+        if let Some(metrics) = metric
+            && let Some(current) = metrics.metrics.iter().find(|m| m.id == id)
+            && !current.status.is_empty()
+            && current.avg_rtt != 0.0
+        {
+            match health.showStatusStyle.as_str() {
+                "number" => comment = format!("({}ms){comment}", current.url_test as i64),
+                "emoji" => comment = format!("{}{comment}", current.status),
+                _ => {}
+            }
+            if health.autoHideOnFailure
+                && (current.status == koipy_core::types::ipcheck::NetworkStatus::DEAD
+                    || current.status == koipy_core::types::ipcheck::NetworkStatus::INVAILD)
+            {
+                hidden = true;
+            }
+        }
         if hidden || !ready {
             continue;
         }
-        let mut comment = comment;
         if show_id {
             comment.push_str(&format!("({id})"));
         }
@@ -669,15 +699,22 @@ pub fn visible_slaves(config: &KoiConfig) -> Vec<VisibleSlave> {
 // 选择器页面构造（对应各 `BaseSelector.update` / `update_from_callback`）
 // ---------------------------------------------------------------------------
 
-/// `SortSelector.update()` 的按钮矩阵。
-pub fn sort_selector_buttons(pack: &LanguagePack) -> Vec<Vec<InlineButton>> {
+/// 聊天/guest 共用的排序按钮版式（原版 `SortSelector.update` 的矩阵）。
+///
+/// 这是「一份版式、两处使用」：普通消息 `SortSelector.update` 与 guest
+/// `_sort_view` 都用它，区别只在按钮的 callback 前缀与末行按钮（关闭页 / 取消）。
+///
+/// 原版两条路径各自手写矩阵，实际版式并不相同（guest 是按 `SortOptionCatalog.OPTIONS`
+/// 原序两两配对），这里统一成聊天路径的版式 —— 见 `docs/compat/known-issues.md`
+/// 的 FIX-006。
+pub fn sort_option_rows(pack: &LanguagePack, callback: impl Fn(&SortOption) -> String) -> Vec<Vec<InlineButton>> {
+    // 这里的 `normal_key` 全是下面字面量里写死的，`SORT_OPTIONS` 必含其一，
+    // 找不到时退回空文案（与旧实现一致，不 panic）。
     let button = |normal_key: &str| -> InlineButton {
-        let text = SORT_OPTIONS
-            .iter()
-            .find(|o| o.normal_key == normal_key)
-            .and_then(|o| pack.get(o.text_key))
-            .unwrap_or("");
-        InlineButton::localized(text, format!("{}{}", Api::SORT, normal_key))
+        let option = SORT_OPTIONS.iter().find(|o| o.normal_key == normal_key);
+        let text = option.and_then(|o| pack.get(o.text_key)).unwrap_or("");
+        let call = option.map(&callback).unwrap_or_default();
+        InlineButton::localized(text, call)
     };
     vec![
         vec![button("origin")],
@@ -685,8 +722,19 @@ pub fn sort_selector_buttons(pack: &LanguagePack) -> Vec<Vec<InlineButton>> {
         vec![button("rhttp"), button("http")],
         vec![button("aspeed"), button("arspeed")],
         vec![button("mspeed"), button("mrspeed")],
-        vec![atomic(pack, "b_close", "{c:danger}❌关闭页面{}", Api::KEYBOARD_CLOSE)],
     ]
+}
+
+/// `SortSelector.update()` 的按钮矩阵。
+pub fn sort_selector_buttons(pack: &LanguagePack) -> Vec<Vec<InlineButton>> {
+    let mut rows = sort_option_rows(pack, |option| format!("{}{}", Api::SORT, option.normal_key));
+    rows.push(vec![atomic(
+        pack,
+        "b_close",
+        "{c:danger}❌关闭页面{}",
+        Api::KEYBOARD_CLOSE,
+    )]);
+    rows
 }
 
 /// `SlaveSelector.update()` / `update_from_callback()` 的按钮矩阵。
@@ -1044,14 +1092,73 @@ mod tests {
         let mut config = KoiConfig::default();
         config.slaveConfig.showID = true;
         config.slaveConfig.slaves = Some(vec![slave_yaml("bj", "北京", false), slave_yaml("hk", "香港", true)]);
-        let visible = visible_slaves(&config);
+        // 用纯函数版本：`visible_slaves` 会读进程级体检缓存，测试间会互相影响。
+        let visible = visible_slaves_with(&config, None);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id, "bj");
         assert_eq!(visible[0].comment, "北京(bj)");
 
         // 关闭 showID → 不追加
         config.slaveConfig.showID = false;
-        let visible = visible_slaves(&config);
+        let visible = visible_slaves_with(&config, None);
+        assert_eq!(visible[0].comment, "北京");
+    }
+
+    /// `healthCheck.showStatusStyle` / `autoHideOnFailure` 必须真正影响后端列表。
+    #[test]
+    fn visible_slaves_applies_health_check_style() {
+        use koipy_core::types::ipcheck::{NetworkMetricResult, NetworkMetrics, NetworkStatus};
+
+        let mut config = KoiConfig::default();
+        config.slaveConfig.showID = false;
+        config.slaveConfig.slaves = Some(vec![slave_yaml("bj", "北京", false), slave_yaml("hk", "香港", false)]);
+        let metric = NetworkMetricResult {
+            metrics: vec![
+                NetworkMetrics {
+                    id: "bj".to_string(),
+                    status: NetworkStatus::DEAD.to_string(),
+                    avg_rtt: 12.0,
+                    url_test: 34.0,
+                    ..NetworkMetrics::na()
+                },
+                NetworkMetrics {
+                    id: "hk".to_string(),
+                    status: "✅".to_string(),
+                    avg_rtt: 20.0,
+                    url_test: 56.0,
+                    ..NetworkMetrics::na()
+                },
+            ],
+            slaves: Vec::new(),
+        };
+
+        // number：前缀 `(url_test ms)`
+        config.slaveConfig.healthCheck.showStatusStyle = "number".to_string();
+        let visible = visible_slaves_with(&config, Some(&metric));
+        assert_eq!(visible.len(), 2);
+        assert_eq!(visible[0].comment, "(34ms)北京");
+        assert_eq!(visible[1].comment, "(56ms)香港");
+
+        // emoji：前缀 status
+        config.slaveConfig.healthCheck.showStatusStyle = "emoji".to_string();
+        let visible = visible_slaves_with(&config, Some(&metric));
+        assert_eq!(visible[0].comment, "❌北京");
+        assert_eq!(visible[1].comment, "✅香港");
+
+        // default：不加前缀
+        config.slaveConfig.healthCheck.showStatusStyle = "default".to_string();
+        let visible = visible_slaves_with(&config, Some(&metric));
+        assert_eq!(visible[0].comment, "北京");
+
+        // autoHideOnFailure：DEAD 的后端被隐藏
+        config.slaveConfig.healthCheck.autoHideOnFailure = true;
+        let visible = visible_slaves_with(&config, Some(&metric));
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "hk");
+
+        // 无体检结果时不加前缀、也不隐藏
+        let visible = visible_slaves_with(&config, None);
+        assert_eq!(visible.len(), 2);
         assert_eq!(visible[0].comment, "北京");
     }
 

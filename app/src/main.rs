@@ -133,6 +133,28 @@ async fn real_main() -> anyhow::Result<()> {
         warn!("管理员列表为空：私聊发送任意消息即可被初始化为管理员（born）");
     }
 
+    // MS-05 反向端点（对应原版 `Init.init_reverse_endpoints`）：
+    // 让 `reverse: true` 的后端能拨进来，并在配置重载后重新对齐监听器。
+    {
+        let supervisor = std::sync::Arc::clone(koipy_core::miaospeed::global_supervisor());
+        for error in supervisor.refresh_from_config(&state.config()).await {
+            warn!(error = %error, "反向端点启动失败");
+        }
+        let hook_state = Arc::clone(&state);
+        let hook_supervisor = Arc::clone(&supervisor);
+        state.on_reload(Arc::new(move || {
+            let supervisor = Arc::clone(&hook_supervisor);
+            let config = hook_state.config();
+            // 钩子是同步的：异步的对齐动作交给运行时（配置层不感知 async）。
+            tokio::spawn(async move {
+                for error in supervisor.refresh_from_config(&config).await {
+                    tracing::error!(error = %error, "反向端点刷新失败");
+                }
+            });
+            Ok(())
+        }));
+    }
+
     koipy_bot::ops::print_startup_banner(&data_dir, &loaded.source.to_string(), true);
 
     // emoji 资源包（对应原版 `Init.init_emoji`）：打包产物不含 `resources/emoji`，
@@ -144,6 +166,8 @@ async fn real_main() -> anyhow::Result<()> {
     koipy_bot::telegram::run(state, registry, shutdown_signal()).await?;
     let _ = shutdown_tx.send(true);
     background.cancel_all().await;
+    // 反向端点最后收尾：先停监听，再关掉池里的后端连接。
+    koipy_core::miaospeed::global_supervisor().shutdown().await;
     info!("已停止");
     Ok(())
 }

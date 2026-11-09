@@ -77,7 +77,7 @@ async fn run() -> Result<(), String> {
     state.set_resources_dir(resources_dir.clone());
 
     // 2) 装执行器（与线上一致）
-    executor::install_task_executor(&state, Arc::new(ConnectionRegistry::new()));
+    executor::install_task_executor(&state, Arc::new(ConnectionRegistry::new()), None);
 
     // 3) 构造 /test 指令上下文
     let ctx = MessageContext {

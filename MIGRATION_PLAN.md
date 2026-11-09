@@ -449,8 +449,10 @@ Rust 版不得在关键路径比 Python p95 慢 10% 以上，峰值 RSS 不得�
 
 状态仅允许：`TODO`、`DOING`、`BLOCKED`、`DONE`、`N/A(approved)`。
 
-> **矩阵现状（2026-10-12）**：除 `SEC-02`（TODO，负责人暂缓）、`BASE-01`（DOING，未开始）、
-> `CB-01`（TODO，`bot/callbacks.py` 的 HTTP 钩子未移植）外，其余项均为 `DONE`。
+> **矩阵现状（2026-11-03）**：除 `SEC-02`（TODO，负责人暂缓）外，其余项均为 `DONE`。
+> `BASE-01` 已于 2026-10-31 收口：`xtask/src/manifest.rs`（gen/verify，离线可重放，带单测）
+> + 仓库根 `manifest.sha256`。注意：工作区代码变动后需 `cargo run -p xtask -- manifest gen`
+> 重新生成（2026-11-03 删除 `utils/tests/perf_bench.rs` 时已同步移除该条目）。
 > `DONE` 只代表「功能已移植且有差分/契约测试」，**不代表链路已在真机跑通** ——
 > 2026-10-11 ~ 10-12 的实机报障（选择器按钮、进度队列、`ResultCleaner`、Markdown 等）
 > 正是「矩阵全 DONE ≠ 链路能跑」的例证。真机验证状态、已实现但未接线的功能、
@@ -478,7 +480,7 @@ Rust 版不得在关键路径比 Python p95 慢 10% 以上，峰值 RSS 不得�
 | TG-03 | all commands/custom commands | P0 | `impl/command/*` | transcript table | DONE |
 | TG-04 | selectors/buttons/callback legacy | P0 | `impl/query/*`, `api.py` | callback exhaustive test | DONE |
 | TG-05 | queues/realtime/send/delete/edit | P0 | `queue/*`, `cron/*` | fake clock/load | DONE |
-| CB-01 | onMessage/onPreSend/onResult | P0 | `callbacks.py` | HTTP contract | TODO |
+| CB-01 | onMessage/onPreSend/onResult | P0 | `callbacks.py` | HTTP contract | DONE |
 | WEB-01 | 9 API routes/envelopes | P0 | `webapi/config_api.py` | frontend contract | DONE |
 | WEB-02 | auth/CORS/TLS/security headers | P0 | same | security matrix | DONE |
 | I18N-01 | translation parser/resources | P0 | `localization/*` | AST/text golden | DONE |
@@ -486,7 +488,7 @@ Rust 版不得在关键路径比 Python p95 慢 10% 以上，峰值 RSS 不得�
 | OPS-02 | tools/release/substore/install | P1 | tracked `utils/tools/*` | xtask smoke | DONE |
 | PKG-01 | Windows/Linux amd64/arm64/Docker | P0 | `.github/*`, Dockerfile | release artifacts | DONE |
 | ARCH-01 | workspace/quality gates/build metadata | P0 | `patch.py`, `.github/*` | fmt+clippy+test 全绿 | DONE |
-| BASE-01 | tracked source/resource manifest + SHA-256 | P0 | 全仓库 | manifest 可离线重放 | DOING |
+| BASE-01 | tracked source/resource manifest + SHA-256 | P0 | 全仓库 | manifest 可离线重放 | DONE |
 | BASE-02 | Python oracle runner（离线、脱敏） | P0 | 无（新工具） | fixture 可复现 + Rust 差分 | DONE |
 | CFG-03 | reload hooks / apply_patch / safe_copy | P0 | `manager.py` | 单元测试 | DONE |
 | TG-00 | Telegram 库选型 ADR | P0 | 无 | ADR + 真实登录验证 | DONE |

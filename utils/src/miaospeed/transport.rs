@@ -13,6 +13,7 @@ use std::sync::Arc;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, SignatureVerificationAlgorithm, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use tokio_tungstenite::WebSocketStream;
 
 use crate::config::model::MiaoSpeedSlave;
 use crate::error::{Error, Result};
@@ -558,7 +559,9 @@ impl ServerCertVerifier for NoHostnameVerifier {
         now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
         if crate::tls::is_blocked_ca(end_entity) || intermediates.iter().any(crate::tls::is_blocked_ca) {
-            return Err(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer));
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ));
         }
         let parsed = rustls::server::ParsedCertificate::try_from(end_entity)
             .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
@@ -781,17 +784,182 @@ impl MiaoSpeedTransport {
         }
     }
 
-    /// 对应 `connect`：拨出连接（反向传输走 MS-03 的反向池）。
-    pub async fn connect(
-        &self,
-        headers: &[(String, String)],
-    ) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
+    /// 对应 `connect`：拨出连接（反向传输走反向池借一条后端拨入的连接）。
+    ///
+    /// 返回 [`TaskSocket`]：反向连接由池管理（借/还），不能像拨出连接那样直接
+    /// 关掉，所以两种形态要一起封装。
+    pub async fn open(&self, headers: &[(String, String)]) -> Result<TaskSocket> {
         match self {
-            MiaoSpeedTransport::Ws(t) => dial_ws(&t.url(), &t.ssl_param, headers).await,
-            MiaoSpeedTransport::Reverse(_) => Err(Error::Transport(
-                "reverse pool is not implemented yet (MS-03)".to_string(),
-            )),
+            MiaoSpeedTransport::Ws(t) => Ok(TaskSocket::Dialed(Box::new(
+                dial_ws(&t.url(), &t.ssl_param, headers).await?,
+            ))),
+            MiaoSpeedTransport::Reverse(t) => {
+                let lease = crate::miaospeed::reverse_pool::global_pool()
+                    .acquire(&t.slave_id, crate::miaospeed::reverse_pool::ACQUIRE_TIMEOUT)
+                    .await
+                    .map_err(|e| Error::Transport(e.to_string()))?;
+                Ok(TaskSocket::Reverse(Box::new(lease)))
+            }
         }
+    }
+}
+
+/// 任务看到的一帧（拨出连接与反向连接统一口径）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SocketFrame {
+    Text(String),
+    Binary,
+    /// 连接关闭（对端关闭 / 传输层报错）。
+    ///
+    /// 原版 `_receive_result` 收到 CLOSED/ERROR 帧时抛 `BackendConnectionError(ws_conn_err6)`。
+    Closed,
+    /// 读窗口内一帧都没等到（空闲保护超时）。
+    ///
+    /// 原版是 `asyncio.TimeoutError` → `ws_conn_err4 + port`，与「断开」是两条不同文案，
+    /// 所以这里必须和 [`SocketFrame::Closed`] 分开，不能合并。
+    Timeout,
+    /// 用户点了中止。
+    Cancelled,
+}
+
+/// 一次任务用的连接：要么是本侧拨出的 WebSocket，要么是从反向池借来的一条。
+///
+/// 生命周期语义差别很大，所以必须封装：
+/// - 拨出连接跑完要发 1001 GOING_AWAY 关闭帧；
+/// - 反向连接跑完是**归还**（`release`），关掉会让后端重拨。
+pub enum TaskSocket {
+    /// 本侧拨出的连接（`WebSocketStream` 体积较大，装箱避免枚举整体变胖）。
+    Dialed(Box<WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>),
+    Reverse(Box<crate::miaospeed::reverse_pool::SessionLease>),
+}
+
+impl std::fmt::Debug for TaskSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TaskSocket::Dialed(_) => f.write_str("TaskSocket::Dialed"),
+            TaskSocket::Reverse(lease) => f.debug_tuple("TaskSocket::Reverse").field(lease).finish(),
+        }
+    }
+}
+
+impl TaskSocket {
+    pub fn is_reverse(&self) -> bool {
+        matches!(self, TaskSocket::Reverse(_))
+    }
+
+    pub async fn send_text(&mut self, text: String) -> Result<()> {
+        match self {
+            TaskSocket::Dialed(ws) => {
+                use futures_util::SinkExt;
+                ws.send(tokio_tungstenite::tungstenite::Message::text(text))
+                    .await
+                    .map_err(|e| Error::Transport(format!("send request failed: {e}")))
+            }
+            TaskSocket::Reverse(lease) => lease.session().send_str(text).await.map_err(Error::Transport),
+        }
+    }
+
+    /// 读下一帧。`timeout` 为 `None` 表示不设总时限（反向连接仍有自己的读窗口）。
+    pub async fn recv(
+        &mut self,
+        timeout: Option<std::time::Duration>,
+        cancel: Option<&mut tokio::sync::mpsc::UnboundedReceiver<()>>,
+    ) -> SocketFrame {
+        match self {
+            TaskSocket::Dialed(ws) => {
+                use futures_util::StreamExt;
+                let next = async {
+                    match ws.next().await {
+                        Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                            SocketFrame::Text(text.to_string())
+                        }
+                        Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(_))) => SocketFrame::Binary,
+                        Some(Ok(_)) => SocketFrame::Binary,
+                        Some(Err(_)) | None => SocketFrame::Closed,
+                    }
+                };
+                let read = async {
+                    match timeout {
+                        Some(limit) => tokio::time::timeout(limit, next).await.unwrap_or(SocketFrame::Timeout),
+                        None => next.await,
+                    }
+                };
+                match cancel {
+                    Some(rx) => tokio::select! {
+                        frame = read => frame,
+                        _ = rx.recv() => SocketFrame::Cancelled,
+                    },
+                    None => read.await,
+                }
+            }
+            TaskSocket::Reverse(lease) => {
+                let session = lease.session();
+                // `Session::receive(Some(_))` 把「超时」和「通道关闭」都压成 None，
+                // 这里要区分两者（对应原版 TimeoutError 与 CLOSED 帧两条错误文案），
+                // 所以自己套一层 timeout。
+                let next = async {
+                    match session.receive(None).await {
+                        Some(crate::miaospeed::reverse_pool::SessionFrame::Text(text)) => SocketFrame::Text(text),
+                        Some(crate::miaospeed::reverse_pool::SessionFrame::Binary) => SocketFrame::Binary,
+                        Some(crate::miaospeed::reverse_pool::SessionFrame::Closed) | None => SocketFrame::Closed,
+                    }
+                };
+                let read = async {
+                    match timeout {
+                        Some(limit) => tokio::time::timeout(limit, next).await.unwrap_or(SocketFrame::Timeout),
+                        None => next.await,
+                    }
+                };
+                match cancel {
+                    Some(rx) => tokio::select! {
+                        frame = read => frame,
+                        _ = rx.recv() => SocketFrame::Cancelled,
+                    },
+                    None => read.await,
+                }
+            }
+        }
+    }
+
+    /// 正常收尾：拨出连接发 1001 关闭帧，反向连接归还给池。
+    pub async fn finish_clean(self) {
+        match self {
+            TaskSocket::Dialed(ws) => close_dialed(*ws).await,
+            TaskSocket::Reverse(mut lease) => lease.release(),
+        }
+    }
+
+    /// 异常收尾（取消 / 协议错误）：拨出连接也发 GOING_AWAY，反向连接直接关闭
+    /// 且不归还 —— 后端可能还在跑这个被放弃的请求，它的迟到帧会被当成下一个
+    /// 任务的应答。
+    pub async fn abort(self) {
+        match self {
+            TaskSocket::Dialed(ws) => close_dialed(*ws).await,
+            TaskSocket::Reverse(mut lease) => {
+                lease
+                    .close(tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal)
+                    .await;
+            }
+        }
+    }
+}
+
+/// 拨出连接的收尾：显式发 1001 GOING_AWAY。
+///
+/// 直接 `close()` 发的是**不带状态码**的关闭帧，Go 后端（gorilla/websocket）
+/// 会记成 `close 1005 (no status)`；原版这里是 1001 + 原因文本。
+async fn close_dialed(mut ws: WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>) {
+    use futures_util::SinkExt;
+    let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+        code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away,
+        reason: "(EOF)The connection is closed by the peer.".into(),
+    };
+    if ws
+        .send(tokio_tungstenite::tungstenite::Message::Close(Some(frame)))
+        .await
+        .is_ok()
+    {
+        let _ = ws.close(None).await;
     }
 }
 

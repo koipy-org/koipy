@@ -55,6 +55,34 @@ pub trait TaskExecutor: Send + Sync {
         app_version: &'a str,
         invoker: &'a str,
     ) -> futures_util::future::BoxFuture<'a, Result<crate::miaospeed::task_types::TaskResult, String>>;
+
+    /// 带进度观察者执行（guest 内联模式用：进度要编辑到内联消息上）。
+    ///
+    /// 默认实现忽略观察者 —— 只有真正的 miaospeed 执行器会把它接进客户端。
+    fn execute_with_observer<'a>(
+        &'a self,
+        request: &'a mut crate::miaospeed::task_types::TaskRequest,
+        app_version: &'a str,
+        invoker: &'a str,
+        observer: Option<crate::miaospeed::client::SharedObserver>,
+    ) -> futures_util::future::BoxFuture<'a, Result<crate::miaospeed::task_types::TaskResult, String>> {
+        let _ = observer;
+        self.execute(request, app_version, invoker)
+    }
+
+    /// 带自定义「进度出口」执行（guest 内联模式：单/多后端都把进度编辑到内联消息）。
+    ///
+    /// 默认实现忽略出口 —— 只有真正的 miaospeed 执行器会把它接进客户端。
+    fn execute_with_sink<'a>(
+        &'a self,
+        request: &'a mut crate::miaospeed::task_types::TaskRequest,
+        app_version: &'a str,
+        invoker: &'a str,
+        sink: Option<std::sync::Arc<dyn crate::miaospeed::progress::ProgressSink>>,
+    ) -> futures_util::future::BoxFuture<'a, Result<crate::miaospeed::task_types::TaskResult, String>> {
+        let _ = sink;
+        self.execute(request, app_version, invoker)
+    }
 }
 
 /// `/test` `/analyze` `/topo` `/speed` `/uspeed` 的框架 handler。

@@ -238,6 +238,39 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
         }
         (CallbackRoute::ScriptOk, Some(msg), Some(key)) => submit_from_cache(client, state, msg, key).await,
         (CallbackRoute::LicenseAbout, Some(_msg), _) => Ok(()),
+        // `/demo` 的示例图（对应原版 `demo.py::demo_callback`）。
+        (CallbackRoute::DemoImage, Some(msg), _) => {
+            let chat_id = msg.peer_id().bot_api_dialog_id_unchecked();
+            let reply_to = msg.id();
+            let state = std::sync::Arc::clone(state);
+            let caption = lang_or!(state, "demo5", "示例图");
+            tokio::spawn(async move {
+                let config = state.config();
+                let resources = state
+                    .resources_dir()
+                    .unwrap_or_else(|| std::path::PathBuf::from("resources"));
+                // 绘图是 CPU 密集的，放到阻塞线程池里跑。
+                let rendered =
+                    tokio::task::spawn_blocking(move || crate::demo::render_demo_png(&config, &resources)).await;
+                match rendered {
+                    Ok(Ok(png)) => state.cron_hub().image_queue.put_image(
+                        chat_id,
+                        crate::queue::ws_message::ImageData::Bytes(png),
+                        caption,
+                        reply_to,
+                        Some("demo.png".to_string()),
+                        false,
+                        false,
+                        crate::queue::ws_message::ImageSendPriority::Normal,
+                        None,
+                        crate::miaospeed::task_types::now_secs() as i64,
+                    ),
+                    Ok(Err(err)) => tracing::warn!(error = %err, "示例图渲染失败"),
+                    Err(err) => tracing::warn!(error = %err, "示例图渲染任务失败"),
+                }
+            });
+            Ok(())
+        }
         // 实时渲染开关（对应 `bot/impl/query/realtime.py::change_realtime`）。
         (CallbackRoute::SpeedRealtimeToggle, Some(msg), _) => {
             let sender_id = query.sender_id().bare_id().unwrap_or_default();
@@ -294,9 +327,15 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
             }
             Ok(())
         }
-        (CallbackRoute::Guest(_), _, _) => {
-            // guest 内联流程（inline message）依赖任务会话仓库（MS-03/04），暂以应答回收。
-            Ok(())
+        // guest 内联流程：状态机在 `command::impls::guest`，I/O 在 `telegram::guest`。
+        (CallbackRoute::Guest(route), _, _) => {
+            crate::telegram::guest::handle_guest_button(
+                client.clone(),
+                std::sync::Arc::clone(state),
+                &query,
+                route.clone(),
+            )
+            .await
         }
         _ => {
             let _ = query

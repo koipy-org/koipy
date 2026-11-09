@@ -73,6 +73,8 @@ pub enum CallbackRoute {
     LangSelect { code: String },
     /// 许可证说明（`/api/license/about`）。
     LicenseAbout,
+    /// `/demo` 的示例图（`/api/demo/image`）。
+    DemoImage,
     /// 停止任务（`/api/speed?action=stop`）。
     SpeedStop,
     /// 实时进度开关（`/api/speed?action=realtime|normal`）。
@@ -137,6 +139,7 @@ pub fn route_str(raw: &str) -> CallbackRoute {
         Api::CFG_EDIT => return CallbackRoute::CfgEdit,
         Api::COMEBACK => return CallbackRoute::CfgComeback,
         Api::LICENSE_ABOUT => return CallbackRoute::LicenseAbout,
+        Api::DEMO_IMAGE => return CallbackRoute::DemoImage,
         Api::SPEED_STOP => return CallbackRoute::SpeedStop,
         Api::SPEED_REALTIME | Api::SPEED_REALTIME2 => return CallbackRoute::SpeedRealtimeToggle,
         _ => {}

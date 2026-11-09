@@ -274,9 +274,15 @@ pub struct SingleBackendProgressObserver {
     /// 任务消息坐标：用于读取「实时渲染」开关的当前状态。
     pub chat_id: i64,
     pub message_id: i64,
+    /// 实时渲染所需的请求快照（原版 observer 直接持有 `task_request`）。
+    pub request: Option<Arc<TaskRequest>>,
     /// 对应原版 `task_core_label(request)`：1=速度 / 2=拓扑 / 3=连通性。
     /// 原版由 observer 从 request 现算；Rust 侧在构造时注入（observer 不持有 request）。
     pub core_label: i32,
+    /// guest 内联路径（原版 `SingleBackendProgressObserver` 拿到 sink 时的分支）：
+    /// 键盘 = `STOP_IKM if contain_speed() else None`，没有实时渲染按钮。
+    /// 聊天路径保持「进度键盘」的完整逻辑（含实时渲染开关按钮）。
+    pub inline_guest: bool,
 }
 
 impl std::fmt::Debug for SingleBackendProgressObserver {
@@ -300,7 +306,9 @@ impl SingleBackendProgressObserver {
             realtime_possible: false,
             chat_id: 0,
             message_id: 0,
+            request: None,
             core_label: 0,
+            inline_guest: false,
         }
     }
 
@@ -382,9 +390,30 @@ impl ProgressObserver for SingleBackendProgressObserver {
         response: &'a SlaveResponse,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         Box::pin(async move {
-            let keyboard = self.progress_keyboard(client);
-            self.publish_text_if_due(client, response.Progress.Queuing, Some(keyboard), &self.keys)
-                .await
+            // guest 内联路径（原版 progress.py:127）：`STOP_IKM if contain_speed() else None`，
+            // 不出现实时渲染按钮；聊天路径保留「进度键盘」的完整选择逻辑。
+            let keyboard = if self.inline_guest {
+                (self.core_label == 1).then(|| super::ui::stop_ikm(self.lang.as_ref()))
+            } else {
+                Some(self.progress_keyboard(client))
+            };
+            let published = self
+                .publish_text_if_due(client, response.Progress.Queuing, keyboard, &self.keys)
+                .await;
+            // 实时渲染（对应原版 `on_progress` 里 realtime_enabled 分支）：
+            // 条件不满足或用户没开开关时直接跳过；失败只记日志，绝不影响进度文本。
+            if self.realtime_possible
+                && client.metadata.total <= 1
+                && client.nodes.len() <= realtime_limit(client.metadata.total, super::ui::REALTIME_LIMIT)
+                && crate::query::realtime_enabled(self.chat_id, self.message_id)
+                && let (Some(hook), Some(request)) = (&self.realtime, &self.request)
+            {
+                let text = self.progress_text(client, response.Progress.Queuing, &client.slave.comment);
+                if let Err(err) = hook.render(client, request, &text).await {
+                    tracing::debug!(error = ?err, "实时渲染失败（已忽略）");
+                }
+            }
+            published
         })
     }
 

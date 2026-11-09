@@ -31,6 +31,7 @@ pub mod schemes;
 pub mod sub;
 pub mod task;
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use serde_yaml::Value;
@@ -39,9 +40,58 @@ use crate::command::{Access, Registry};
 
 /// 任务类指令清单（原版 `TASK_HANDLER_BUILD_IN_LIST`），
 /// 对应 loader 里 `command(TASK_HANDLER_LIST, ...) & license_filter(...) & KoipyFilter.user()`。
+///
+/// 注意：这只是**内置**的起点清单；实际生效的是
+/// [`task_handler_list`]（按配置动态增删后的结果）。
 pub const TASK_HANDLERS: &[&str] = &["test", "analyze", "topo", "speed", "invite", "uspeed"];
 
+/// 原版 `TASK_HANDLER_ALIAS_GROUPS`（`bot/config.py`）：同组指令共享启用/禁用状态。
+pub const TASK_HANDLER_ALIAS_GROUPS: &[&[&str]] = &[&["analyze", "topo"]];
+
+/// 对应原版 `build_task_handler_list`（`bot/utils/registry.py`）：
+/// 以内置清单为起点，按配置里的指令启用/禁用与规则动态增删。
+///
+/// 逐条对齐原版语义：
+/// - 空 `name` 跳过；
+/// - `name` 去掉一个前导 `/`；
+/// - 命中别名组且被禁用 → 整组移除；否则只移除该名字；
+/// - 启用且 `rule` 非空 → 加入。
+///
+/// 放在这里（而不是 `guest`）是因为**普通消息分发同样要用它**：
+/// 原版 `loader.py` 的 `TASK_HANDLER_LIST = build_task_handler_list()` 就是
+/// 交给任务 handler 的指令清单，guest 只额外做了 `discard("invite")`。
+pub fn task_handler_list(config: &koipy_core::config::KoiConfig) -> BTreeSet<String> {
+    let mut handlers: BTreeSet<String> = TASK_HANDLERS.iter().map(|s| (*s).to_string()).collect();
+
+    for command in &config.bot.commands {
+        if command.name.is_empty() {
+            continue;
+        }
+        let name = command.name.strip_prefix('/').unwrap_or(&command.name);
+        let alias_group = TASK_HANDLER_ALIAS_GROUPS.iter().find(|group| group.contains(&name));
+
+        if !command.enable {
+            match alias_group {
+                Some(group) => {
+                    for member in *group {
+                        handlers.remove(*member);
+                    }
+                }
+                None => {
+                    handlers.remove(name);
+                }
+            }
+        } else if command.rule.as_deref().is_some_and(|rule| !rule.is_empty()) {
+            handlers.insert(name.to_string());
+        }
+    }
+
+    handlers
+}
+
 /// 把 TG-03 全部指令注册进注册表（权限逐条对照原版 loader）。
+///
+/// 例外：**任务类指令不在此注册** —— 它们由配置动态决定（见函数末尾注释）。
 pub fn register_all(registry: &mut Registry) {
     // Admin
     registry.register("killme", power::killme, Access::admin());
@@ -79,10 +129,15 @@ pub fn register_all(registry: &mut Registry) {
     registry.register("流量查询", sub::subinfo, Access::tourist());
     registry.register("about", info::about, Access::tourist());
 
-    // 任务类：User + license gate（原版 license_filter）
-    for name in TASK_HANDLERS {
-        registry.register(name, task::task_stub, Access::user().licensed());
-    }
+    // 任务类（`test`/`analyze`/`topo`/`speed`/`invite`/`uspeed`）**故意不注册**。
+    //
+    // 原版它们只由 `command(TASK_HANDLER_LIST, ...)` 注册，而清单来自配置
+    // （`build_task_handler_list()`）：配置禁用 `/topo` 会连坐 `/analyze`，
+    // 禁用 `/test` 会让 `/test` 从过滤器里彻底消失。写死注册就无法表达这一点。
+    //
+    // 现在由 `command::decide()` 按 [`task_handler_list`] 动态放行，
+    // handler 一律是 [`task::task_stub`]，权限与 license gate 与原版一致
+    // （`Access::user().licensed()`）。
 }
 
 // ---------------------------------------------------------------------------

@@ -19,6 +19,7 @@ pub mod executor;
 pub mod job;
 pub mod progress;
 pub mod publishing;
+pub mod realtime;
 pub mod request;
 pub mod results;
 pub mod service;

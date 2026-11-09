@@ -1,21 +1,21 @@
 # koipy-rust 交接文档
 
 > 面向接手本项目的下一个 AI agent。**先读这份，再读 `MIGRATION_PLAN.md`。**
-> 最后更新：2026-10-12（第五轮：实机报障修复 + 性能基准）
+> 最后更新：2026-11-03（第十轮：guest 三缺口补齐 + 性能基准轮收尾）
 
 ---
 
 ## 0. 一句话现状
 
-**迁移矩阵除 SEC-02（许可证，负责人要求暂缓）与 BASE-01（tracked 文件清单，未开始）外全部 DONE。**
+**迁移矩阵除 SEC-02（许可证，负责人要求暂缓）外全部 DONE（2026-11-03 同步）。**
 
-代码层面（2026-10-12 实测）：
+代码层面（2026-11-03，**本轮未编译**，以下为 2026-10-12 的最后一次实测基线）：
 
 - `cargo clippy --workspace --all-targets -- -D warnings`：**0 告警**。
-- `cargo test --workspace -j 2 --no-fail-fast`：**829 passed / 0 failed**
-  （30 个测试 target 全绿）；**唯一红的是 `utils/tests/perf_bench.rs`** —— 它是性能基准轮
-  留下的**临时手工基准**（需要 `PERF_CONFIG` 环境变量），不是回归。详见 4.1。
-- `cargo fmt --all -- --check`：**当前会失败**（性能基准轮的临时文件 + 一个文件被写成 CRLF）。详见 4.1。
+- `cargo test --workspace -j 2 --no-fail-fast`：829 passed（30 个测试 target 全绿）。
+  `utils/tests/perf_bench.rs`（需要 `PERF_CONFIG` 的临时手工基准）**已于 2026-11-03 删除**，
+  该红不再是问题。
+- `cargo fmt --all -- --check`：CRLF 问题已修复；本轮改动需重跑确认。
 
 功能层面：核心链路（配置、订阅、Telegram 全指令、miaospeed 协议与调度、绘图、Web API、
 运维与打包）已全部移植并有 Python oracle 差分。**2026-10-11 ~ 10-12 经负责人实机实测，
@@ -55,7 +55,8 @@ ResultCleaner、pyrogram 兼容的 Markdown 解析等），并做了绘图性能
 | 网络 | **本机直连 Telegram 不通**，必须走 `bot.proxy`（`socks5://127.0.0.1:11112`）。 |
 | 依赖缺陷 | `grammers-crypto 0.10` 与 `glass_pumpkin 2.0.0-rc1` 冲突 → `bot/Cargo.toml` 钉 `=2.0.0-rc0`。 |
 | **内存** | 本机 16 GB。默认高并行度跑 `cargo test --workspace` 会让 rustc 自己崩（`STATUS_STACK_BUFFER_OVERRUN`），**必须加 `-j 2`**。 |
-| **磁盘** | **E 盘容易被 cargo 产物塞满**（曾两次 100%，2026-10-11 又到 95%）。满了报 `LNK1106/LNK1108`。处理：删 `target/debug/{incremental,dist,examples}`；`deps`/`release` 删了要全量重编，**先问负责人**。 |
+| **磁盘** | **E 盘容易被 cargo 产物塞满**（曾两次 100%，2026-10-11 又到 95%，2026-10-31 又满过一次）。满了报 `LNK1106/LNK1108` 或 `rustc-LLVM ERROR: IO failure on output stream: no space on device`。处理：删 `target/debug/{incremental,dist,examples}` 与 `deps/*.pdb`；`deps`/`release` 删了要全量重编，**先问负责人**。 |
+| **debug 信息** | 2026-10-31 起 `[profile.dev] debug = "line-tables-only"`（完整 DWARF 会让 `target/debug` 涨到 20G+）。同一测试目标的 `.pdb` 从 163M 降到 32M。**要断点调试**时用 `cargo build --profile debugging`（`inherits = "dev"` + `debug = true`）。 |
 | Python 基线 | `E:\Project\koipy\.venv\Scripts\python.exe`（3.11.12，无 pytest）。 |
 | 编译缓存 | 项目内（`AGENTS.md` 要求）。 |
 
@@ -160,30 +161,86 @@ ResultCleaner、pyrogram 兼容的 Markdown 解析等），并做了绘图性能
 
 ---
 
+### 3.6 第八轮：补齐接线 + 配置模板审计（2026-10-31）
+
+负责人要求「未接线的功能全接上 + 验证配置模板每一项是否可用」。本轮接线：
+
+| 项 | 做法 |
+| --- | --- |
+| `image.pixelThreshold` | 新增 `koipy_core::export::delivery::requires_document`（对应 `ImageDeliveryPolicy`），任务出图与 `/checkslaves` 报告图都按尺寸选「照片 / 文件」；`Action::SendImage` 补 `force_document` |
+| `bot.cacheTime` | `SUB_CACHE` 改为存订阅正文 + 时间戳，`load_cleaner` 命中即跳过网络拉取（`is_reload` 语义，含 0/负数特例） |
+| `slaveConfig.healthCheck.*` | `visible_slaves` 接上最近一次体检结果：`showStatusStyle`（default/number/emoji）+ `autoHideOnFailure`；新增 `latest_check_slave()` |
+| `callbacks.onMessage/onPreSend/onResult`（CB-01） | 新增 `bot/src/callbacks.rs`：JSON POST + UA/代理 + 60s 超时；`onMessage`/`onPreSend` 是否放行，`onPreSend` 可 patch runtime，`onResult` 的 JSON 合并进 `result.data`；响应按 Content-Type 回文本/图片/文件 |
+| `/demo` 示例图 | 新增 `bot/src/demo.rs`（假数据 + `KoiDraw` 渲染，固定种子可复现），`/demo` 回两行按钮（示例图 / 配色站），新增 `CallbackRoute::DemoImage` |
+| 实时渲染 | 新增 `bot/src/miaospeed/realtime.rs`：`ResultAccumulator::snapshot` → `ResultCleaner` → 渲染 → `edit_media` 就地换图；`MiaoSpeedTaskService::with_realtime_factory` 由 `install_task_executor` 注入（离线/示例传 `None`） |
+
+配置审计：`docs/config-audit.md`（228 项 → 211 可用 / 13 原版即无效 / 4 未实现）。
+
+另外把 `[profile.dev]` 的 `debug` 降为 `line-tables-only`（并新增 `--profile debugging`），
+用于压制 `target/debug` 的体积（同目标 `.pdb` 163M → 32M）。
+
+---
+
+### 3.7 第九轮：guest 内联模式接线（2026-11-01）
+
+| 改动 | 内容 |
+| --- | --- |
+| `bot/src/telegram/mod.rs` | 更新循环新增 `Update::Raw` 分支，匹配 `tl::enums::Update::BotGuestChatQuery` |
+| `bot/src/telegram/guest.rs`（新，~400 行） | `handle_guest_query` / `handle_guest_button`：TL 消息 → 上下文 → 建请求 → `SetBotGuestChatResult` 应答 → 会话表 → 执行 → `EditInlineBotMessage` 回结果 |
+| `bot/src/query/guest_view.rs`（新） | guest 四阶段视图（后端/排序/脚本/就绪）的文本 + 内联键盘 |
+| `bot/src/telegram/callback.rs` | `CallbackRoute::Guest` 从空桩接到 `guest::handle_guest_button` |
+
+调研记录（含证据链：为什么不用 fork、`OUT_DIR/generated_enums.rs` 才是真正参与编译的代码）
+见 `docs/grammers-guest.md`。
+
+---
+
+### 3.8 第十轮：guest 三缺口补齐 + 基准轮收尾（2026-11-03）
+
+> 本轮按负责人要求**未编译**，只改代码/测试/文档；质量门（fmt/clippy/test）需负责人跑一遍。
+> 所有 grammers API 与 TL 结构体字段均按本机 `grammers 0.10` 生成代码 + `tl/api.tl` 逐个核对。
+
+| 缺口（§4.2 原登记） | 做法 |
+| --- | --- |
+| 无进度编辑 | 新增 `InlineProgressSink`（guest.rs，编辑内联消息 + 去重 + `MESSAGE_NOT_MODIFIED` 容忍）；`MiaoSpeedTaskService::execute_with_sink`（trait 同名默认方法）把出口接进单/多后端观察者；guest 键盘对齐原版 sink 路径（`STOP_IKM if contain_speed() else None`，`SingleBackendProgressObserver::inline_guest`） |
+| 结果只回文本 | `publish_guest_result`：`data["error"]` 优先；image → 渲染 + `editInlineBotMessage` 带 media（photo/document 按 `image.pixelThreshold`），caption/trace 对齐 `ImageDeliveryPolicy`；否则/失败 → `_compact_text` 等价实现（`publishing::guest_compact_text`，带 3 项单测） |
+| 回复文档订阅未取 | 构造期 `messages.getMessages` 取回复消息 text/document；执行期 `tg://` → `download_guest_subdoc`（10MB 上限、临时文件下载、错误文案对齐）；`job.rs` 抽出 `cleaner_from_raw` 复用 |
+
+另外（详见 `docs/compat/known-issues.md` FIX-012）：
+
+- §4.1 收尾：`utils/tests/perf_bench.rs` 已删（基准数据已采集），`manifest.sha256` 同步移除该条目；
+  `utils/src/export/config.rs` 的 CRLF 早已修复（全仓扫描无 CRLF）。
+- **矩阵同步**：`BASE-01` 实际早已收口（`xtask/src/manifest.rs` + `manifest.sha256`，xtask 带单测），
+  `CB-01` 已于 §3.6 完成 —— 矩阵两行 `TODO/DOING → DONE`（MIGRATION_PLAN §8）。
+- 反向连接池：工作区已有实现（`utils/src/miaospeed/reverse_pool.rs` +
+  `utils/tests/reverse_pool_loopback.rs` + `bot/tests/reverse_client_loopback.rs`），
+  本 HANDOFF 的「未实现」登记过时；实现按 `docs/reverse-pool-plan.md` 的 1→4 步落地，待负责人 review。
+
+---
+
 ## 4. 未完成 / 未验证
 
-### 4.1 当前工作区状态（2026-10-12，**未提交**）
+### 4.1 当前工作区状态（2026-11-03，**未提交**）
 
-性能基准轮（`docs/perf/`）留下了若干**临时产物**，导致当前工作区不是「全绿」：
+性能基准轮的临时产物已清理：`perf_bench.rs` 已删、CRLF 已修、manifest 条目已同步。
+**本轮（第十轮）按负责人要求未编译**，收工前需跑质量门：
 
-| 现象 | 原因 | 处置建议 |
-| --- | --- | --- |
-| `cargo test --workspace` 返回非 0 | `utils/tests/perf_bench.rs` 的手工基准 `perf_bench_all` 需要 `PERF_CONFIG` 环境变量，默认跑必失败 | 该文件自述「跑完即删」。基准数据已采集完（`.workbuddy-ai/tmp/perf/*.json`），**可删**；若要保留则加 `#[ignore]` |
-| `cargo fmt --check` 报 `Incorrect newline style` | `utils/src/export/config.rs` 被写成了 **CRLF**（全仓其余文件都是 LF，`rustfmt.toml` 要求 `newline_style = "Unix"`） | `cargo fmt --all` 一键修正（顺手也会规整 `perf_bench.rs`） |
-| `docs/perf/charts/` 为空 | 基准报告/图表尚未产出 | 若要出图表，见 `docs/perf/README.md` 的「待补」 |
-
-> 以上都**不是代码回归**：把 `perf_bench.rs` 排除后，829 个测试全绿。按负责人约定，
-> 工作区改动**不自动提交**，由负责人 review 后自己处理。
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace -j 2
+cargo run -p xtask -- manifest gen   # 工作区有代码变动，manifest 需重新生成
+```
 
 ### 4.2 未完成功能
 
 | 项 | 状态 | 说明 |
 | --- | --- | --- |
 | SEC-02 许可证 | **TODO** | 负责人明确「先不做，可能会改实现」。过滤器里的 license gate 是**可插拔桩**（当前总是放行 + 告警）。 |
-| BASE-01 tracked 清单 + SHA-256 manifest | **DOING（未真正开始）** | 唯一遗留的矩阵项。 |
-| CB-01 callback hooks（`onMessage/onPreSend/onResult`） | **TODO** | 原版 `bot/callbacks.py` 的 HTTP 钩子未移植（矩阵第 8 节仍为 TODO）。 |
-| guest（游客）模式 | **BLOCKED** | grammers 0.10 的 `Update` 枚举没有 guest 消息变体（只有 tl-types 层 `UpdateBotGuestChatQuery`）。纯判定逻辑已实现并单测，Telegram I/O 需绕 raw TL。 |
-| 邀请流程（`invite.py`） | **未实现** | `invite_pass` / `process_invite` / `download_subdoc` 全仓无对应实现；`cache_invite.rs` 因此暂无调用方。 |
+| BASE-01 tracked 清单 + SHA-256 manifest | **DONE（2026-10-31）** | `xtask/src/manifest.rs`（gen/verify，离线可重放，带单测）+ 仓库根 `manifest.sha256`。工作区变动后需 `manifest gen` 重新生成。 |
+| CB-01 callback hooks（`onMessage/onPreSend/onResult`） | **DONE（2026-10-31）** | 见 §3.6；`message` 字段是精简结构（grammers 无 pyrogram 等价序列化），`slaveRequest` 同样精简。 |
+| guest（游客）模式 | **DONE（2026-11-01 接线 + 2026-11-03 补齐缺口）** | §3.7 + §3.8；三缺口（结果图、进度编辑、回复文档订阅）已按原版移植，**Telegram 往返待实机验证**；内联文本 entities 未解析（原版走全局 MARKDOWN，遗留）。 |
+| 反向连接服务端（`reverse.py`） | **已实现，待 review + 实机验证** | `utils/src/miaospeed/reverse_pool.rs`（监听/会话池/泵）+ 回环测试两份；`MiaoSpeedReverseTransport::connect` 已接。scale（控制链动态调池）与真实 TLS 未实机验证。计划见 `docs/reverse-pool-plan.md`。 |
 
 ### 4.3 接线缺口（2026-10-12 已接一批）
 
@@ -204,7 +261,7 @@ ResultCleaner、pyrogram 兼容的 Markdown 解析等），并做了绘图性能
 
 | 缺口 | 现象 / 原因 |
 | --- | --- |
-| **`/demo` 示例图** | 只回 `demo1` 文案，无「生成示例图 / 配色站」按钮；原版 `demo_callback` 会造一批假数据渲染示例图（`demo.py:46-97`）。 |
+| ~~`/demo` 示例图~~ | **已接（2026-10-31，§3.6）** |
 
 > `SelectOk`（`Api::SELECT_OK`）在原版里是**死代码**（`OKButton2` 按钮从未被创建，
 > `curd_callback` 的 else 分支直接弹「未知回调」）—— Rust 侧保持同样行为，不单独处理。
@@ -267,14 +324,15 @@ ResultCleaner、pyrogram 兼容的 Markdown 解析等），并做了绘图性能
 
 ## 7. 建议的下一步
 
-1. **收尾性能基准轮**：删/忽略 `utils/tests/perf_bench.rs`，`cargo fmt --all` 修 CRLF，
-   恢复「fmt + clippy + test 全绿」；若要出图，补 `docs/perf/` 报告。
-2. **BASE-01**：生成 tracked 文件清单 + SHA-256 manifest（唯一遗留矩阵项）。
-3. **补齐 4.3 的接线缺口**（配置浏览页 / `/subinfo` / `?output=` / `/re` / `/leave` / `/demo`）。
-4. **实机验证**：`--probe` 自检 → 人工发消息跑通 `/start` `/checkslaves` `/test`（需要可用后端）。
-5. **SEC-02**：等负责人定许可证实现后再做，接上现有 license gate 桩。
-6. **CB-01**：移植 `bot/callbacks.py` 的 `onMessage/onPreSend/onResult` HTTP 钩子。
-7. **补 GAP-004/005/006**（grammers 上游能力或自定义实现）。
+1. **跑质量门**（本轮未编译）：`cargo fmt --all -- --check` + `clippy -D warnings` +
+   `cargo test --workspace -j 2`，然后 `cargo run -p xtask -- manifest gen` 刷新 manifest。
+2. **实机验证 guest**：`--probe` 自检 → 让 guest 账号走 `/test`，重点看：
+   进度条是否在内联消息上更新、结果图是否就地发布、回复文档订阅能否生效
+   （`tg://` 下载 + 多后端中止按钮两条路径此前从未实机跑过）。
+3. **反向池 review + 实机**：对照 `docs/reverse-pool-plan.md` 的 1→4 步 review
+   `reverse_pool.rs` 与两份回环测试；scale（第 5 步）需先确认手上后端版本。
+4. **SEC-02**：等负责人定许可证实现后再做，接上现有 license gate 桩。
+5. **补 GAP-004/005/006**（grammers 上游能力或自定义实现）。
 
 ---
 

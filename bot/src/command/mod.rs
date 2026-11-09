@@ -177,12 +177,16 @@ pub enum Action {
         /// 邀请方显示名（原版 `from_user.first_name` / `sender_chat.title`）。
         owner_name: String,
     },
-    /// 以图片形式发送（DRAW-03 `/checkslaves` 的报告图）。
+    /// 以图片/文件形式发送（DRAW-03 `/checkslaves` 的报告图）。
+    ///
+    /// `force_document` 由渲染时的 `image.pixelThreshold` 决定
+    /// （`koipy_core::export::requires_document`）。
     SendImage {
         data: Vec<u8>,
         name: String,
         caption: Option<String>,
         delete_after_secs: Option<u64>,
+        force_document: bool,
     },
     /// 回复文本（若有）后退出/重启进程，对应原版 `/killme` `/restart`。
     ///
@@ -234,6 +238,13 @@ impl Action {
 
 /// 命令处理函数签名。
 pub type Handler = fn(&MessageContext, &AppState) -> Vec<Action>;
+
+/// `handler` 是不是任务 handler（[`impls::task::task_stub`]）。
+///
+/// 独立成函数是为了让 clippy 的 `fn_address_comparisons` 只在这一处被显式处理。
+fn task_handler_shim(handler: Handler) -> bool {
+    std::ptr::fn_addr_eq(handler, impls::task::task_stub as Handler)
+}
 
 /// 权限级别，对应原版 loader 的 handler 分组（GroupNum.Tourist/User/Admin）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -322,9 +333,15 @@ impl Registry {
 
     /// 内置指令 + TG-03 全部指令。
     ///
-    /// 权限逐条对照原版 `bot/init/loader.py::command_loader`：
-    /// 任务类指令（test/analyze/topo/speed/uspeed/invite）还过 license gate
-    /// （`license_filter(LICENSE)`）。
+    /// 权限逐条对照原版 `bot/init/loader.py::command_loader`。
+    ///
+    /// **任务类指令不在这里**（`test`/`analyze`/`topo`/`speed`/`invite`/`uspeed`）：
+    /// 原版它们只由 `command(TASK_HANDLER_LIST, ...)` 一个装饰器注册，
+    /// 而 `TASK_HANDLER_LIST = build_task_handler_list()` **读配置**，
+    /// 所以配置里禁用 `/topo` 会连坐 `/analyze`、禁用 `/test` 会让 `/test` 彻底消失。
+    /// 若在这里写死注册，上面的语义就无法表达（配置禁用后仍会命中）。
+    /// 这些指令在 [`decide`] 里按 `build_task_handler_list()` 动态放行，
+    /// 并统一交给 `impls::task::task_stub`。
     pub fn with_all() -> Self {
         let mut registry = Self::with_builtins();
         impls::register_all(&mut registry);
@@ -341,6 +358,15 @@ impl Registry {
 
     pub fn access(&self, name: &str) -> Option<Access> {
         self.entries.get(name).map(|(_, access)| *access)
+    }
+
+    /// 该指令是否由**任务 handler**（`impls::task::task_stub`）处理，
+    /// 即 `test`/`analyze`/`topo`/`speed`/`invite`/`uspeed` 这批。
+    ///
+    /// 用 [`std::ptr::fn_addr_eq`] 比较而不是 `==`：后者会被 clippy 判为
+    /// 「函数指针地址不保证唯一」，而前者是官方给出的语义化比较。
+    pub fn is_task_handler(&self, name: &str) -> bool {
+        self.get(name).is_some_and(task_handler_shim)
     }
 
     pub fn names(&self) -> Vec<&'static str> {
@@ -363,10 +389,19 @@ impl Default for Registry {
 }
 
 /// 分发决策。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// 注意：`PartialEq`/`Eq` 是**手写**的 —— `Handle` 里带了函数指针，
+/// derive 出来的实现会去比较函数地址（clippy 判为无意义）。
+/// 这里只比较「命中了哪个指令」，对测试与日志足够。
+#[derive(Debug, Clone)]
 pub enum Decision {
     /// 执行该指令。
-    Handle(Invocation),
+    ///
+    /// `handler` 是**判定时定下来的**执行函数，而不是事后拿名字回注册表查：
+    /// 原版 `TASK_HANDLER_LIST` 里的自定义指令（如配置里 `rule: ping` 的 `/ping`）
+    /// 并不在 [`Registry`] 里（键是 `&'static str`，构建期固定），
+    /// 但它们照样进同一个 `task_handler`。这里用 `handler` 字段承载这个「兜底」。
+    Handle { invocation: Invocation, handler: Handler },
     /// 不处理，附带原因（用于调试日志，不发给用户）。
     Ignore(IgnoreReason),
     /// 过滤器拒绝：给用户回一条提示。
@@ -374,6 +409,30 @@ pub enum Decision {
     /// 与 `license_filter` 的 `lang.license_limit1`。
     /// 原版回复 10 秒后自动删除（message_delete_queue），自动删除属 TG-05，暂缺。
     Deny { reason: DenyReason, reply: String },
+}
+
+impl PartialEq for Decision {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            // 函数指针不参与相等判断（见类型文档）。
+            (Self::Handle { invocation: a, .. }, Self::Handle { invocation: b, .. }) => a == b,
+            (Self::Ignore(a), Self::Ignore(b)) => a == b,
+            (Self::Deny { reason: ar, reply: at }, Self::Deny { reason: br, reply: bt }) => ar == br && at == bt,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Decision {}
+
+impl Decision {
+    /// 命中的指令名（未命中返回 `None`），便于日志。
+    pub fn handled_name(&self) -> Option<&str> {
+        match self {
+            Self::Handle { invocation, .. } => Some(&invocation.name),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -394,7 +453,8 @@ pub enum IgnoreReason {
 }
 
 /// 鉴权拒绝原因（决定日志分类；回复文案见 [`Decision::Deny`]）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DenyReason {
     NotAdmin,
     NotUser,
@@ -421,9 +481,9 @@ impl std::fmt::Debug for DispatchEnv<'_> {
 /// 判断一条消息该不该由本 bot 处理。
 ///
 /// 判定顺序对齐原版 handler group 优先级（filters 模块文档有完整对照）：
-/// flood → 指令解析 → @target → 群寻址 → bypassMode → 注册表 →
-/// private_only → license gate（先于权限，对齐原版 `license & (group|user)`）
-/// → 权限。
+/// flood → 指令解析 → @target → 群寻址 → bypassMode →
+/// 「注册表 / 动态任务指令」→ private_only →
+/// license gate（先于权限，对齐原版 `license & (group|user)`）→ 权限。
 pub fn decide(ctx: &MessageContext, env: &DispatchEnv<'_>, registry: &Registry, flood: &mut FloodLimiter) -> Decision {
     // 1. flood：原版在 System 组、先于任何指令解析，对所有消息生效（仅私聊/来宾）。
     //    来宾（guest）通道尚未接入（TG-04），此处 include_guest 恒为 false。
@@ -452,16 +512,32 @@ pub fn decide(ctx: &MessageContext, env: &DispatchEnv<'_>, registry: &Registry, 
         return Decision::Ignore(IgnoreReason::BypassMode);
     }
 
-    let Some(access) = registry.access(&invocation.name) else {
-        return Decision::Ignore(IgnoreReason::UnknownCommand(invocation.name));
+    // 3. 解析出「用哪个 handler、按什么权限跑」。
+    //
+    // 两条来源，优先级对齐原版 loader 的「先注册、后兜底」：
+    // 1. [`Registry`] 里的静态注册（内置 + TG-03 全部指令）；
+    // 2. **动态任务指令**：原版 `TASK_HANDLER_LIST = build_task_handler_list()`
+    //    —— 内置任务清单按 `bot.commands` 的 enable/rule 增删后的结果，
+    //    统一交给 `test.py::task_handler`（这里就是 [`impls::task::task_stub`]）。
+    //
+    // 第 2 条是 `/ping` 这类「配置里新建的指令」能生效的关键：
+    // 它们的名字来自配置、运行期才知道，塞不进 `BTreeMap<&'static str, _>`，
+    // 所以只能在判定时就地把 `task_stub` 兜底成 handler。
+    let (access, handler) = match (registry.access(&invocation.name), registry.get(&invocation.name)) {
+        (Some(access), Some(handler)) => (access, handler),
+        // 注册表里没有 → 看是不是配置动态并进来的任务指令。
+        _ => match dynamic_task_command(env.config, &invocation.name) {
+            Some(access) => (access, impls::task::task_stub as Handler),
+            None => return Decision::Ignore(IgnoreReason::UnknownCommand(invocation.name)),
+        },
     };
 
-    // 3. 仅私聊（原版 `& private`）。
+    // 4. 仅私聊（原版 `& private`）。
     if access.private_only && ctx.chat_kind != ChatKind::Private {
         return Decision::Ignore(IgnoreReason::NotInPrivateChat);
     }
 
-    // 4. license gate（先于权限，对齐原版 & 链的求值顺序）。
+    // 5. license gate（先于权限，对齐原版 & 链的求值顺序）。
     if access.requires_license {
         match env.license_gate.check(ctx, env.config) {
             GateVerdict::Allow => {}
@@ -474,7 +550,7 @@ pub fn decide(ctx: &MessageContext, env: &DispatchEnv<'_>, registry: &Registry, 
         }
     }
 
-    // 5. 权限。sender_id 缺失时按原版 `get_tgid` 的兜底值 -1 处理。
+    // 6. 权限。sender_id 缺失时按原版 `get_tgid` 的兜底值 -1 处理。
     let actor_id = ctx.sender_id.unwrap_or(-1);
     let username = ctx.sender_username.as_deref();
     match access.permission {
@@ -489,7 +565,14 @@ pub fn decide(ctx: &MessageContext, env: &DispatchEnv<'_>, registry: &Registry, 
             }
         }
         Permission::User => {
-            if !filters::is_member_actor(&env.config.admin, &env.config.user, actor_id, username) {
+            // 原版 `/invite` 的过滤器是
+            // `group_filter(CONFIG.bot.inviteGroup, ["invite"]) | KoipyFilter.user()`：
+            // **白名单群里的 /invite 不要求发送者是授权用户**（群里任何人都能邀请测试）。
+            let invite_group_allow = invocation.name == "invite"
+                && ctx.chat_kind.is_group_like()
+                && invite_group_allows(&env.config.bot.inviteGroup, ctx.chat_id);
+            if !invite_group_allow && !filters::is_member_actor(&env.config.admin, &env.config.user, actor_id, username)
+            {
                 let reply = filters::deny_text(env.language, "is_not_user", filters::IS_NOT_USER_FALLBACK);
                 return Decision::Deny {
                     reason: DenyReason::NotUser,
@@ -499,7 +582,29 @@ pub fn decide(ctx: &MessageContext, env: &DispatchEnv<'_>, registry: &Registry, 
         }
     }
 
-    Decision::Handle(invocation)
+    Decision::Handle { invocation, handler }
+}
+
+/// 动态任务指令的访问约束：命中 `build_task_handler_list()` 时返回任务类权限。
+///
+/// 对齐原版 loader 第 142 行：
+/// `command(TASK_HANDLER_LIST, case_sensitive=True) & license_filter(LICENSE) & (...)`
+/// → 与 `/test` 完全相同的 `User` 权限 + license gate
+/// （`inviteGroup` 白名单例外在 [`decide`] 的权限分支里统一处理）。
+fn dynamic_task_command(config: &KoiConfig, name: &str) -> Option<Access> {
+    impls::task_handler_list(config)
+        .contains(name)
+        .then(|| Access::user().licensed())
+}
+
+/// `bot.inviteGroup` 是否包含该群（对应原版 `group_filter(CONFIG.bot.inviteGroup, ["invite"])`）。
+///
+/// 原版还要求「消息年份 == 当前年份」和「不是 external_reply」；前者是 pyrogram
+/// 在入群时补推历史消息的防护，`MessageContext` 不带消息时间，这里不重复该判断
+/// （历史消息本来就过不了 flood/权限以外的检查，影响可忽略）。
+fn invite_group_allows(values: &[serde_yaml::Value], chat_id: i64) -> bool {
+    let (ids, _names) = filters::split_actor_config(values);
+    ids.contains(&chat_id)
 }
 
 /// 配置里启用中的自定义指令名（原版 `cname = _c.name.removeprefix("/")`）。
@@ -623,7 +728,7 @@ mod tests {
             &registry,
             &mut flood,
         );
-        assert!(matches!(decision, Decision::Handle(_)));
+        assert!(matches!(decision, Decision::Handle { .. }));
     }
 
     #[test]
@@ -643,7 +748,7 @@ mod tests {
         let mut flood = FloodLimiter::new();
         assert!(matches!(
             decide(&ctx("/help@mybot", ChatKind::Group), &env, &registry, &mut flood),
-            Decision::Handle(_)
+            Decision::Handle { .. }
         ));
 
         let mut replying = ctx("/help", ChatKind::Group);
@@ -651,7 +756,7 @@ mod tests {
         let mut flood = FloodLimiter::new();
         assert!(matches!(
             decide(&replying, &env, &registry, &mut flood),
-            Decision::Handle(_)
+            Decision::Handle { .. }
         ));
     }
 
@@ -690,6 +795,36 @@ mod tests {
         for expected in ["start", "help", "id", "version"] {
             assert!(names.contains(&expected), "缺少指令 {expected}");
         }
+    }
+
+    /// 端到端（离线）：判定出的 handler 真的能被调用，且以**消息里的指令名**
+    /// 作为 `command` 进任务构造器 —— 这样 `TaskRuleResolver` 才会去
+    /// `bot.commands` 里找同名的 `Command.rule`（配置里没有这条规则时会报错/回提示，
+    /// 但**不会**静默无反应）。
+    #[test]
+    fn custom_rule_command_handler_runs_with_config_command_name() {
+        let mut config = test_config();
+        config.bot.commands = vec![koipy_core::config::Command {
+            name: "/ping".to_string(),
+            rule: Some("ping".to_string()),
+            ..koipy_core::config::Command::default()
+        }];
+        let language = builtin_language();
+        let gate = PermissiveGate::new();
+        let env = mk_env("mybot", &config, &language, &gate);
+        let registry = Registry::with_all();
+        let state = AppState::new(config.clone(), builtin_language());
+
+        let mut flood = FloodLimiter::new();
+        let decision = decide(&ctx("/ping", ChatKind::Private), &env, &registry, &mut flood);
+        let Decision::Handle { invocation, handler } = decision else {
+            panic!("/ping 应命中，实际 {decision:?}");
+        };
+        assert_eq!(invocation.name, "ping");
+        let actions = handler(&ctx("/ping", ChatKind::Private), &state);
+        // 关键是「handler 被真的调用并返回了要给用户看的动作」，
+        // 而不是像修复前那样在 telegram 层查不到 handler 直接静默丢弃。
+        assert!(!actions.is_empty(), "/ping 必须产出动作（回复或任务提交），实际为空");
     }
 
     #[test]
@@ -734,11 +869,11 @@ mod tests {
         mention.chat_id = -100;
         assert!(matches!(
             decide(&mention, &env, &registry, &mut flood),
-            Decision::Handle(_)
+            Decision::Handle { .. }
         ));
         assert!(matches!(
             decide(&mention, &env, &registry, &mut flood),
-            Decision::Handle(_)
+            Decision::Handle { .. }
         ));
         assert_eq!(flood.tracked_chats(), 0);
     }
@@ -754,7 +889,7 @@ mod tests {
         let mut flood = FloodLimiter::new();
         assert!(matches!(
             decide(&ctx("/start", ChatKind::Private), &env, &registry, &mut flood),
-            Decision::Handle(_)
+            Decision::Handle { .. }
         ));
 
         let mut flood = FloodLimiter::new();
@@ -797,7 +932,7 @@ mod tests {
         admin_ctx.sender_id = Some(1);
         assert!(matches!(
             decide(&admin_ctx, &env, &registry, &mut flood),
-            Decision::Handle(_)
+            Decision::Handle { .. }
         ));
     }
 
@@ -816,7 +951,7 @@ mod tests {
         user_ctx.sender_id = Some(2);
         assert!(matches!(
             decide(&user_ctx, &env, &registry, &mut flood),
-            Decision::Handle(_)
+            Decision::Handle { .. }
         ));
 
         let mut flood = FloodLimiter::new();
@@ -824,7 +959,7 @@ mod tests {
         admin_ctx.sender_id = Some(1);
         assert!(matches!(
             decide(&admin_ctx, &env, &registry, &mut flood),
-            Decision::Handle(_)
+            Decision::Handle { .. }
         ));
 
         let mut flood = FloodLimiter::new();
@@ -843,6 +978,58 @@ mod tests {
         }
     }
 
+    /// `bot.inviteGroup`：白名单群里的 `/invite` 对非授权用户也放行（其它指令不放行）。
+    #[test]
+    fn invite_group_whitelist_allows_strangers_invite_only() {
+        let registry = Registry::with_all();
+        let language = builtin_language();
+        let mut config = test_config();
+        config.bot.inviteGroup = vec![serde_yaml::Value::Number(serde_yaml::Number::from(-1001234567890i64))];
+        let gate = filters::PermissiveGate::new();
+        let env = DispatchEnv {
+            config: &config,
+            language: &language,
+            bot_username: "koipy_bot",
+            license_gate: &gate,
+        };
+
+        // 群里（群 id 命中白名单）的陌生人发 /invite → 放行。
+        let mut group_ctx = ctx("/invite@koipy_bot", ChatKind::Group);
+        group_ctx.chat_id = -1001234567890;
+        group_ctx.sender_id = Some(999);
+        let mut flood = FloodLimiter::new();
+        assert!(
+            matches!(decide(&group_ctx, &env, &registry, &mut flood), Decision::Handle { .. }),
+            "白名单群里的 /invite 应放行"
+        );
+
+        // 同一个群里发 /test → 仍然要授权。
+        let mut test_ctx = ctx("/test@koipy_bot", ChatKind::Group);
+        test_ctx.chat_id = -1001234567890;
+        test_ctx.sender_id = Some(999);
+        let mut flood = FloodLimiter::new();
+        assert!(matches!(
+            decide(&test_ctx, &env, &registry, &mut flood),
+            Decision::Deny {
+                reason: DenyReason::NotUser,
+                ..
+            }
+        ));
+
+        // 不在白名单的群 → /invite 也要授权。
+        let mut other_group = ctx("/invite@koipy_bot", ChatKind::Group);
+        other_group.chat_id = -1009999999999;
+        other_group.sender_id = Some(999);
+        let mut flood = FloodLimiter::new();
+        assert!(matches!(
+            decide(&other_group, &env, &registry, &mut flood),
+            Decision::Deny {
+                reason: DenyReason::NotUser,
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn bypass_mode_only_allows_enabled_custom_commands() {
         let registry = Registry::with_builtins();
@@ -850,6 +1037,7 @@ mod tests {
         config.bot.bypassMode = true;
         config.bot.commands = vec![koipy_core::config::Command {
             name: "/mycmd".to_string(),
+            rule: Some("ping".to_string()),
             enable: true,
             ..koipy_core::config::Command::default()
         }];
@@ -862,11 +1050,12 @@ mod tests {
             decide(&ctx("/help", ChatKind::Private), &env, &registry, &mut flood),
             Decision::Ignore(IgnoreReason::BypassMode)
         ));
-        // 自定义指令在 bypass 下不再报 BypassMode（走注册表查不到 → UnknownCommand）
+        // 自定义指令在 bypass 下不再报 BypassMode，并且**要真的能跑**
+        // （旧实现这里返回 UnknownCommand，等于配置里新建的指令全部失效）。
         let mut flood = FloodLimiter::new();
         assert!(matches!(
             decide(&ctx("/mycmd", ChatKind::Private), &env, &registry, &mut flood),
-            Decision::Ignore(IgnoreReason::UnknownCommand(_))
+            Decision::Handle { .. }
         ));
         // 禁用的自定义指令同样被 bypass 拦截
         config.bot.commands[0].enable = false;
@@ -875,6 +1064,179 @@ mod tests {
         assert!(matches!(
             decide(&ctx("/mycmd", ChatKind::Private), &env, &registry, &mut flood),
             Decision::Ignore(IgnoreReason::BypassMode)
+        ));
+    }
+
+    /// 配置里 `rule: ping` 新建的 `/ping` 必须命中，并交给任务 handler。
+    ///
+    /// 对齐原版 `loader.py`：`TASK_HANDLER_LIST = build_task_handler_list()`
+    /// 把它并进 `command(TASK_HANDLER_LIST, ...)` 的过滤器，
+    /// 与 `/test` 走同一个 `task_handler`，权限与 license gate 也完全相同。
+    #[test]
+    fn custom_rule_command_dispatches_to_task_handler() {
+        let registry = Registry::with_all();
+        let mut config = test_config();
+        config.bot.commands = vec![koipy_core::config::Command {
+            name: "ping".to_string(),
+            title: "延迟测试".to_string(),
+            rule: Some("ping".to_string()),
+            enable: true,
+            ..koipy_core::config::Command::default()
+        }];
+        let language = builtin_language();
+        let gate = PermissiveGate::new();
+        let env = mk_env("mybot", &config, &language, &gate);
+
+        // 作者用户（user=[2]）在私聊里发 /ping → Handle，且 handler 是 task_stub。
+        let mut flood = FloodLimiter::new();
+        let decision = decide(&ctx("/ping", ChatKind::Private), &env, &registry, &mut flood);
+        let Decision::Handle {
+            invocation,
+            handler: task_handler,
+        } = decision
+        else {
+            panic!("/ping 应命中，实际 {decision:?}");
+        };
+        assert_eq!(invocation.name, "ping");
+        // 确认真的是任务 handler，而不是随便哪个指令（地址比较用 fn_addr_eq）。
+        assert!(
+            std::ptr::fn_addr_eq(task_handler, impls::task::task_stub as Handler),
+            "/ping 应该交给 task_stub"
+        );
+        // 任务类指令不在注册表里（由配置动态决定），所以 /test 也不该在。
+        assert!(!registry.is_task_handler("test"), "/test 不该静态注册");
+        // 但 /test 同样要能命中、且同样交给 task_stub —— 走的是动态清单这条路径。
+        let mut flood = FloodLimiter::new();
+        let Decision::Handle { handler, .. } = decide(&ctx("/test", ChatKind::Private), &env, &registry, &mut flood)
+        else {
+            panic!("/test 应命中");
+        };
+        assert!(
+            std::ptr::fn_addr_eq(handler, impls::task::task_stub as Handler),
+            "/test 应交给 task_stub"
+        );
+
+        // 直接把 handler 跑一遍：任务构造器不 panic，且产出动作
+        // （未注入执行器时是「任务执行链路尚未接入」）。
+        let state = AppState::new(config.clone(), builtin_language());
+        let actions = task_handler(&ctx("/ping", ChatKind::Private), &state);
+        assert!(
+            matches!(actions.first(), Some(Action::Reply { .. })),
+            "应产出至少一条动作，实际 {actions:?}"
+        );
+
+        // 带了位置参数也照样命中（`/ping https://a.b/sub`）。
+        let mut flood = FloodLimiter::new();
+        assert!(matches!(
+            decide(
+                &ctx("/ping https://a.b/sub", ChatKind::Private),
+                &env,
+                &registry,
+                &mut flood
+            ),
+            Decision::Handle { .. }
+        ));
+
+        // 未启用（enable=false）→ 既不在动态清单里，也不在注册表里 → UnknownCommand。
+        config.bot.commands[0].enable = false;
+        let env = mk_env("mybot", &config, &language, &gate);
+        let mut flood = FloodLimiter::new();
+        assert!(matches!(
+            decide(&ctx("/ping", ChatKind::Private), &env, &registry, &mut flood),
+            Decision::Ignore(IgnoreReason::UnknownCommand(_))
+        ));
+
+        // 启用但没有 rule → 原版 `elif command.rule` 不成立 → 不加入清单。
+        config.bot.commands[0].enable = true;
+        config.bot.commands[0].rule = None;
+        let env = mk_env("mybot", &config, &language, &gate);
+        let mut flood = FloodLimiter::new();
+        assert!(matches!(
+            decide(&ctx("/ping", ChatKind::Private), &env, &registry, &mut flood),
+            Decision::Ignore(IgnoreReason::UnknownCommand(_))
+        ));
+    }
+
+    /// 自定义任务指令的权限与 `/test` 一致：User + license gate。
+    #[test]
+    fn custom_rule_command_requires_user_and_license() {
+        let registry = Registry::with_all();
+        let mut config = test_config();
+        config.bot.commands = vec![koipy_core::config::Command {
+            name: "/ping".to_string(),
+            rule: Some("ping".to_string()),
+            ..koipy_core::config::Command::default()
+        }];
+        let language = builtin_language();
+        let gate = PermissiveGate::new();
+        let env = mk_env("mybot", &config, &language, &gate);
+
+        // 陌生人（不在 admin/user 里）→ NotUser
+        let mut stranger = ctx("/ping", ChatKind::Private);
+        stranger.sender_id = Some(999);
+        let mut flood = FloodLimiter::new();
+        assert!(matches!(
+            decide(&stranger, &env, &registry, &mut flood),
+            Decision::Deny {
+                reason: DenyReason::NotUser,
+                ..
+            }
+        ));
+
+        // license 不通过 → License（先于权限）
+        struct DenyGate;
+        impl LicenseGate for DenyGate {
+            fn check(&self, _ctx: &MessageContext, _config: &KoiConfig) -> GateVerdict {
+                GateVerdict::Deny("lic denied".to_string())
+            }
+        }
+        let deny_gate = DenyGate;
+        let env = DispatchEnv {
+            bot_username: "mybot",
+            config: &config,
+            language: &language,
+            license_gate: &deny_gate,
+        };
+        let mut flood = FloodLimiter::new();
+        assert!(matches!(
+            decide(&ctx("/ping", ChatKind::Private), &env, &registry, &mut flood),
+            Decision::Deny {
+                reason: DenyReason::License,
+                ..
+            }
+        ));
+    }
+
+    /// 别名组联动同样要作用在**普通分发**上：禁用 `/topo` 会让 `/analyze` 一起失效。
+    #[test]
+    fn disabling_alias_member_removes_whole_group_from_dispatch() {
+        let registry = Registry::with_all();
+        let mut config = test_config();
+        config.bot.commands = vec![koipy_core::config::Command {
+            name: "/topo".to_string(),
+            enable: false,
+            ..koipy_core::config::Command::default()
+        }];
+        let language = builtin_language();
+        let gate = PermissiveGate::new();
+        let env = mk_env("mybot", &config, &language, &gate);
+
+        // /analyze 与 /topo 都不再走 dispatch（注册表里仍然有，但动态清单里没了）。
+        for cmd in ["/analyze", "/topo"] {
+            let mut flood = FloodLimiter::new();
+            assert!(
+                matches!(
+                    decide(&ctx(cmd, ChatKind::Private), &env, &registry, &mut flood),
+                    Decision::Ignore(IgnoreReason::UnknownCommand(_))
+                ),
+                "{cmd} 应因别名组被移除而不再命中"
+            );
+        }
+        // 同组之外的 /test 不受影响。
+        let mut flood = FloodLimiter::new();
+        assert!(matches!(
+            decide(&ctx("/test", ChatKind::Private), &env, &registry, &mut flood),
+            Decision::Handle { .. }
         ));
     }
 

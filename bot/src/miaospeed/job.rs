@@ -21,6 +21,7 @@ use crate::telegram::ops::TelegramOps;
 pub async fn run_task_job(
     client: grammers_client::Client,
     state: Arc<AppState>,
+    ctx: crate::command::MessageContext,
     chat_id: i64,
     bot_msg_id: i32,
     plan: crate::command::impls::task::TaskPlan,
@@ -56,13 +57,30 @@ pub async fn run_task_job(
         edit(&mut ops, chat_id, bot_msg_id, &err).await;
         return;
     }
+    // CB-01：`callbacks.onMessage` / `onPreSend` 两个 HTTP 钩子（未配置时 `hooks` 为 None）。
+    let hooks = crate::callbacks::HookRunner::new(&config, &lang);
+    if let Some(hooks) = &hooks {
+        if !hooks
+            .on_message(&mut ops, &state, &ctx, &plan.request, chat_id, bot_msg_id)
+            .await
+        {
+            return;
+        }
+        if !hooks
+            .on_pre_send(&mut ops, &state, &ctx, &mut plan.request, chat_id, bot_msg_id)
+            .await
+        {
+            return;
+        }
+    }
+
     // 2) 执行（MS-03 单后端 / MS-04 多后端）。
     let invoker = plan.request.task.creator.map(|id| id.to_string()).unwrap_or_default();
     // 对应 `submit.py:184`：准备就绪后按 creator 缓存，供 `/re` 复用。
     if let Some(creator) = plan.request.task.creator {
         crate::cache::store_slave_request(creator, &plan.request);
     }
-    let result = match executor.execute(&mut plan.request, koipy_core::VERSION, &invoker).await {
+    let mut result = match executor.execute(&mut plan.request, koipy_core::VERSION, &invoker).await {
         Ok(result) => result,
         Err(err) => {
             tracing::warn!(error = %err, "任务执行失败");
@@ -70,6 +88,12 @@ pub async fn run_task_job(
             return;
         }
     };
+    // CB-01：`callbacks.onResult`（JSON 响应会合并进 `result.data`）。
+    if let Some(hooks) = &hooks {
+        hooks
+            .on_result(&mut ops, &state, &ctx, &plan.request, &mut result, chat_id, bot_msg_id)
+            .await;
+    }
 
     // 3) 按 `?output=` 的实际形态发布；渲染不可用时退化为文本。
     publish_result(&mut ops, &state, &plan.request, &result, chat_id, bot_msg_id).await;
@@ -209,7 +233,6 @@ pub async fn load_cleaner(
     config: &koipy_core::config::model::KoiConfig,
     url: &str,
 ) -> Result<koipy_core::cleaner::clash::ClashCleaner, String> {
-    use koipy_core::cleaner::clash::ClashCleaner;
     use koipy_core::collector::sub::{SubCollector, SubConfigResult};
 
     if url.trim().is_empty() {
@@ -217,34 +240,60 @@ pub async fn load_cleaner(
     }
 
     let raw: String = if url.starts_with("http://") || url.starts_with("https://") {
-        let mut collector = SubCollector::new(url, Some(config));
-        match collector.get_sub_config(None, None).await {
-            Ok(SubConfigResult::Data(bytes)) => String::from_utf8_lossy(&bytes).to_string(),
-            Ok(_) => return Err("订阅获取失败".to_string()),
-            Err(err) => return Err(err.to_string()),
+        // 对应原版 `submit.py::_resolve_clash_cleaner` + `check.py::is_reload`：
+        // `bot.cacheTime` 秒内重复使用同一订阅地址时不再拉取（省流量、也避免触发限流）。
+        //
+        // ⚠️ 语义坑：`cacheTime: 0` **不是**「无限缓存」，而是「每次都重新拉」
+        // （原版 `if cache_time == 0: pass` → `need_reload = True`）。
+        // 想启用缓存请设为正数，官方示例是 60。
+        let now = super::task_types::now_secs();
+        match crate::cache::cached_sub_raw(url, config.bot.cacheTime, now) {
+            Some(cached) => {
+                tracing::info!(url, "订阅命中缓存（bot.cacheTime）");
+                cached
+            }
+            None => {
+                let mut collector = SubCollector::new(url, Some(config));
+                let text = match collector.get_sub_config(None, None).await {
+                    Ok(SubConfigResult::Data(bytes)) => String::from_utf8_lossy(&bytes).to_string(),
+                    Ok(_) => return Err("订阅获取失败".to_string()),
+                    Err(err) => return Err(err.to_string()),
+                };
+                crate::cache::store_sub_raw(url, &text, now);
+                text
+            }
         }
     } else {
         std::fs::read_to_string(url).map_err(|e| format!("读取 {url} 失败: {e}"))?
     };
 
+    Ok(cleaner_from_raw(&raw))
+}
+
+/// 订阅原文 → 清洗器（[`load_cleaner`] 的后半段）。
+///
+/// guest 的 `tg://` 回复文档订阅拿到内存文本后也走这里（对应原版
+/// `load_sub` 返回订阅正文、`prepare` 统一清洗的分工）。
+pub fn cleaner_from_raw(raw: &str) -> koipy_core::cleaner::clash::ClashCleaner {
+    use koipy_core::cleaner::clash::ClashCleaner;
+
     let mut cleaner = ClashCleaner::new(None, false);
-    cleaner.load(&raw);
+    cleaner.load(raw);
     cleaner.check();
     if !cleaner.get_proxies().is_empty() {
-        return Ok(cleaner);
+        return cleaner;
     }
 
     // 不是 Clash 配置：按节点行/整包订阅解析后再清洗。
-    let Ok(text) = koipy_core::subconvet::convert(&raw, "clashmeta", false) else {
-        return Ok(cleaner);
-    };
-    if text.trim().is_empty() {
-        return Ok(cleaner);
+    if let Ok(text) = koipy_core::subconvet::convert(raw, "clashmeta", false)
+        && !text.trim().is_empty()
+    {
+        let mut cleaner = ClashCleaner::new(None, false);
+        cleaner.load(&text);
+        cleaner.check();
+        return cleaner;
     }
-    let mut cleaner = ClashCleaner::new(None, false);
-    cleaner.load(&text);
-    cleaner.check();
-    Ok(cleaner)
+    cleaner
 }
 
 /// 订阅拉取 + 清洗并直接返回节点（无过滤）。保留给演练/自检使用。
@@ -288,5 +337,35 @@ mod tests {
     async fn load_proxies_rejects_empty_url() {
         let config = koipy_core::config::model::KoiConfig::default();
         assert!(load_proxies(&config, "  ").await.is_err());
+    }
+
+    /// 回归（问题：同一订阅每次都重新拉取）：
+    /// `load_cleaner` 命中 `SUB_CACHE` 时**不应再发起网络请求**。
+    ///
+    /// 手法：注入一份缓存正文，然后把地址指向一个必然连不上的域名 ——
+    /// 只要能成功清洗出节点，就证明走的是缓存、没有联网。
+    #[tokio::test]
+    async fn load_cleaner_hits_sub_cache_without_network() {
+        let config = koipy_core::config::model::KoiConfig::default();
+        // 用不可解析的保留域名，确保「若有网络请求必定失败」。
+        let url = "https://sub-cache-hit.invalid/sub";
+        crate::cache::store_sub_raw(
+            url,
+            "proxies:\n  - name: HK-01\n    type: ss\n    server: 1.2.3.4\n    port: 8388\n    cipher: aes-256-gcm\n    password: pw\n",
+            super::super::task_types::now_secs(),
+        );
+
+        let cleaner = load_cleaner(&config, url)
+            .await
+            .expect("命中缓存时不应联网，也不应失败");
+        assert_eq!(cleaner.get_proxies().len(), 1, "缓存正文应被正常清洗");
+
+        // `cacheTime: 0` → 语义是「每次都重新拉」，此时必须尝试联网（并因此失败）。
+        let mut no_cache = config.clone();
+        no_cache.bot.cacheTime = 0;
+        assert!(
+            load_cleaner(&no_cache, url).await.is_err(),
+            "cacheTime=0 时必须重新拉取（必然失败）"
+        );
     }
 }

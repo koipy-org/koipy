@@ -236,10 +236,21 @@ fn last_lines(path: &Path, n: usize) -> String {
 
 /// `/demo` —— 展示样例。
 ///
-/// 与原版差异：原版附带两个按钮（生成示例图 / 打开配色站），
-/// 示例图依赖绘图（DRAW-01）；按钮属 TG-04，本轮只回 `demo1` 文本。
+/// 对应原版 `demo.py::demo`：回 `demo1` 文案 + 两行按钮
+/// （「生成示例图」→ `/api/demo/image`，「配色站」→ 外部链接）。
 pub fn demo(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
-    vec![Action::plain(lang_text(state, "demo1"))]
+    use crate::query::{Api, InlineButton};
+    let image_btn = InlineButton::localized(&lang_text(state, "demo2"), Api::DEMO_IMAGE);
+    let color_btn = InlineButton {
+        text: koipy_core::localization::loc_button(&lang_text(state, "demo4"), &[]).0,
+        callback_data: String::new(),
+        url: Some("https://color.on-fleek.app".to_string()),
+    };
+    vec![Action::ReplyKeyboard {
+        text: lang_text(state, "demo1"),
+        format: Format::Plain,
+        buttons: vec![vec![image_btn], vec![color_btn]],
+    }]
 }
 
 #[cfg(test)]
@@ -417,8 +428,18 @@ mod tests {
     }
 
     #[test]
-    fn demo_replies_demo_text() {
-        let body = only_text(demo(&ctx("/demo"), &state()));
-        assert!(body.contains("demo"), "应包含 demo1 文案: {body}");
+    fn demo_replies_text_with_buttons() {
+        let actions = demo(&ctx("/demo"), &state());
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            Action::ReplyKeyboard { text, buttons, .. } => {
+                assert!(text.contains("demo"), "应包含 demo1 文案: {text}");
+                // 两行：生成示例图（callback）/ 配色站（url）。
+                assert_eq!(buttons.len(), 2);
+                assert_eq!(buttons[0][0].callback_data, crate::query::Api::DEMO_IMAGE);
+                assert!(buttons[1][0].url.is_some(), "第二行应是外部链接");
+            }
+            other => panic!("应回带键盘的文本，实际 {other:?}"),
+        }
     }
 }

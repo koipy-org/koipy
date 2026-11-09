@@ -58,8 +58,8 @@ const HELP_ADMIN_FALLBACK: &str = ">/reboot [管理]重启整个程序
 
 /// `/start` —— 原版入口是邀请深链（`invite_pass`）。
 ///
-/// 无深链参数时回复 `invite_3`（与原版一致）；带深链参数时因邀请会话
-/// 体系未移植（TG-04/TG-05），按原版「无会话」路径回复 `invite_5`。
+/// 无深链参数时回复 `invite_3`（与原版一致）；带深链参数时交给 telegram 层的
+/// [`crate::telegram::invite::run_invite_pass`]（对应 `invite.py::invite_pass`）。
 pub fn start(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let args: Vec<&str> = ctx.text.split_whitespace().skip(1).collect();
     if args.is_empty() {

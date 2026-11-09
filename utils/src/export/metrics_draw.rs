@@ -139,6 +139,14 @@ impl NetworkMetricsDraw {
     pub fn draw(&mut self) -> crate::Result<Vec<u8>> {
         self.koidraw.render()?.to_png()
     }
+
+    /// 同 [`Self::draw`]，但同时给出画布尺寸 —— 调用方需要它按
+    /// `image.pixelThreshold` 决定「发照片还是发文件」（`requires_document`）。
+    pub fn draw_with_size(&mut self) -> crate::Result<(Vec<u8>, (u32, u32))> {
+        let canvas = self.koidraw.render()?;
+        let size = canvas.size();
+        Ok((canvas.to_png()?, size))
+    }
 }
 
 #[cfg(test)]

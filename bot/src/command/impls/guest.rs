@@ -8,8 +8,9 @@
 //!   这里把**纯判定**抽成自由函数 + [`GuestTestController`] 上的纯方法，
 //!   Telegram 内联消息 / 进度 / 执行编排留在 telegram 层（见下方 `// TODO:` 块）。
 //! - 原版 `parse_invocation` 依赖模块级 `TASK_HANDLER_LIST = build_task_handler_list()`；
-//!   这里把「允许的指令集合」显式化：由 [`build_task_handler_list`] 从配置算出，
+//!   这里把「允许的指令集合」显式化：由 [`task_handler_list`] 从配置算出，
 //!   再在调用点 `discard("invite")`。
+//!   （`task_handler_list` 定义在 [`super`]：普通消息分发也要用它。）
 //! - 原版 `GuestQueryResponder.answer` 只做 `client.answer_guest_query(...)` 的内联应答，
 //!   与 Telegram 强耦合，**没有**可离线复刻的判定逻辑，故不在此移植。
 
@@ -22,56 +23,20 @@ use koipy_core::config::model::MiaoSpeedSlave;
 use koipy_core::localization::LanguagePack;
 use koipy_core::types::items::BuiltinItemPresetCatalog;
 
+use super::{TASK_HANDLERS, task_handler_list};
 use crate::miaospeed::{TaskBuildError, TaskDocument, TaskInvocation, TaskRequest, TaskRequestBuilder};
 use crate::query::router::GuestRoute;
 use crate::query::selector::{GuestStage, slave_selection_validate};
 
 /// 原版 `TASK_HANDLER_BUILD_IN_LIST`（`bot/config.py`）。
-pub const TASK_HANDLER_BUILD_IN_LIST: &[&str] = &["test", "analyze", "topo", "speed", "invite", "uspeed"];
-
-/// 原版 `TASK_HANDLER_ALIAS_GROUPS`（`bot/config.py`）：同组指令共享启用/禁用状态。
-pub const TASK_HANDLER_ALIAS_GROUPS: &[&[&str]] = &[&["analyze", "topo"]];
-
-/// 对应原版 `build_task_handler_list`：以内置清单为起点，按配置里的指令
-/// 启用/禁用与规则动态增删。
 ///
-/// 逐条对齐原版语义：
-/// - 空 `name` 跳过；
-/// - `name` 去掉一个前导 `/`；
-/// - 命中别名组且被禁用 → 整组移除；否则只移除该名字；
-/// - 启用且 `rule` 非空 → 加入。
-pub fn build_task_handler_list(config: &KoiConfig) -> BTreeSet<String> {
-    let mut handlers: BTreeSet<String> = TASK_HANDLER_BUILD_IN_LIST.iter().map(|s| (*s).to_string()).collect();
-
-    for command in &config.bot.commands {
-        if command.name.is_empty() {
-            continue;
-        }
-        let name = command.name.strip_prefix('/').unwrap_or(&command.name);
-        let alias_group = TASK_HANDLER_ALIAS_GROUPS.iter().find(|group| group.contains(&name));
-
-        if !command.enable {
-            match alias_group {
-                Some(group) => {
-                    for member in *group {
-                        handlers.remove(*member);
-                    }
-                }
-                None => {
-                    handlers.remove(name);
-                }
-            }
-        } else if command.rule.as_deref().is_some_and(|rule| !rule.is_empty()) {
-            handlers.insert(name.to_string());
-        }
-    }
-
-    handlers
-}
+/// 保留此别名是为了文档与测试里能直接沿用原版名字；
+/// 定义已上移到 [`super::TASK_HANDLERS`]（分发层也要用）。
+pub const TASK_HANDLER_BUILD_IN_LIST: &[&str] = TASK_HANDLERS;
 
 /// guest 允许的指令集合：原版 `TASK_HANDLER_LIST` 去掉 `invite`。
 pub fn allowed_guest_commands(config: &KoiConfig) -> BTreeSet<String> {
-    let mut handlers = build_task_handler_list(config);
+    let mut handlers = task_handler_list(config);
     handlers.remove("invite");
     handlers
 }
@@ -207,8 +172,9 @@ impl<'a> GuestTestController<'a> {
         Self { config, language }
     }
 
-    /// 对应 `TASK_HANDLER_LIST`：本控制器允许的 guest 指令集合。
-    pub fn task_handler_list(&self) -> BTreeSet<String> {
+    /// 对应 `TASK_HANDLER_LIST`：本控制器允许的 guest 指令集合
+    /// （已去掉 `invite`，见 [`allowed_guest_commands`]）。
+    pub fn allowed_commands(&self) -> BTreeSet<String> {
         allowed_guest_commands(self.config)
     }
 
@@ -221,14 +187,7 @@ impl<'a> GuestTestController<'a> {
         reply_text: Option<&str>,
         document: Option<TaskDocument>,
     ) -> Option<TaskInvocation> {
-        parse_invocation(
-            text,
-            username,
-            actor_id,
-            reply_text,
-            document,
-            &self.task_handler_list(),
-        )
+        parse_invocation(text, username, actor_id, reply_text, document, &self.allowed_commands())
     }
 
     /// 对应 `self.req_builder.build_guest(invocation)`。
@@ -513,11 +472,11 @@ mod tests {
         allowed_guest_commands(&KoiConfig::default())
     }
 
-    // ---- build_task_handler_list ----
+    // ---- task_handler_list ----
 
     #[test]
     fn handler_list_from_empty_config_is_builtin() {
-        let set = build_task_handler_list(&KoiConfig::default());
+        let set = task_handler_list(&KoiConfig::default());
         let expected: BTreeSet<String> = TASK_HANDLER_BUILD_IN_LIST.iter().map(|s| (*s).to_string()).collect();
         assert_eq!(set, expected);
     }
@@ -544,7 +503,7 @@ mod tests {
                 ..Command::default()
             },
         ];
-        let set = build_task_handler_list(&config);
+        let set = task_handler_list(&config);
         assert!(set.contains("maxhttp"));
         assert!(!set.contains("foo"));
     }
@@ -558,7 +517,7 @@ mod tests {
             enable: false,
             ..Command::default()
         }];
-        let set = build_task_handler_list(&config);
+        let set = task_handler_list(&config);
         assert!(!set.contains("analyze"));
         assert!(!set.contains("topo"));
         assert!(set.contains("test"));
@@ -736,7 +695,7 @@ mod tests {
         let config = KoiConfig::default();
         let lang = builtin_language();
         let controller = GuestTestController::new(&config, &lang);
-        assert!(controller.task_handler_list().contains("test"));
+        assert!(controller.allowed_commands().contains("test"));
 
         let invocation = controller
             .parse_invocation(Some("@bot /test https://a.b/sub"), Some("bot"), Some(1), None, None)

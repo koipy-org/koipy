@@ -1,8 +1,10 @@
 //! 对应 Python `bot/miaospeed/service.py`：任务服务编排（回调 → 请求构造 →
 //! 执行 → 结果处理 → 输出）。
 //!
-//! CB-01 回调与 DRAW-01 绘图未移植，分别以 [`ResultCleanHook`] /
-//! [`ResultPublisherHook`] 预留；文本路径完整可用。
+//! CB-01 回调属独立模块（`crate::callbacks`）；结果清洗与「结果已就绪」通知
+//! 分别以 [`ResultCleanHook`] / [`ResultPublisherHook`] 注入。
+//! **实际的图/文/视频/JSON 投递在 [`crate::miaospeed::job::publish_result`]**，
+//! 不在本模块。
 
 use std::sync::Arc;
 
@@ -69,7 +71,11 @@ impl ResultCleanHook for CoreResultCleaner {
     }
 }
 
-/// 结果发布钩子（对应 `ResultPublisher.publish`；图片路径依赖 DRAW-01）。
+/// 结果发布钩子（对应 `ResultPublisher.publish`）。
+///
+/// 注意：**真正的图文/视频/JSON 投递不在这里**。任务结果的渲染与发送由
+/// [`crate::miaospeed::job::publish_result`] 完成（渲染 → `results/` →
+/// `image_queue` → cron 发送），本钩子只是 service 层的「结果已就绪」记录点。
 pub trait ResultPublisherHook: Send + Sync {
     fn publish<'a>(
         &'a self,
@@ -79,7 +85,12 @@ pub trait ResultPublisherHook: Send + Sync {
     ) -> futures_util::future::BoxFuture<'a, Result<(), BackendError>>;
 }
 
-/// 文本路径发布（TODO(DRAW-01): 图片/视频/JSON 输出接入后替换）。
+/// service 层的「结果已就绪」记录器（默认实现）。
+///
+/// 历史背景：DRAW-01 未接入时这里是个空操作，日志固定写
+/// 「结果待发布（DRAW-01 未接入，图片输出为空操作）」。DRAW-01 早已接入
+/// （`job::publish_result` 负责渲染与投递），但这条日志没跟着改，
+/// 于是每次任务都会误导性地显示「未接入」。现在按 `?output=` 如实描述。
 #[derive(Debug)]
 pub struct TextResultPublisher;
 
@@ -91,15 +102,17 @@ impl ResultPublisherHook for TextResultPublisher {
         _source_config: &'a SlaveRequestConfigs,
     ) -> futures_util::future::BoxFuture<'a, Result<(), BackendError>> {
         Box::pin(async move {
+            let nodes = result
+                .data
+                .get("节点名称")
+                .and_then(|v| v.as_array())
+                .map(Vec::len)
+                .unwrap_or(0);
             tracing::info!(
                 task = %request.task.site,
-                nodes = result
-                    .data
-                    .get("节点名称")
-                    .and_then(|v| v.as_array())
-                    .map(Vec::len)
-                    .unwrap_or(0),
-                "结果待发布（DRAW-01 未接入，图片输出为空操作）"
+                nodes,
+                output = %super::publishing::effective_output(request),
+                "结果已就绪，交由发布链路渲染并投递"
             );
             Ok(())
         })
@@ -137,6 +150,8 @@ pub struct MiaoSpeedTaskService {
     pub runtime_defaults: Option<RuntimeCfg>,
     /// 进度文本出口（`CronHub::edit_queue`）。为 `None` 时进度不发布（离线/单测）。
     pub progress_hub: Option<Arc<crate::cron::CronHub>>,
+    /// 实时渲染器工厂（线上由 telegram 层注入；为 `None` 时实时按钮只是开关）。
+    pub realtime_factory: Option<Arc<dyn crate::miaospeed::realtime::RealtimeFactory>>,
 }
 
 impl std::fmt::Debug for MiaoSpeedTaskService {
@@ -161,12 +176,19 @@ impl MiaoSpeedTaskService {
             speed_scheduling: None,
             runtime_defaults: None,
             progress_hub: None,
+            realtime_factory: None,
         }
     }
 
     /// 接上进度文本出口（对应原版 `ws_message_queue` 的进程级单例）。
     pub fn with_progress_hub(mut self, hub: Arc<crate::cron::CronHub>) -> Self {
         self.progress_hub = Some(hub);
+        self
+    }
+
+    /// 接上实时渲染器工厂（对应原版 `SingleBackendProgressObserver(realtime_renderer=...)`）。
+    pub fn with_realtime_factory(mut self, factory: Arc<dyn crate::miaospeed::realtime::RealtimeFactory>) -> Self {
+        self.realtime_factory = Some(factory);
         self
     }
 
@@ -195,6 +217,12 @@ impl MiaoSpeedTaskService {
         observer.core_label = crate::miaospeed::progress::task_core_label(request);
         observer.chat_id = request.task.botMsgChatID.unwrap_or(0);
         observer.message_id = request.task.botMsgID.unwrap_or(0);
+        // 实时渲染：请求快照 + 渲染器（工厂未注入时为 None，按钮只是开关）。
+        observer.request = Some(Arc::new(request.clone()));
+        observer.realtime = self
+            .realtime_factory
+            .as_ref()
+            .and_then(|factory| factory.create(request, observer.chat_id, observer.message_id as i32));
         // 实时渲染的静态条件，对应原版 `RealtimeRenderer.render` 开头的早退判断：
         // `metadata.total > 1` / `output ∉ {image, video}` / `not contain_speed()` → 直接返回。
         // 单后端与节点数额度在发进度时按 `client` 现算（见 `progress_keyboard`）。
@@ -248,13 +276,45 @@ impl MiaoSpeedTaskService {
         observer: Option<SharedObserver>,
     ) -> Result<TaskResult, BackendError> {
         if task_request.slaves.len() > 1 {
-            self.execute_multi(task_request, app_version, default_invoker, observer)
+            // 多后端的 `observer` 参数在原版里就不会被使用（多后端观察者在
+            // `execute_multi` 内部构造），这里保持一致；需要自定义进度出口时
+            // 走 [`Self::execute_with_sink`]。
+            self.execute_multi(task_request, app_version, default_invoker, None)
                 .await
         } else {
             if task_request.slave.is_none() {
                 task_request.slave = task_request.slaves.first().cloned();
             }
             self.execute_single(task_request, app_version, default_invoker, observer)
+                .await
+        }
+    }
+
+    /// guest 内联路径：进度出口由调用方提供（编辑内联消息），单/多后端一致。
+    ///
+    /// 对应原版把 `context.progress_sink`（`InlineProgressSink`）传进
+    /// `submissions.execute`：单后端 → `SingleBackendProgressObserver(sink=...)`，
+    /// 多后端 → `MultiBackendProgressObserver(responder=...)`。
+    pub async fn execute_with_sink(
+        &self,
+        task_request: &mut TaskRequest,
+        app_version: &str,
+        default_invoker: &str,
+        sink: Option<Arc<dyn crate::miaospeed::progress::ProgressSink>>,
+    ) -> Result<TaskResult, BackendError> {
+        if task_request.slaves.len() > 1 {
+            self.execute_multi(task_request, app_version, default_invoker, sink)
+                .await
+        } else {
+            if task_request.slave.is_none() {
+                task_request.slave = task_request.slaves.first().cloned();
+            }
+            // guest 没有任务消息坐标（botMsgID 为空），实时渲染分支整体关闭：
+            // 原版 sink 路径只有「🛑中止测试」，没有实时渲染按钮。
+            let mut observer = self.build_single_observer(task_request, sink);
+            observer.realtime_possible = false;
+            observer.inline_guest = true;
+            self.execute_single(task_request, app_version, default_invoker, Some(Arc::new(observer)))
                 .await
         }
     }
@@ -314,18 +374,29 @@ impl MiaoSpeedTaskService {
     }
 
     /// 对应 `execute_multi`：并发执行全部后端，最后合并。
+    ///
+    /// `sink` 为 guest 内联路径提供的进度出口（`None` 时走「编辑队列」）；
+    /// 单后端的自定义观察者走 `execute_single` 的 `observer` 参数。
     pub async fn execute_multi(
         &self,
         task_request: &mut TaskRequest,
         app_version: &str,
         default_invoker: &str,
-        observer: Option<SharedObserver>,
+        sink: Option<Arc<dyn crate::miaospeed::progress::ProgressSink>>,
     ) -> Result<TaskResult, BackendError> {
         if task_request.slaves.is_empty() {
             return Err(BackendError::Configuration("ms_no_slave".to_string()));
         }
         if task_request.slaves.len() == 1 {
             task_request.slave = task_request.slaves.first().cloned();
+            // 防御分支：只有 guest 内联路径会带 `sink`；聊天路径（None）保持
+            // 「execute_single 自建编辑队列观察者」的原有语义。
+            let observer: Option<SharedObserver> = sink.map(|sink| {
+                let mut single = self.build_single_observer(task_request, Some(sink));
+                single.inline_guest = true;
+                single.realtime_possible = false;
+                Arc::new(single) as SharedObserver
+            });
             return self
                 .execute_single(task_request, app_version, default_invoker, observer)
                 .await;
@@ -363,8 +434,8 @@ impl MiaoSpeedTaskService {
             &comments,
             multi_keyboard,
             self.lang.clone(),
-            // 线上路径：多后端进度同样走「编辑队列」。
-            self.progress_sink_for(task_request),
+            // 线上路径：多后端进度走「编辑队列」；guest 内联路径由 `sink` 提供。
+            sink.or_else(|| self.progress_sink_for(task_request)),
         )));
         let observer_handle: SharedObserver = Arc::new(MultiObserverHandle {
             observer: multi_observer.clone(),
