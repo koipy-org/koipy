@@ -5,12 +5,15 @@
 //! CallbackQuery 的执行编排在 [`callback`]，消息操作封装在 [`ops`]。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use grammers_client::client::UpdatesConfiguration;
 use grammers_client::message::InputMessage;
 use grammers_client::sender::ConnectionParams;
 use grammers_client::session::storages::MemorySession;
 use grammers_client::session::types::{PeerId, PeerKind};
+use grammers_client::tl;
 use grammers_client::update::Update;
 use grammers_client::{Client, SenderPool};
 use tokio::task::JoinHandle;
@@ -32,23 +35,83 @@ pub mod ops;
 /// 更新队列上限。bot 的突发流量比用户账号大，给一个明确上限避免无界增长。
 const UPDATE_QUEUE_LIMIT: usize = 1024;
 
+/// 内置语言的资源相对路径（对应原版 `load_tr_config` 里的硬编码条目）。
+///
+/// 原版：
+/// ```python
+/// self.translation['zh_CN'] = Translation()                      # 空包 = 内置中文
+/// en_us_loc_file = Path(HOME_DIR) / "resources/localization/en-us.yml"
+/// ...
+/// self.translation['en_us'] = en_us_translation
+/// ```
+pub const BUILTIN_ZH_CN: &str = "zh_CN";
+pub const BUILTIN_EN_US: &str = "en_us";
+const BUILTIN_EN_US_RESOURCE: &str = "resources/localization/en-us.yml";
+
+/// 可选语言表：键 = 语言码，值 = 该语言的资源文件相对路径（`None` 表示内置内容）。
+///
+/// 对应原版 `SYS_CONFIG.translation` 的键集：**总是**先放入内置的 `zh_CN` 与
+/// `en_us`，再用 `translation.resources` 里加载成功的条目覆盖/追加
+/// （原版 `load_tr_config` 的 `self.translation[k] = translation`）。
+///
+/// 这正是 `/lang` 按钮的来源：原版按钮遍历的就是 `SYS_CONFIG.translation.keys()`，
+/// 所以即使配置里没写 `translation.resources`，也一定有 `zh_CN` / `en_us` 两个选项。
+pub fn available_languages(
+    config: &koipy_core::config::KoiConfig,
+    base_dir: &std::path::Path,
+) -> Vec<(String, Option<std::path::PathBuf>)> {
+    use std::collections::BTreeMap;
+
+    let mut table: BTreeMap<String, Option<std::path::PathBuf>> = BTreeMap::new();
+    // 1) 内置中文（空覆盖 = 就用编译期嵌入的 zh-CN.yml）。
+    table.insert(BUILTIN_ZH_CN.to_string(), None);
+    // 2) 内置英文：只有文件真的存在才登记（原版 `load_translation_resource`
+    //    找不到文件就跳过并告警）。
+    let en_us = base_dir.join(BUILTIN_EN_US_RESOURCE);
+    if en_us.is_file() {
+        table.insert(BUILTIN_EN_US.to_string(), Some(en_us));
+    } else {
+        tracing::debug!(path = %en_us.display(), "内置 en-us 语言包不存在，跳过");
+    }
+    // 3) 配置里的自定义资源（原版会校验文件存在且可解析；这里在加载期再判）。
+    for (code, relative) in &config.translation.resources {
+        let candidate = std::path::Path::new(relative);
+        let path = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            base_dir.join(candidate)
+        };
+        table.insert(code.clone(), Some(path));
+    }
+    table.into_iter().collect()
+}
+
+/// 语言码是否可用（原版 `CONFIG.translation.lang in SYS_CONFIG.translation`）。
+pub fn is_available_language(config: &koipy_core::config::KoiConfig, base_dir: &std::path::Path, code: &str) -> bool {
+    available_languages(config, base_dir)
+        .iter()
+        .any(|(known, _)| known == code)
+}
+
 /// 刷新语言包到指定语言（对应原版 `refresh_lang` 的逐字段覆盖语义：
 /// 以内置 zh-CN 为基底，新语言包覆盖其上；缺失键保留旧值）。
 ///
-/// 返回 `false` 表示语言码不在 `translation.resources` 或文件加载失败。
+/// 返回 `false` 表示语言码不可用或文件加载失败。
 pub(crate) fn refresh_language(state: &AppState, code: &str) -> bool {
     use koipy_core::localization::LanguagePack;
 
     let config = state.config();
-    let Some(relative) = config.translation.resources.get(code) else {
+    let base = state.resources_dir().or_else(|| state.data_dir()).unwrap_or_default();
+    let Some((_, resource)) = available_languages(&config, &base)
+        .into_iter()
+        .find(|(known, _)| known == code)
+    else {
         return false;
     };
-    let base = state.resources_dir().or_else(|| state.data_dir()).unwrap_or_default();
-    let candidate = std::path::Path::new(relative);
-    let path = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        base.join(candidate)
+    // 内置条目：直接以内置包为准（`en_us` 仍要从文件覆盖）。
+    let Some(path) = resource else {
+        state.replace_language(crate::state::builtin_language());
+        return true;
     };
     match LanguagePack::from_yaml_file(&path) {
         Ok(overlay) => {
@@ -618,6 +681,136 @@ fn build_input(text: &str, format: Format, mode: ParseMode) -> InputMessage {
     }
 }
 
+/// 构造一条 rich message 的 `messages.sendMessage` 请求（纯函数，便于离线契约测试）。
+///
+/// 权威依据：pyrogram 的 `methods/messages/send_rich_message.py` 发的就是
+/// `SendMessage(message="", rich_message=InputRichMessageMarkdown(markdown=md))`。
+/// grammers 0.10 的 `InputMessage` **没有** `rich_message` 字段
+/// （`client/messages.rs` 里每个 `SendMessage` 都写死 `rich_message: None`），
+/// 所以只能绕过高层封装直接发 raw TL。本仓库 TL schema 里
+/// `messages.sendMessage#fef48f62` 的 `rich_message` 是 `flags.23?InputRichMessage`。
+fn rich_send_message(
+    peer: tl::enums::InputPeer,
+    reply_to_msg_id: i32,
+    markdown: &str,
+    random_id: i64,
+    reply_markup: Option<tl::enums::ReplyMarkup>,
+) -> tl::functions::messages::SendMessage {
+    tl::functions::messages::SendMessage {
+        no_webpage: true,
+        silent: false,
+        background: false,
+        clear_draft: false,
+        noforwards: false,
+        update_stickersets_order: false,
+        invert_media: false,
+        allow_paid_floodskip: false,
+        peer,
+        // 必须是「回复用户那条消息」，与 `Message::reply` 语义一致；
+        // 不是 `respond` 的「同会话但不回复」。
+        reply_to: Some(
+            tl::types::InputReplyToMessage {
+                reply_to_msg_id,
+                top_msg_id: None,
+                reply_to_peer_id: None,
+                quote_text: None,
+                quote_entities: None,
+                quote_offset: None,
+                monoforum_peer_id: None,
+                todo_item_id: None,
+                poll_option: None,
+            }
+            .into(),
+        ),
+        // pyrogram 的 send_rich_message 明确传空串：正文全在 rich_message 里。
+        message: String::new(),
+        random_id,
+        reply_markup,
+        entities: None,
+        schedule_date: None,
+        schedule_repeat_period: None,
+        send_as: None,
+        quick_reply_shortcut: None,
+        effect: None,
+        allow_paid_stars: None,
+        suggested_post: None,
+        rich_message: Some(
+            tl::types::InputRichMessageMarkdown {
+                rtl: false,
+                // 保留服务端自动识别（@user / #tag / 裸链接等），与 pyrogram 默认一致。
+                noautolink: false,
+                markdown: markdown.to_string(),
+                files: None,
+            }
+            .into(),
+        ),
+    }
+}
+
+/// 单调递增的 `random_id`，语义对齐 grammers `utils::generate_random_id`
+/// （该函数是 `pub(crate)`，外部 crate 不能复用）。
+fn next_random_id() -> i64 {
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as i64;
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = last.max(now) + 1;
+        match LAST.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(current) => last = current,
+        }
+    }
+}
+
+/// 发一条 rich message；拿不到 peer 或服务端拒收时回退普通文本。
+///
+/// 兜底是必需的：rich message 需要较新的服务端/客户端层支持，
+/// `InputRichMessageMarkdown` 被拒时整条消息会发送失败，
+/// 此时用户至少还能看到纯文本版的「关于」信息。
+async fn send_rich_reply(
+    client: &Client,
+    message: &grammers_client::message::Message,
+    markdown: &str,
+    fallback: &str,
+    buttons: &[Vec<crate::query::InlineButton>],
+) -> Result<()> {
+    let reply_markup = (!buttons.is_empty()).then(|| ops::markup_from_buttons(buttons).raw);
+    let peer: Option<tl::enums::InputPeer> = match message.peer_ref().await {
+        Ok(Some(peer)) => Some(peer.into()),
+        Ok(None) => {
+            warn!("rich message 拿不到会话 peer，回退普通文本");
+            None
+        }
+        Err(error) => {
+            warn!(error = %error, "rich message 解析会话 peer 失败，回退普通文本");
+            None
+        }
+    };
+    let Some(peer) = peer else {
+        message
+            .reply(InputMessage::new().text(fallback))
+            .await
+            .map_err(Error::from)?;
+        return Ok(());
+    };
+
+    let request = rich_send_message(peer, message.id(), markdown, next_random_id(), reply_markup);
+    match client.invoke(&request).await {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            warn!(error = %error, "rich message 发送失败，回退普通文本");
+            message
+                .reply(InputMessage::new().text(fallback))
+                .await
+                .map_err(Error::from)?;
+            Ok(())
+        }
+    }
+}
+
 async fn send_action(
     tg_ops: &ops::TelegramOps,
     state: &Arc<AppState>,
@@ -633,6 +826,11 @@ async fn send_action(
         // 走 `channels.LeaveChannel` / `messages.DeleteChatUser`。
         Action::LeaveChat { chat_id } => tg_ops.leave_chat(chat_id).await,
         Action::Reply { text, format } => send_reply(client, message, text, format, mode).await,
+        Action::ReplyRich {
+            markdown,
+            fallback,
+            buttons,
+        } => send_rich_reply(client, message, &markdown, &fallback, &buttons).await,
         Action::ReplyKeyboard { text, format, buttons } => {
             send_reply_with_markup(client, message, &text, format, Some(&buttons), mode).await?;
             Ok(())
@@ -784,6 +982,117 @@ async fn send_action(
                 state.cron_hub().delete_queue.put(chat_id, sent.1, secs, false);
             }
             Ok(())
+        }
+        Action::CheckSlaves(job) => {
+            // 原版 `checkslaves.py::check`：先 `await message.reply(lang.ws_info9)` 拿到
+            // `botmsg`，再在**独立 task** 里做 ping + 网络测量，最后把 `botmsg` 编辑成
+            // 文本结果、或发图后删掉它。这里把耗时的第二段丢到阻塞线程池，更新循环
+            // 立刻继续处理下一条消息 —— 否则 `/checkslave` 体检期间其它指令全无响应。
+            let notice = state.language().get_or("ws_info9", "").to_string();
+            let sent = send_reply_with_markup(client, message, &notice, Format::Plain, None, mode).await?;
+            let bot_msg_id = sent.id();
+            let chat_id = message.peer_id().bot_api_dialog_id_unchecked();
+            let reply_to = message.id();
+            let job_state = std::sync::Arc::clone(state);
+            let job_ops = ops::TelegramOps::new(client.clone(), mode);
+            tokio::spawn(async move {
+                // `run_check_job` 全同步（ping 走 block_on、绘图是纯 CPU），必须离开
+                // async worker 线程，否则会把 runtime 的 worker 占满。
+                let blocking_state = std::sync::Arc::clone(&job_state);
+                let blocking_job = job;
+                let finished = tokio::task::spawn_blocking(move || {
+                    // job 的 `slot` 随闭包结束 drop → 体检名额释放。
+                    crate::command::impls::sub::run_check_job(&blocking_state, &blocking_job)
+                })
+                .await;
+
+                match finished {
+                    Ok(actions) => {
+                        deliver_check_result(&job_ops, &job_state, chat_id, bot_msg_id, reply_to, actions).await;
+                    }
+                    Err(error) => {
+                        tracing::error!(error = %error, "体检任务异常退出");
+                    }
+                }
+            });
+            Ok(())
+        }
+    }
+}
+
+/// 把后台体检的结果落到 TG 上（原版 `check_to_text` 的 `botmsg.edit(alive_text)` /
+/// `check_to_image` 末尾的 `check_photo(..., botmsg, ...)`）。
+///
+/// 与原版一致的收尾：
+/// - 文本结果 → 编辑那条「🔍正在检查…」提示消息；
+/// - 图片 / JSON → 作为回复发出，然后删掉提示消息；
+/// - 退化文本（没有后端）→ 同样编辑提示消息。
+async fn deliver_check_result(
+    ops: &ops::TelegramOps,
+    state: &Arc<AppState>,
+    chat_id: i64,
+    bot_msg_id: i32,
+    reply_to: i32,
+    actions: Vec<Action>,
+) {
+    let mut ops = ops.clone();
+    for action in actions {
+        let outcome = match action {
+            Action::SendImage {
+                data,
+                name,
+                caption,
+                delete_after_secs,
+                force_document,
+            } => {
+                // 原版 `check_photo`：先发对应 chat action，再 `send_photo/document`
+                // （回复原指令消息），最后删掉提示消息。
+                let sent = ops
+                    .send_media(chat_id, reply_to, &data, &name, caption.as_deref(), force_document)
+                    .await;
+                match sent {
+                    Ok((_, msg_id)) => {
+                        if let Some(secs) = delete_after_secs {
+                            state.cron_hub().delete_queue.put(chat_id, msg_id, secs, false);
+                        }
+                        // 原版 `await botmsg.delete()`，失败也继续（`except ValueError: pass`）。
+                        let _ = crate::queue::MessageOps::delete_message(&mut ops, chat_id, bot_msg_id, false).await;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Action::SendDocument {
+                source,
+                caption,
+                delete_after_secs,
+            } => {
+                let _ = ops.send_chat_action(chat_id, true).await;
+                match ops.send_document(chat_id, &source, caption.as_deref()).await {
+                    Ok((_, msg_id)) => {
+                        if let Some(secs) = delete_after_secs {
+                            state.cron_hub().delete_queue.put(chat_id, msg_id, secs, false);
+                        }
+                        // 原版 `check_json` 里 `mdq.put(botmsg, 1, revoke=True)`。
+                        let _ = crate::queue::MessageOps::delete_message(&mut ops, chat_id, bot_msg_id, true).await;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Action::Reply { text, .. } | Action::ReplyEphemeral { text, .. } | Action::ReplyKeyboard { text, .. } => {
+                // 文本结果就地编辑提示消息（原版 `await botmsg.edit(alive_text)`）。
+                crate::queue::MessageOps::edit_message_text(&mut ops, chat_id, bot_msg_id, &text, None)
+                    .await
+                    .map_err(|e| crate::Error::SignIn(format!("编辑体检结果失败: {e}")))
+            }
+            other => {
+                tracing::warn!(?other, "体检任务的非预期动作，已忽略");
+                Ok(())
+            }
+        };
+        if let Err(error) = outcome {
+            tracing::error!(error = %error, "体检结果发送失败");
         }
     }
 }
@@ -1066,5 +1375,37 @@ mod parse_mode_tests {
             entities.iter().any(|e| matches!(e, MessageEntity::Code(_))),
             "回执页进度条应解析成 Code 实体"
         );
+    }
+
+    /// rich message 走 raw TL：正文在 `rich_message` 里，`message` 必须为空串，
+    /// 且 `reply_to` 指向用户那条消息（不能退化成 `respond` 的「不回复」语义）。
+    #[test]
+    fn rich_request_uses_markdown_input_and_replies_to_user() {
+        let md = "# 标题\n\n- 列表项\n";
+        let request = rich_send_message(tl::enums::InputPeer::Empty, 42, md, 1234, None);
+        assert!(
+            request.message.is_empty(),
+            "pyrogram 的 send_rich_message 传 message=\"\""
+        );
+        assert_eq!(request.random_id, 1234);
+        let Some(tl::enums::InputRichMessage::Markdown(input)) = request.rich_message else {
+            panic!("必须是 inputRichMessageMarkdown");
+        };
+        assert_eq!(input.markdown, md);
+        assert!(!input.rtl);
+        assert!(!input.noautolink, "默认保留服务端自动实体识别");
+        assert!(input.files.is_none());
+        let Some(tl::enums::InputReplyTo::Message(reply)) = request.reply_to else {
+            panic!("必须回复用户消息");
+        };
+        assert_eq!(reply.reply_to_msg_id, 42);
+        assert!(request.entities.is_none(), "rich 正文不生成普通 entities");
+    }
+
+    #[test]
+    fn rich_random_ids_are_monotonic() {
+        let a = next_random_id();
+        let b = next_random_id();
+        assert!(b > a, "random_id 必须单调递增，避免 Telegram 去重吞消息");
     }
 }

@@ -199,20 +199,15 @@ impl ProDraw {
             if size_mul != 1.0 {
                 logosize = (logosize as f64 * size_mul) as i64;
             }
-            logo_img = kind
-                .draw(
-                    &inner.cfg.resources_dir,
-                    Some(&bg_color),
-                    content_lower == "shadowsocksr",
-                )
-                .ok();
+            // 与 Koi 路径共用进程级 logo 缓存：原先 Pro 每个节点都会
+            // 重新 draw + resize 一次（N 个节点 = N 次 1000x1000 解码降采样）。
+            logo_img = inner.logo_for(kind, &bg_color, content_lower == "shadowsocksr", logosize);
         }
 
         let x = if let Some(logo) = logo_img.as_ref() {
-            let logo = crate::logo::raster::resize_lanczos(logo, logosize as u32, logosize as u32);
             let paste_y = (y_idx * ls as f64 + (ls - logosize) as f64 / 2.0) as i64;
             let logo_x = inner.get_mid(width, width + col_width, &display_text);
-            img.alpha_composite(&logo, logo_x - logosize / 2, paste_y);
+            img.alpha_composite(logo.as_ref(), logo_x - logosize / 2, paste_y);
             inner.get_mid(width + logosize + 10, width + col_width, &display_text)
         } else {
             inner.get_mid(width, width + col_width, &display_text)
@@ -344,7 +339,9 @@ impl ProDraw {
             let speedblock_y = start_y + (inner.cfg.linespace - ratio_height);
             let j = bisect_right(&speed_interval, *speed_v).saturating_sub(1);
             let c = &inner.color.speed[j];
-            let block = Canvas::c_block_grad(
+            img.draw_block(
+                speedblock_x,
+                speedblock_y,
                 inner.cfg.speed_block_width,
                 ratio_height,
                 getrgb(&c.value)?,
@@ -352,7 +349,6 @@ impl ProDraw {
                 c.alpha.clamp(0, 255) as u8,
                 inner.end_color_flag,
             );
-            img.alpha_composite(&block, speedblock_x, speedblock_y);
             speedblock_x += inner.cfg.speed_block_width;
         }
         Ok(())
@@ -383,7 +379,9 @@ impl ProDraw {
                 } else {
                     let c = inner.hit_color(key, content);
                     let c = ColorResolver::resolve_background_color(&style_map, key, t, &c, Some(s_idx));
-                    let block = Canvas::c_block_grad(
+                    img.draw_block(
+                        width,
+                        current_y,
                         width_list[i],
                         ls,
                         getrgb(&c.value)?,
@@ -391,7 +389,6 @@ impl ProDraw {
                         c.alpha.clamp(0, 255) as u8,
                         inner.end_color_flag,
                     );
-                    img.alpha_composite(&block, width, current_y);
                 }
             }
             width += width_list[i];

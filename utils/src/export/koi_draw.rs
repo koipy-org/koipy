@@ -4,8 +4,8 @@
 //! 布局公式逐字段对齐 Python；像素渲染用 `image` + `ab_glyph` 自绘，
 //! 不要求与 PIL 像素级一致（HANDOFF §7：感知阈值即可）。
 
-use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::Result;
 use crate::config::model::{Color, ColorCfg};
@@ -20,6 +20,14 @@ use ab_glyph::ScaleFont;
 use chrono::Timelike;
 
 const CLOCK_EMOJI_LIST: [&str; 12] = ["🕛", "🕐", "🕑", "🕒", "🕓", "🕔", "🕕", "🕖", "🕗", "🕘", "🕙", "🕚"];
+
+/// 协议 logo 的进程级记忆化：`(kind, background, is_ssr, logosize) → 已缩放的 logo`。
+///
+/// 原版 `_draw_type` 对每个节点都重新 `Logo.draw()`（读盘 + 解码）再 `resize(LANCZOS)`。
+/// 原先的缓存挂在单个 `KoiDraw` 实例上，每次出图都要重付一次冷启动成本，
+/// Pro 路径甚至完全没走缓存。这里提升为进程级，命中返回 `Arc`，不复制像素。
+type LogoKey = (crate::logo::LogoKind, String, bool, i64);
+static LOGO_CACHE: OnceLock<Mutex<HashMap<LogoKey, Arc<image::RgbaImage>>>> = OnceLock::new();
 
 /// 对应 `DEFAULT_SPEED_COLOR`。
 pub const DEFAULT_SPEED_COLOR: [(f64, &str); 7] = [
@@ -122,12 +130,6 @@ pub struct KoiDraw {
     pub pro_slave_count: usize,
     /// Pro 后端名列数据（Topo*Pro/KoiDrawPro 注入）。
     pub slave_names: Vec<String>,
-    /// 协议 logo 的记忆化缓存：`(kind, background, is_ssr, logosize) → 已缩放的 logo`。
-    ///
-    /// 原版 `_draw_type` 对**每个节点**都重新 `Logo.draw()`（读盘 + 解码）再
-    /// `resize(LANCZOS)`；同一次渲染里输入完全相同，不缓存的话「类型」列会吃掉
-    /// 整幅图约 80% 的渲染时间（实测 30 节点：55ms → 517ms）。
-    logo_cache: RefCell<HashMap<(crate::logo::LogoKind, String, bool, i64), image::RgbaImage>>,
 }
 
 impl KoiDraw {
@@ -290,8 +292,9 @@ impl KoiDraw {
         let mut draw = Self {
             meter: match meter {
                 Some(m) => m,
-                // 同一字体字节在参数构造时已成功加载，此处失败仅来自极端场景。
-                None => Box::new(KoiFont::from_bytes(font.raw_bytes().to_vec(), cfg.frontsize)?),
+                // 字号只是缩放视图，字体数据与解析结果可直接共享；
+                // 原先这里会重新解析一份 7.3 MB 的字体字节。
+                None => Box::new(font.clone()),
             },
             font,
             variant,
@@ -311,7 +314,6 @@ impl KoiDraw {
             is_pro: false,
             pro_slave_count: 1,
             slave_names: Vec::new(),
-            logo_cache: RefCell::new(HashMap::new()),
         };
         // Pro 子类语义：slave_count 在 super().__init__ 之前已设置，
         // 构造期 get_width 即按 Pro 的 matrix_width（嵌套展开）量宽。
@@ -834,7 +836,9 @@ impl KoiDraw {
             let speedblock_y = self.cfg.linespace * (t + 2) + (self.cfg.linespace - ratio_height);
             let j = bisect_right(&speed_interval, *speed_v).saturating_sub(1);
             let c = &self.color.speed[j];
-            let block = Canvas::c_block_grad(
+            img.draw_block(
+                speedblock_x,
+                speedblock_y,
                 self.cfg.speed_block_width,
                 ratio_height,
                 getrgb(&c.value)?,
@@ -842,7 +846,6 @@ impl KoiDraw {
                 c.alpha.clamp(0, 255) as u8,
                 self.end_color_flag,
             );
-            img.alpha_composite(&block, speedblock_x, speedblock_y);
             speedblock_x += self.cfg.speed_block_width;
         }
         Ok(())
@@ -879,7 +882,9 @@ impl KoiDraw {
             } else {
                 let color_obj = self.hit_color(key, &content_str);
                 let color_obj = ColorResolver::resolve_background_color(&style_map, key, t as usize, &color_obj, None);
-                let block = Canvas::c_block_grad(
+                img.draw_block(
+                    width,
+                    ls * (t + 2),
                     width_list[i],
                     ls,
                     getrgb(&color_obj.value)?,
@@ -887,7 +892,6 @@ impl KoiDraw {
                     color_obj.alpha.clamp(0, 255) as u8,
                     self.end_color_flag,
                 );
-                img.alpha_composite(&block, width, ls * (t + 2));
             }
             width += width_list[i];
         }
@@ -950,7 +954,9 @@ impl KoiDraw {
             }
             let percent_str = format!("{percent}%");
             let x = self.get_mid(start, start + wis[i], &percent_str);
-            let block = Canvas::c_block_grad(
+            img.draw_block(
+                start,
+                y - 7,
                 wis[i],
                 (raw_percent * ls as f64) as i64,
                 getrgb(&self.color.yes.value)?,
@@ -958,7 +964,6 @@ impl KoiDraw {
                 self.color.yes.alpha.clamp(0, 255) as u8,
                 self.end_color_flag,
             );
-            img.alpha_composite(&block, start, y - 7);
             img.draw_str(x, y, &percent_str, font_c, &self.font, self.font.scaled().ascent());
             start += wis[i];
         }
@@ -997,41 +1002,48 @@ impl KoiDraw {
 
     pub(crate) fn load_stack_image(&self, name: &str) -> Result<image::RgbaImage> {
         let path = self.cfg.resources_dir.join("image").join(name);
-        let img = image::ImageReader::open(&path)
-            .and_then(|r| {
-                r.decode()
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-            })
-            .map_err(|e| crate::Error::io(path.clone(), e))?;
-        Ok(image::imageops::resize(
-            &img.to_rgba8(),
-            25,
-            25,
-            image::imageops::FilterType::CatmullRom,
-        ))
+        // 原先每个节点都重新解码 + 缩放 3 张栈图（30 节点 = 90 次），
+        // 结果只由 (路径, 25x25) 决定，走进程级缓存即可。
+        let asset = crate::export::canvas::image_asset(&path).ok_or_else(|| {
+            crate::Error::io(
+                path.clone(),
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "栈图标解码失败"),
+            )
+        })?;
+        let bitmap = crate::export::canvas::resized_asset(&asset, 25, 25);
+        Ok(bitmap.as_ref().clone())
     }
 
     /// 对应 `KoiDraw._draw_type`（类型列，带协议 logo）。
     #[allow(clippy::too_many_arguments)]
-    /// 取「已缩放到 `logosize`」的协议 logo，按输入记忆化。
+    /// 取「已缩放到 `logosize`」的协议 logo，按输入做进程级记忆化。
     ///
     /// 等价于原版 `Logo.draw(...)` + `Image.resize((logosize, logosize), LANCZOS)`：
-    /// 结果只由 `(kind, background, is_ssr, logosize)` 决定，故同一次渲染里
-    /// 所有节点复用同一张，避免重复读盘/解码 + 降采样。
-    fn logo_for(
+    /// 结果只由 `(kind, background, is_ssr, logosize)` 决定，故所有节点、所有渲染
+    /// 与 Pro 系列共用同一张，避免重复读盘/解码 + 降采样。
+    pub(crate) fn logo_for(
         &self,
         kind: crate::logo::LogoKind,
         background: &str,
         is_ssr: bool,
         logosize: i64,
-    ) -> Option<image::RgbaImage> {
-        let key = (kind, background.to_string(), is_ssr, logosize);
-        if let Some(hit) = self.logo_cache.borrow().get(&key) {
-            return Some(hit.clone());
+    ) -> Option<Arc<image::RgbaImage>> {
+        let key: LogoKey = (kind, background.to_string(), is_ssr, logosize);
+        let cache = LOGO_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        {
+            let guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(hit) = guard.get(&key) {
+                return Some(Arc::clone(hit));
+            }
         }
         let full = kind.draw(&self.cfg.resources_dir, Some(background), is_ssr).ok()?;
-        let resized = crate::logo::raster::resize_lanczos(&full, logosize as u32, logosize as u32);
-        self.logo_cache.borrow_mut().insert(key, resized.clone());
+        let resized = Arc::new(crate::logo::raster::resize_lanczos(
+            &full,
+            logosize as u32,
+            logosize as u32,
+        ));
+        let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(key, Arc::clone(&resized));
         Some(resized)
     }
 
@@ -1074,7 +1086,7 @@ impl KoiDraw {
             let paste_y = (y_idx * ls as f64 + (ls - logosize) as f64 / 2.0) as i64;
             // logo 粘贴在文字前面，预留一些间距
             let logo_x = self.get_mid(width, width + col_width, &display_text);
-            img.alpha_composite(logo, logo_x - logosize / 2, paste_y);
+            img.alpha_composite(logo.as_ref(), logo_x - logosize / 2, paste_y);
             // 文字绘制位置向右偏移
             self.get_mid(width + logosize + 10, width + col_width, &display_text)
         } else {
@@ -1369,7 +1381,7 @@ impl KoiDraw {
             // 盲水印路径原版未实现（直接返回）
             return Ok(());
         }
-        let wm_font = KoiFont::from_bytes(self.font.raw_bytes().to_vec(), watermark.size)?;
+        let wm_font = self.font.with_size(watermark.size);
         let (wm_width, wm_height) = wm_font.text_bbox_bottom_right(&text);
         let wm_width = wm_width.max(1).max(0) as u32;
         let wm_height = wm_height.max(1) as u32;

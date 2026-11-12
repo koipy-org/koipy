@@ -9,7 +9,9 @@
 //! - 文本：默认锚点 `la`（y 为 ascender 顶），这里用 baseline = y + ascent。
 //! - emoji：`RainbowDraw.text` 逐 node 推进，emoji 宽度 = `int(scale * font.size)`。
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ab_glyph::ScaleFont;
 use image::{Rgba, RgbaImage};
@@ -17,6 +19,66 @@ use image::{Rgba, RgbaImage};
 use crate::Result;
 use crate::export::emoji::{EmojiSource, to_nodes};
 use crate::export::font::{KoiFont, TextMeter};
+
+/// 进程级图片资源缓存：路径 → 解码后的原图 + 按尺寸记忆化的缩放副本。
+///
+/// `RainbowDraw.text` 的 emoji 与 `_draw_stack` 的栈图标原先每遇到一个节点
+/// 都重新 open/decode/resize 同一张 PNG；结果只由 (路径, 目标尺寸) 决定。
+/// 只缓存**成功解码**的结果：资源包（Twemoji）首次运行尚未下载完成时，
+/// 后续仍会重新尝试，不会被空结果卡住。
+static IMAGE_ASSETS: OnceLock<Mutex<HashMap<PathBuf, Arc<ImageAsset>>>> = OnceLock::new();
+
+/// 一张已解码资源；`variants` 按目标尺寸记忆化缩放结果。
+#[derive(Debug)]
+pub(crate) struct ImageAsset {
+    pub(crate) original: RgbaImage,
+    variants: Mutex<HashMap<(u32, u32), Arc<RgbaImage>>>,
+}
+
+/// 取（并缓存）解码后的原图。失败返回 `None`，不写缓存。
+pub(crate) fn image_asset(path: &Path) -> Option<Arc<ImageAsset>> {
+    let cache = IMAGE_ASSETS.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(hit) = guard.get(path) {
+            return Some(Arc::clone(hit));
+        }
+    }
+    // 未命中时先放锁再解码，避免一次慢 I/O 阻塞其它并发出图任务。
+    let decoded = image::ImageReader::open(path)
+        .and_then(|r| {
+            r.decode()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        })
+        .ok()?;
+    let asset = Arc::new(ImageAsset {
+        original: decoded.to_rgba8(),
+        variants: Mutex::new(HashMap::new()),
+    });
+    let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(path.to_path_buf(), Arc::clone(&asset));
+    Some(asset)
+}
+
+/// 取（并缓存）按 CatmullRom 缩放后的副本，语义与原先每次 resize 一致。
+pub(crate) fn resized_asset(asset: &Arc<ImageAsset>, w: u32, h: u32) -> Arc<RgbaImage> {
+    let key = (w.max(1), h.max(1));
+    {
+        let guard = asset.variants.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(hit) = guard.get(&key) {
+            return Arc::clone(hit);
+        }
+    }
+    let resized = Arc::new(image::imageops::resize(
+        &asset.original,
+        key.0,
+        key.1,
+        image::imageops::FilterType::CatmullRom,
+    ));
+    let mut guard = asset.variants.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(key, Arc::clone(&resized));
+    resized
+}
 
 /// 文本绘制的 emoji 相关选项（`RainbowDraw.text` 的参数面）。
 #[derive(Debug, Clone)]
@@ -52,6 +114,34 @@ pub struct Canvas {
 
 fn blend_channel(dst: u8, src: u8, cov: f32) -> u8 {
     (src as f32 * cov + dst as f32 * (1.0 - cov)).round().clamp(0.0, 255.0) as u8
+}
+
+/// 裁剪出 src 贴到 dst 上的可见矩形（半开区间）；完全在画布外时返回 `None`。
+#[inline]
+fn clip_rect(dst_w: i64, dst_h: i64, src_w: i64, src_h: i64, x: i64, y: i64) -> Option<(i64, i64, i64, i64)> {
+    let (x0, x1) = (x.max(0), (x + src_w).min(dst_w));
+    let (y0, y1) = (y.max(0), (y + src_h).min(dst_h));
+    if x0 >= x1 || y0 >= y1 {
+        None
+    } else {
+        Some((x0, x1, y0, y1))
+    }
+}
+
+/// RGBA 图像的一行字节切片（4 字节/像素）；调用方保证 `x0..x1` 已裁剪。
+#[inline]
+fn row_ref(img: &RgbaImage, y: u32, x0: usize, x1: usize) -> &[u8] {
+    let stride = img.width() as usize * 4;
+    let raw: &[u8] = img;
+    &raw[y as usize * stride + x0 * 4..y as usize * stride + x1 * 4]
+}
+
+/// RGBA 图像的一行可变字节切片（4 字节/像素）；调用方保证 `x0..x1` 已裁剪。
+#[inline]
+fn row_mut(img: &mut RgbaImage, y: u32, x0: usize, x1: usize) -> &mut [u8] {
+    let stride = img.width() as usize * 4;
+    let raw: &mut [u8] = img;
+    &mut raw[y as usize * stride + x0 * 4..y as usize * stride + x1 * 4]
 }
 
 /// 对应 `RainbowDraw._get_frame_color`：HSV → RGB 的彩虹帧色。
@@ -109,47 +199,43 @@ impl Canvas {
     }
 
     /// 对应 `Image.paste(img, pos)`（不带掩码，直接覆盖，含 alpha）。
+    ///
+    /// 按行 `copy_from_slice` 批量写，避免逐像素 `get_pixel`/`put_pixel` 的
+    /// 双重边界检查；像素结果与逐像素版本完全相同。
     pub fn paste(&mut self, src: &RgbaImage, x: i64, y: i64) {
-        let dw = self.img.width() as i64;
-        let dh = self.img.height() as i64;
-        for sy in 0..src.height() as i64 {
-            let dy = y + sy;
-            if dy < 0 || dy >= dh {
-                continue;
-            }
-            for sx in 0..src.width() as i64 {
-                let dx = x + sx;
-                if dx < 0 || dx >= dw {
-                    continue;
-                }
-                let p = *src.get_pixel(sx as u32, sy as u32);
-                self.img.put_pixel(dx as u32, dy as u32, p);
-            }
+        let (dw, dh) = (self.img.width() as i64, self.img.height() as i64);
+        let (sw, sh) = (src.width() as i64, src.height() as i64);
+        let Some((x0, x1, y0, y1)) = clip_rect(dw, dh, sw, sh, x, y) else {
+            return;
+        };
+        let (sx0, sx1) = ((x0 - x) as usize, (x1 - x) as usize);
+        for dy in y0..y1 {
+            let sy = (dy - y) as u32;
+            let s = row_ref(src, sy, sx0, sx1);
+            let d = row_mut(&mut self.img, dy as u32, x0 as usize, x1 as usize);
+            d.copy_from_slice(s);
         }
     }
 
     /// 对应 `Image.paste(img, pos, mask=img)`：RGB 按 alpha 混合，目标 alpha 不变。
     pub fn paste_masked(&mut self, src: &RgbaImage, x: i64, y: i64) {
-        let dw = self.img.width() as i64;
-        let dh = self.img.height() as i64;
-        for sy in 0..src.height() as i64 {
-            let dy = y + sy;
-            if dy < 0 || dy >= dh {
-                continue;
-            }
-            for sx in 0..src.width() as i64 {
-                let dx = x + sx;
-                if dx < 0 || dx >= dw {
-                    continue;
-                }
-                let p = src.get_pixel(sx as u32, sy as u32);
-                let cov = p.0[3] as f32 / 255.0;
+        let (dw, dh) = (self.img.width() as i64, self.img.height() as i64);
+        let (sw, sh) = (src.width() as i64, src.height() as i64);
+        let Some((x0, x1, y0, y1)) = clip_rect(dw, dh, sw, sh, x, y) else {
+            return;
+        };
+        let (sx0, sx1) = ((x0 - x) as usize, (x1 - x) as usize);
+        for dy in y0..y1 {
+            let sy = (dy - y) as u32;
+            let s = row_ref(src, sy, sx0, sx1);
+            let d = row_mut(&mut self.img, dy as u32, x0 as usize, x1 as usize);
+            for (sp, dp) in s.chunks_exact(4).zip(d.chunks_exact_mut(4)) {
+                let cov = sp[3] as f32 / 255.0;
                 if cov <= 0.0 {
                     continue;
                 }
-                let d = self.img.get_pixel_mut(dx as u32, dy as u32);
                 for c in 0..3 {
-                    d.0[c] = blend_channel(d.0[c], p.0[c], cov);
+                    dp[c] = blend_channel(dp[c], sp[c], cov);
                 }
             }
         }
@@ -162,18 +248,21 @@ impl Canvas {
 
     /// 纯色矩形（对应 `Image.new('RGBA', size, rgb)` 的填充）。
     pub fn fill_rect(&mut self, x: i64, y: i64, w: i64, h: i64, rgb: [u8; 3], alpha: u8) {
-        let dw = self.img.width() as i64;
-        let dh = self.img.height() as i64;
-        for yy in y..y + h {
-            if yy < 0 || yy >= dh {
-                continue;
-            }
-            for xx in x..x + w {
-                if xx < 0 || xx >= dw {
-                    continue;
-                }
-                self.img
-                    .put_pixel(xx as u32, yy as u32, Rgba([rgb[0], rgb[1], rgb[2], alpha]));
+        let (dw, dh) = (self.img.width() as i64, self.img.height() as i64);
+        let Some((x0, x1, y0, y1)) = clip_rect(dw, dh, w, h, x, y) else {
+            return;
+        };
+        let px = [rgb[0], rgb[1], rgb[2], alpha];
+        for dy in y0..y1 {
+            let d = row_mut(&mut self.img, dy as u32, x0 as usize, x1 as usize);
+            // 先放一个像素，再按倍增复制铺满整行：O(log n) 次大块 memcpy，
+            // 既不逐像素写，也无需为每行分配模板缓冲。
+            d[..4].copy_from_slice(&px);
+            let mut filled = 4;
+            while filled < d.len() {
+                let n = filled.min(d.len() - filled);
+                d.copy_within(0..n, filled);
+                filled += n;
             }
         }
     }
@@ -182,24 +271,16 @@ impl Canvas {
     pub fn line(&mut self, x1: i64, y1: i64, x2: i64, y2: i64, width: i64, rgb: [u8; 3]) {
         let width = width.max(1);
         if y1 == y2 {
-            // 横线：行覆盖 [y - (w-1)/2, y + w/2]
+            // 横线：行覆盖 [y - (w-1)/2, y + w/2]，整块走批量行写。
             let lo = y1 - (width - 1) / 2;
             let hi = y1 + width / 2;
             let (xa, xb) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
-            for y in lo..=hi {
-                for x in xa..=xb {
-                    self.put(x, y, rgb, 255);
-                }
-            }
+            self.fill_rect(xa, lo, xb - xa + 1, hi - lo + 1, rgb, 255);
         } else if x1 == x2 {
             let lo = x1 - (width - 1) / 2;
             let hi = x1 + width / 2;
             let (ya, yb) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
-            for x in lo..=hi {
-                for y in ya..=yb {
-                    self.put(x, y, rgb, 255);
-                }
-            }
+            self.fill_rect(lo, ya, hi - lo + 1, yb - ya + 1, rgb, 255);
         } else {
             // 斜线在 export.py 中不存在；给一个简单插值实现兜底。
             let steps = (x2 - x1).abs().max((y2 - y1).abs()).max(1);
@@ -242,6 +323,32 @@ impl Canvas {
         Self::gradient_block(w, h, start, end, alpha)
     }
 
+    /// 色块绘制（对应 `c_block_grad` + `alpha_composite` 的组合）。
+    ///
+    /// `enable_grad=false` 时 `c_block_grad` 退化成 alpha=255 的纯色块，而
+    /// `imageops::overlay` 对不透明源等价于直接覆盖（其 `blend` 公式在 fg_a=1
+    /// 时输出恒等于源像素）。因此纯色路径直接批量填充，跳过整张 RgbaImage
+    /// 的分配与逐像素混合；渐变路径保持原样。
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_block(
+        &mut self,
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        start: [u8; 3],
+        end: [u8; 3],
+        alpha: u8,
+        enable_grad: bool,
+    ) {
+        if enable_grad {
+            let block = Self::gradient_block(w, h, start, end, alpha);
+            self.alpha_composite(&block, x, y);
+        } else {
+            self.fill_rect(x, y, w, h, start, 255);
+        }
+    }
+
     /// 垂直线性渐变色块（`c_block_grad` 在 `enable_grad=true` 时的实现）。
     pub fn gradient_block(w: i64, h: i64, start: [u8; 3], end: [u8; 3], alpha: u8) -> RgbaImage {
         let w = w.max(0) as u32;
@@ -255,8 +362,11 @@ impl Canvas {
             let r = (start[0] as f32 + (end[0] as f32 - start[0] as f32) * t) as i64 as u8;
             let g = (start[1] as f32 + (end[1] as f32 - start[1] as f32) * t) as i64 as u8;
             let b = (start[2] as f32 + (end[2] as f32 - start[2] as f32) * t) as i64 as u8;
-            for x in 0..w {
-                img.put_pixel(x, y, Rgba([r, g, b, alpha]));
+            // 渐变只随 y 变化：算一次颜色，整行批量写。
+            let px = [r, g, b, alpha];
+            let row = row_mut(&mut img, y, 0, w as usize);
+            for p in row.chunks_exact_mut(4) {
+                p.copy_from_slice(&px);
             }
         }
         img
@@ -304,31 +414,30 @@ impl Canvas {
                     continue;
                 };
 
-                let Ok(asset) = image::ImageReader::open(&path).and_then(|r| {
-                    r.decode()
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-                }) else {
+                let Some(asset) = image_asset(&path) else {
                     self.draw_str(pen_x, pen_y, &node.content, fill, font, ascent);
                     pen_x += node_spacing + text_width;
                     continue;
                 };
 
-                let mut asset = asset.to_rgba8();
                 let width = (1.0f32 * font_size as f32) as i64; // emoji_scale_factor 恒为 1
                 let size_w = width.max(1) as u32;
-                let size_h = ((asset.height() as f32 / asset.width().max(1) as f32) * size_w as f32).ceil() as u32;
-                asset = image::imageops::resize(&asset, size_w, size_h, image::imageops::FilterType::CatmullRom);
+                let size_h = ((asset.original.height() as f32 / asset.original.width().max(1) as f32) * size_w as f32)
+                    .ceil() as u32;
+                let bitmap = resized_asset(&asset, size_w, size_h);
 
                 let (ox, oy) = opts.emoji_offset;
                 if opts.invert_emoji {
-                    for px in asset.pixels_mut() {
+                    // 反色只作用于本次粘贴的副本，不能污染共享缓存。
+                    let mut inverted = bitmap.as_ref().clone();
+                    for px in inverted.pixels_mut() {
                         px.0[0] = 255 - px.0[0];
                         px.0[1] = 255 - px.0[1];
                         px.0[2] = 255 - px.0[2];
                     }
-                    self.paste(&asset, pen_x + ox, pen_y + oy);
+                    self.paste(&inverted, pen_x + ox, pen_y + oy);
                 } else {
-                    self.paste_masked(&asset, pen_x + ox, pen_y + oy);
+                    self.paste_masked(bitmap.as_ref(), pen_x + ox, pen_y + oy);
                 }
                 pen_x += node_spacing + width;
             }
@@ -429,21 +538,23 @@ impl Canvas {
         let rgba = self.img;
         let (w, h) = rgba.dimensions();
         let mut out = image::RgbImage::new(w, h);
-        for y in 0..h {
-            for x in 0..w {
-                let p = rgba.get_pixel(x, y);
-                out.put_pixel(x, y, image::Rgb([p.0[0], p.0[1], p.0[2]]));
-            }
+        let src: &[u8] = &rgba;
+        let dst: &mut [u8] = &mut out;
+        for (sp, dp) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+            dp[0] = sp[0];
+            dp[1] = sp[1];
+            dp[2] = sp[2];
         }
         out
     }
 
     /// 对应 `ImageOps.invert`（RGB 域：255 - c）。
     pub fn invert_rgb(&mut self) {
-        for p in self.img.pixels_mut() {
-            p.0[0] = 255 - p.0[0];
-            p.0[1] = 255 - p.0[1];
-            p.0[2] = 255 - p.0[2];
+        let raw: &mut [u8] = &mut self.img;
+        for p in raw.chunks_exact_mut(4) {
+            p[0] = 255 - p[0];
+            p[1] = 255 - p[1];
+            p[2] = 255 - p[2];
         }
     }
 

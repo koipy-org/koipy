@@ -129,6 +129,18 @@ pub enum Action {
         text: String,
         format: Format,
     },
+    /// 以 Telegram **rich message** 回复（服务端解析的块级排版）。
+    ///
+    /// `markdown` 是 rich markdown 源码（标题 / 列表 / 表格 / 分隔线 / 折叠块），
+    /// 由服务端解析成 `RichBlock*`；它与全局 `parse_mode` 的 pyrogram MARKDOWN
+    /// 方言**不是同一套**，不能混用，也不要交给 `build_input` 解析。
+    /// `fallback` 是服务端或客户端不支持 `inputRichMessageMarkdown` 时
+    /// 以普通消息回复的纯文本（不含 rich 标记）。
+    ReplyRich {
+        markdown: String,
+        fallback: String,
+        buttons: Vec<Vec<InlineButton>>,
+    },
     /// 带内联键盘的回复（TG-04 按钮）。
     ReplyKeyboard {
         text: String,
@@ -200,6 +212,68 @@ pub enum Action {
     LeaveChat {
         chat_id: i64,
     },
+    /// 把一个**耗时的同步处理器**放到后台线程执行，不阻塞更新循环。
+    ///
+    /// 原版 pyrogram 的每个 handler 都是独立 task，`/checkslave(s)` 花几秒做
+    /// ping + 网络测量时，其它指令照常响应。Rust 侧的更新循环是串行的
+    /// `await handle_update(...)`，同步 handler 里的 `block_in_place` 会把整条
+    /// 更新流卡住 —— 因此这类 handler 拆成两段：
+    ///
+    /// 1. handler 只做纯判定（缓存 / 并发许可），产出一条提示回复 + 本动作；
+    /// 2. 真正的探测与出图在本动作里跑（`spawn_blocking` 线程）。
+    ///
+    /// `bot_msg_id` 是第 1 步那条提示消息，job 自己负责把它编辑成结果
+    /// （原版 `botmsg.edit(...)` / `check_photo(..., botmsg, ...)`）。
+    CheckSlaves(CheckSlavesJob),
+}
+
+/// [`Action::CheckSlaves`] 的后台任务参数（`/checkslave(s)` 的体检现场快照）。
+#[derive(Debug)]
+pub struct CheckSlavesJob {
+    /// `?output=` 形态：`text` / `image` / `json`。
+    pub output: String,
+    /// `?include=` / `?exclude=`（页脚过滤器行也要用）。
+    pub include: String,
+    pub exclude: String,
+    /// 已按 `include/exclude/slaves` 筛好的后端。
+    pub slaves: Vec<koipy_core::config::ParsedSlave>,
+    /// 提示消息 id（0 = 尚未发出，由 telegram 层回填）。
+    pub bot_msg_id: i32,
+    /// `SAFE_LOCK` 的占用句柄：任务结束（含 panic 展开）时由 `Drop` 释放。
+    ///
+    /// 放在 job 里而不是 telegram 层单独持有，是为了保证「谁占用谁释放」，
+    /// 中间任何提前返回 / 异常都不会把锁漏掉。它**不可复制**（同一时刻只有一个
+    /// 体检在跑），所以本结构体的 `Clone` 手动实现且不复制名额。
+    pub slot: crate::command::impls::sub::CheckSlot,
+}
+
+impl Clone for CheckSlavesJob {
+    fn clone(&self) -> Self {
+        Self {
+            output: self.output.clone(),
+            include: self.include.clone(),
+            exclude: self.exclude.clone(),
+            slaves: self.slaves.clone(),
+            bot_msg_id: self.bot_msg_id,
+            // 名额不随 clone 复制：clone 出来的副本只用于读取参数。
+            slot: crate::command::impls::sub::CheckSlot::detached(),
+        }
+    }
+}
+
+impl PartialEq for CheckSlavesJob {
+    fn eq(&self, other: &Self) -> bool {
+        self.output == other.output
+            && self.include == other.include
+            && self.exclude == other.exclude
+            && self.bot_msg_id == other.bot_msg_id
+            && self.slaves.len() == other.slaves.len()
+            && self
+                .slaves
+                .iter()
+                .zip(other.slaves.iter())
+                .all(|(a, b)| crate::command::impls::sub::same_slave(a, b))
+    }
 }
 
 impl Action {
@@ -214,6 +288,17 @@ impl Action {
         Self::Reply {
             text: text.into(),
             format: Format::Html,
+        }
+    }
+
+    /// rich message 回复（块级排版 + 可选内联按钮）。
+    ///
+    /// 发送失败时由 telegram 层用 `fallback` 回退普通文本，命令层不需要感知。
+    pub fn rich(markdown: impl Into<String>, fallback: impl Into<String>, buttons: Vec<Vec<InlineButton>>) -> Self {
+        Self::ReplyRich {
+            markdown: markdown.into(),
+            fallback: fallback.into(),
+            buttons,
         }
     }
 

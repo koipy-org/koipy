@@ -1265,6 +1265,33 @@ mod tests {
         assert_eq!(board[0][0].callback_data, Api::SPEED_STOP);
     }
 
+    /// 回执文案与 Python 原版**逐字节**一致（含所有换行）。
+    ///
+    /// 期望值取自原版 `TaskSubmissionService._submission_text` 的实际输出
+    /// （`python -c` 用同一份 `zh-CN.yml` 跑出来的 repr，121 字节）。
+    ///
+    /// 关键点（容易在重构时被"顺手修掉"）：
+    /// - `task-name` / `items` 在语言包里是**多行 YAML 标量**
+    ///   （`task-name: '` + 空行 + `  🎉任务名称: '`），按 YAML 折叠规则解析成
+    ///   `"\n🎉任务名称: "` —— 也就是**每个字段自带一个前置换行**。
+    ///   所以文案里"任务名称""测试项"各占一行，靠的是这个前导 `\n`，而不是拼接处的换行。
+    /// - 进度条之前是 `\n\n`（一个空行），不能少成一个 `\n`。
+    #[test]
+    fn submission_receipt_matches_python_byte_for_byte() {
+        let mut request = TaskRequest::default();
+        request.task.site = "ID-f0a90d07".to_string();
+        for _ in 0..6 {
+            request.items.push(koipy_core::types::items::ItemType::base());
+        }
+        let text = submission_text(&pack(), &request);
+
+        let empty_bar = format!("[`{}`]", " ".repeat(20));
+        let expected =
+            format!("⏳任务提交成功，正在处理中......\n🎉任务名称: ID-f0a90d07\n🧵测试项: 6个\n\n{empty_bar}");
+        assert_eq!(text, expected, "回执文案必须与原版逐字节一致");
+        assert_eq!(text.len(), 121, "原版输出为 121 字节（UTF-8）");
+    }
+
     /// `script_names` 排除 GEO_ITEMS。
     #[test]
     fn script_names_excludes_geo() {

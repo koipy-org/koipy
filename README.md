@@ -6,7 +6,7 @@
 - 迁移规范与兼容契约：[`MIGRATION_PLAN.md`](./MIGRATION_PLAN.md)（**动手前必读**）
 - 兼容性已知问题与已批准差异：[`docs/compat/known-issues.md`](./docs/compat/known-issues.md)
 - Telegram 库选型：[`docs/adr/0001-telegram-library.md`](./docs/adr/0001-telegram-library.md)
-- 性能基准（Python vs Rust）：[`docs/perf/README.md`](./docs/perf/README.md)
+- 性能基准（Python vs Rust + 绘图优化轮）：[`docs/perf/README.md`](./docs/perf/README.md)
 
 ## 目标
 
@@ -19,7 +19,9 @@
 | 交付产物 | Nuitka standalone 目录 + `ubuntu:24.04` 镜像，约 300–450 MB | `koipy.exe` **约 8.2 MB**（release，含 grammers，未含资源） |
 | 运行时依赖 | Python 3.11 + 14 个第三方包 | 无（单静态二进制） |
 
-> 数据来自 2026-10-12 的跨语言性能基准（`docs/perf/README.md`）。
+> 进程级/跨语言数据来自 2026-11-01 的基准（`opt-level="z"`）；当前 release 是 `opt-level=3`，
+> 绘图链路 2026-11-10 优化轮的实测结论见 `docs/perf/README.md`（30 节点出图 165.6 → 76.6 ms，
+> 300 节点长图约 806 ms）。两套数字不可直接相减。
 
 ## 目录结构
 
@@ -49,8 +51,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-发布 profile 已按「最小体积 / 最小内存」配置：`opt-level="z"`、`lto="fat"`、
-`codegen-units=1`、`panic="abort"`、`strip="symbols"`。
+发布 profile 配置：`opt-level = 3`、`lto="fat"`、`codegen-units=1`、
+`panic="abort"`、`strip="symbols"`（早期曾用 `opt-level="z"`，2026-11-10 的性能数据均以 3 为准）。
 
 ## CLI
 
@@ -95,7 +97,9 @@ koipy --data-dir <path>                   # 默认当前工作目录（logs/、r
 **2026-10-11 ~ 10-12 实机报障修复**（负责人 TG 前端实跑逐条报障）：`/test` 首步 off-by-one、
 选择器按钮全失效（`respond` ≠ `reply`）、进度与编辑队列空转、`ResultCleaner` 未接、
 Markdown 未解析（含编辑/caption）、删除队列 `revoke` 未透传、页脚耗时格式、日志文件名 —— 全部修复。
-绘图加 logo 记忆化缓存，`render()` 619 ms → 216 ms（相对 Python 约 17×）。
+绘图加 logo 记忆化缓存，`render()` 619 ms → 216 ms（相对 Python 约 17×）—— 这是
+2026-10-12 的历史数字；2026-11-10 优化轮把 30 节点出图链路压到 76.6 ms（−54%），
+300 节点长图约 806 ms，见 `docs/perf/README.md`。
 
 实跑证据：`koipy --check-config` 用真实配置加载成功（7 个后端、41 条指令注册、token 脱敏显示）；
 `koipy --probe` 登录 Telegram 成功；`bot/examples/e2e_task.rs` 走真实订阅 + 本地 miaospeed 出图成功。
@@ -159,7 +163,7 @@ done
 2. **BASE-01 tracked 清单 + SHA-256 manifest**：矩阵里唯一未开始的一项。
 3. **实机端到端验证**：真实 Telegram 消息往返、真实 miaospeed 后端、有 ffmpeg 的视频编码
    （见 `docs/compat/known-issues.md` 的 GAP-008~010）。
-4. **性能基准轮收尾**：`utils/tests/perf_bench.rs`（临时手工基准）当前会让 `cargo test`
-   失败、`utils/src/export/config.rs` 被写成 CRLF 让 `cargo fmt --check` 失败 —— 见 `HANDOFF.md` 4.1。
+4. **绘图性能取舍已定**：生产 PNG 保持 `Fast` + RGBA，体积不作为约束（负责人 2026-11-10 拍板）；
+   `logo_resize` 换降采样算法会改像素，仍需批准 —— 见 `docs/perf/README.md` 第 5、6 节。
 5. **一批「已实现但未接线」的功能**（配置浏览页 / `/subinfo` / 任务 `?output=` / `/re` /
    `/leave` / `/demo`）—— 见 `HANDOFF.md` 4.3。

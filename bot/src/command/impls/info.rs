@@ -2,42 +2,215 @@
 //!
 //! 对应 Python `info.py` / `about.py` / `license.py` / `logs.py` / `demo.py`。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::{getargs, lang_text, lang_text_or, truncate_chars};
+use super::{getargs, lang_text, lang_text_or};
 use crate::command::{Action, Format, MessageContext};
 use crate::state::AppState;
 
-/// 原版 `bot/impl/command/info.py::THIRD_PARTY_LICENSES_PATH` 的相对位置。
-const THIRD_PARTY_LICENSES: (&str, &str) = ("resources", "THIRD-PARTY-LICENSES.md");
+/// 随发布包附带的第三方许可证清单（沿用原版路径，内容已换成 Rust 依赖）。
+const LICENSE_FILE: &str = "THIRD-PARTY-LICENSES.md";
 
-/// Telegram 单条消息的长度上限（4096 字符）减去排版余量。
-const REPLY_TEXT_LIMIT: usize = 3900;
+/// 上游 koipy（Python 原版）仓库。koipy-rust 目前**闭源**，这不是 Rust 版源码地址。
+const UPSTREAM_REPO: &str = "https://github.com/koipy-org/koipy";
+
+/// 项目文档站。
+const DOCS: &str = "https://doc.koipy.dev";
+
+/// 语言包缺 `about_title` 时的兜底。
+const ABOUT_TITLE_FALLBACK: &str = "⚖️ koipy-rust 目前为闭源软件；本页仅列出第三方依赖的许可信息 ⚖️";
+
+/// 内嵌进折叠块的清单长度上限（字符）。rich message 的 markdown 长度上限未公开，
+/// 保守留余量，避免清单文件变大后把整条消息撑到发送失败。
+const EMBED_LIMIT: usize = 2400;
+
+/// rich markdown 里的依赖摘要。版本不写死：以 `Cargo.lock` 为准，避免升级依赖后过期。
+const RUST_LICENSE_SUMMARY_MD: &str = "\
+- `tokio` · MIT — 异步运行时
+- `grammers-client` · MIT OR Apache-2.0 — Telegram MTProto 客户端
+- `serde` / `serde_json` / `serde_yaml` / `chrono` / `clap` · MIT OR Apache-2.0
+- `reqwest` / `hyper` / `tokio-tungstenite` / `rustls` · MIT / Apache-2.0 / ISC — 网络与 TLS
+- `image` / `ab_glyph` · MIT OR Apache-2.0 / Apache-2.0 — 结果图绘制
+- `rsa` / `x25519-dalek` / `chacha20poly1305` · MIT / BSD-3-Clause / Apache-2.0 — 协议加密";
+
+const RUST_CREDITS_MD: &str = "\
+- 上游 [koipy](https://github.com/koipy-org/koipy)（Python 原版）与 [fulltclash](https://github.com/airportr/fulltclash)
+- miaospeed 测速后端；订阅转换逻辑移植自原版（原版对接 [Sub-Store](https://github.com/sub-store-org/Sub-Store) / [subconverter](https://github.com/tindy2013/subconverter)）
+- [阿里巴巴普惠体](https://www.alibabafonts.com/)（字体）、[Twemoji](https://github.com/twitter/twemoji)（emoji）、节点协议图标";
 
 /// `/system` —— 原版 `show_info`：该指令已弃用，提示改用 `/panel`。
 pub fn system(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     vec![Action::plain(lang_text(state, "deprecated1"))]
 }
 
-/// `/about` —— 回复第三方许可证文件（Markdown 格式）。
+/// `/about` —— Rust 版的「关于此 bot」页，以 Telegram rich message 发送。
 ///
-/// 文件缺失时回复 `about_no_license_file`；读取失败时原版以空内容继续（复刻）。
+/// 与原版 **有意不同**（见 `docs/compat/known-issues.md` AD-006）：原版把
+/// `about_title + about_copyright + THIRD-PARTY-LICENSES.md` 拼成一条 3900 字符内的
+/// MARKDOWN 文本，而那份清单列的是 Python 依赖（aiohttp / Pillow / kurigram / Nuitka…），
+/// 对 Rust 版是错的。这里只发**一条** rich message：项目简介 + 版本/构建表格 +
+/// Rust 依赖许可摘要 + 致谢 + English 折叠块，并把 `THIRD-PARTY-LICENSES.md`
+/// 的**内容**内嵌进第二个 `<details>` 折叠块（速查文档 §2：折叠块内可再放块级内容）。
+///
+/// 注：这里内嵌的是文件**内容**，不是文件对象。TL 层 `inputRichMessageMarkdown` 虽然还有
+/// `files: Vector<InputRichFile>`，但需要先 `messages.uploadMedia` 拿到 `InputDocument`、
+/// 再用 `tg://document?id=` 引用，且本仓库 layer 227 的 `PageBlock` 没有文档块类型
+/// （Bot API 10.3 才有 `RichBlockDocument`），引用语法也未经实机验证，故不接该通道。
+///
+/// 项目当前闭源，页面与清单只说明第三方依赖许可，不代表本项目开源。
+/// rich message 发送失败时由 telegram 层用 `about_fallback` 回退普通文本。
 pub fn about(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
-    let path = match state.data_dir() {
-        Some(dir) => dir.join(THIRD_PARTY_LICENSES.0).join(THIRD_PARTY_LICENSES.1),
-        None => return vec![Action::plain(lang_text(state, "about_no_license_file"))],
-    };
-    if !path.exists() {
-        return vec![Action::plain(lang_text(state, "about_no_license_file"))];
+    let license = embedded_license(state);
+    vec![Action::rich(
+        about_markdown(state, license.as_deref()),
+        about_fallback(state, license.is_some()),
+        about_buttons(),
+    )]
+}
+
+/// 读取清单文件，供折叠块内嵌；文件缺失/为空/读取失败时返回 `None`。
+fn embedded_license(state: &AppState) -> Option<String> {
+    let path = license_file(state)?;
+    // Windows 检出的资源文件是 CRLF；`\r` 混进 rich markdown 会干扰块解析，统一成 `\n`。
+    let text = std::fs::read_to_string(path).ok()?.replace("\r\n", "\n");
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    let data = std::fs::read_to_string(&path).unwrap_or_default();
-    let title = lang_text(state, "about_title");
-    let copyright = lang_text(state, "about_copyright");
-    let body = truncate_chars(&format!("{title}{copyright}{data}"), REPLY_TEXT_LIMIT);
-    vec![Action::Reply {
-        text: body,
-        format: Format::Markdown,
-    }]
+    if trimmed.chars().count() <= EMBED_LIMIT {
+        return Some(trimmed.to_string());
+    }
+    let cut: String = trimmed.chars().take(EMBED_LIMIT).collect();
+    Some(format!(
+        "{cut}\n\n…（清单过长已截断，完整内容见资源文件 `{}`）",
+        LICENSE_FILE
+    ))
+}
+
+/// 定位随包附带的许可证清单。`resources_dir()` 在生产路径未注入，
+/// 因此回退到 `data_dir()/resources`（与原版 `HOME_DIR/resources` 一致）。
+fn license_file(state: &AppState) -> Option<PathBuf> {
+    let base = state
+        .resources_dir()
+        .or_else(|| state.data_dir().map(|dir| dir.join("resources")))?;
+    let direct = base.join(LICENSE_FILE);
+    if direct.exists() {
+        return Some(direct);
+    }
+    // `--resources-dir` 也可能指向「包含 resources/ 的父目录」。
+    let nested = base.join("resources").join(LICENSE_FILE);
+    nested.exists().then_some(nested)
+}
+
+/// rich markdown 正文。注意几条实测语法坑（见 Telegram-RichMessage-语法速查）：
+/// 标题前后各留空行（紧贴列表会被吞）、段落内换行会被软合并、
+/// 折叠块内容前后留空行、行首 `#` 一律是标题。
+fn about_markdown(state: &AppState, embedded: Option<&str>) -> String {
+    let notice = match embedded {
+        Some(_) => String::new(),
+        None => format!("> {}\n", lang_text(state, "about_no_license_file")),
+    };
+    let embedded_block = match embedded {
+        Some(text) => {
+            format!("\n<details><summary>📜 第三方依赖许可证清单（点开查看）</summary>\n\n{text}\n\n</details>\n")
+        }
+        None => String::new(),
+    };
+    format!(
+        r#"# ℹ️ koipy-rust
+
+Telegram 节点测速机器人 [koipy]({upstream}) 的 Rust 实现。
+
+## 运行信息
+
+| 项目 | 值 |
+| :-- | :-- |
+{info_rows}
+
+---
+
+## 许可说明
+
+{intro}
+
+主要 Rust 依赖：
+
+{licenses}
+
+{notice}
+## 致谢
+
+{credits}
+
+<details><summary>English</summary>
+
+This bot is the Rust implementation of koipy. koipy-rust is currently closed source; the text above lists third-party Rust crate licenses only.
+
+</details>
+{embedded_block}"#,
+        upstream = UPSTREAM_REPO,
+        info_rows = about_info_rows(state),
+        intro = lang_text_or(state, "about_title", ABOUT_TITLE_FALLBACK),
+        licenses = RUST_LICENSE_SUMMARY_MD,
+        credits = RUST_CREDITS_MD,
+        notice = notice,
+        embedded_block = embedded_block,
+    )
+}
+
+/// 版本信息表格的行（`| 标签 | 值 |`），标签走语言包以保留双语。
+fn about_info_rows(state: &AppState) -> String {
+    let commit = option_env!("KOIPY_COMMIT").unwrap_or("unknown");
+    let build_time = option_env!("KOIPY_BUILD_TIME").unwrap_or("unknown");
+    format!(
+        "| {} | `{}` |\n| {} | `{commit}` |\n| {} | `{build_time}` |\n| 运行平台 | `{} / {}` |\n| Telegram 客户端 | `grammers 0.10`（MTProto） |",
+        lang_text_or(state, "bot_version", "Bot版本"),
+        koipy_core::VERSION,
+        lang_text_or(state, "commit", "提交哈希"),
+        lang_text_or(state, "build_time", "编译时间"),
+        system_name(),
+        std::env::consts::ARCH,
+    )
+}
+
+/// rich message 不可用时发的纯文本（不含任何 rich 标记）。
+fn about_fallback(state: &AppState, has_license_file: bool) -> String {
+    let commit = option_env!("KOIPY_COMMIT").unwrap_or("unknown");
+    let build_time = option_env!("KOIPY_BUILD_TIME").unwrap_or("unknown");
+    let notice = if has_license_file {
+        String::new()
+    } else {
+        format!("\n{}\n", lang_text(state, "about_no_license_file"))
+    };
+    format!(
+        "ℹ️ 关于 koipy-rust\n\nkoipy 的 Rust 实现，目前为闭源软件，未发布源码。\n\n{}\n\n版本: {}\n提交: {commit}\n构建时间: {build_time}\n运行平台: {} / {}\n\n第三方依赖许可证清单见资源文件 THIRD-PARTY-LICENSES.md。\n项目文档: {}\n{}",
+        lang_text_or(state, "about_title", ABOUT_TITLE_FALLBACK),
+        koipy_core::VERSION,
+        system_name(),
+        std::env::consts::ARCH,
+        DOCS,
+        notice,
+    )
+}
+
+/// rich message 底部的普通 inline 键盘（速查文档 §1：效果与 BlockButtons 等价）。
+///
+/// Rust 版闭源，所以第一个按钮指向文档站而不是源码；「问题反馈」仍指向上游
+/// koipy（Python 原版）仓库的 issues，目前没有 Rust 版独立的 issue 跟踪。
+fn about_buttons() -> Vec<Vec<crate::query::InlineButton>> {
+    use crate::query::InlineButton;
+    vec![vec![
+        InlineButton {
+            text: "文档".to_string(),
+            callback_data: String::new(),
+            url: Some(DOCS.to_string()),
+        },
+        InlineButton {
+            text: "问题反馈".to_string(),
+            callback_data: String::new(),
+            url: Some(format!("{UPSTREAM_REPO}/issues")),
+        },
+    ]]
 }
 
 /// `/panel` —— 控制面板：`panel` 文案 + 系统与版本信息。
@@ -62,8 +235,9 @@ fn info_text(state: &AppState) -> String {
 
 /// `info.py::botinfo()`：版本、提交哈希、编译时间。
 ///
-/// commit / 编译时间来自构建期注入的环境变量（`KOIPY_COMMIT` / `KOIPY_BUILD_TIME`），
-/// 由 xtask 在打包时设置；本地调试时回退 `unknown`（与原版 git 读取失败时的回退一致）。
+/// `KOIPY_COMMIT` / `KOIPY_BUILD_TIME` 由 `bot/build.rs` 用 `cargo:rustc-env` 在编译期注入：
+/// CI / xtask / Docker 已注入时原样沿用，否则本地读 `git rev-parse HEAD` + 当前 UTC 时间；
+/// git 不可用才回退 `unknown`（对齐原版 `get_git_commit()`）。
 pub(crate) fn botinfo(state: &AppState) -> String {
     let commit = option_env!("KOIPY_COMMIT").unwrap_or("unknown");
     let build_time = option_env!("KOIPY_BUILD_TIME").unwrap_or("unknown");
@@ -299,25 +473,132 @@ mod tests {
     }
 
     #[test]
-    fn about_replies_missing_file_notice() {
-        let body = only_text(about(&ctx("/about"), &state()));
-        assert!(body.contains("未找到许可文件"), "实际: {body}");
+    fn about_replies_rich_message_with_rust_content() {
+        let actions = about(&ctx("/about"), &state());
+        let Action::ReplyRich {
+            markdown,
+            fallback,
+            buttons,
+        } = &actions[0]
+        else {
+            panic!("应产出 rich message，实际 {actions:?}");
+        };
+        // 块级语法：标题 / 表格 / 分隔线 / 列表 / 折叠块都在。
+        assert!(markdown.starts_with("# ℹ️ koipy-rust\n\n"), "实际: {markdown}");
+        assert!(markdown.contains("| 项目 | 值 |"));
+        assert!(markdown.contains("\n---\n"));
+        assert!(markdown.contains("- `tokio`"));
+        assert!(markdown.contains("<details><summary>English</summary>"));
+        assert!(markdown.contains(koipy_core::VERSION));
+        assert!(markdown.contains("## 许可说明"));
+        assert!(markdown.contains("闭源"), "闭源状态下不能声称开源或免费使用");
+        assert!(markdown.contains("未找到许可文件"), "无 data_dir 时页面应提示清单缺失");
+        // Python 版清单与「已开源/免费使用」这类错误措辞都不该留下。
+        for stale in [
+            "aiohttp",
+            "Pillow",
+            "kurigram",
+            "Nuitka",
+            "bun",
+            "koipy.gitbook.io",
+            "免费软件",
+            "免费使用",
+            "以 MIT 许可发布",
+            "Released under the MIT license",
+            "源码:",
+        ] {
+            assert!(!markdown.contains(stale), "不应再出现旧内容 {stale}");
+        }
+        // 兜底是纯文本，不能带 rich 方言标记。
+        assert!(fallback.contains("koipy-rust"));
+        assert!(fallback.contains(DOCS));
+        assert!(!fallback.contains('#'), "fallback 不应含标题标记: {fallback}");
+        assert!(!fallback.contains("<details>"));
+        assert_eq!(buttons.len(), 1);
+        assert_eq!(buttons[0].len(), 2);
+        assert_eq!(buttons[0][0].text, "文档");
+        assert_eq!(buttons[0][0].url.as_deref(), Some(DOCS));
+        assert_eq!(actions.len(), 1, "清单内嵌后只发一条 rich message");
     }
 
     #[test]
-    fn about_reads_license_file_from_data_dir() {
+    fn about_embeds_license_file_content_when_present() {
         let dir = std::env::temp_dir().join(format!("koipy_about_test_{}", std::process::id()));
         let resources = dir.join("resources");
         std::fs::create_dir_all(&resources).expect("建目录失败");
-        std::fs::write(resources.join("THIRD-PARTY-LICENSES.md"), "# test license body").expect("写文件失败");
+        std::fs::write(
+            resources.join("THIRD-PARTY-LICENSES.md"),
+            "# Rust deps\n\n- `tokio` · MIT\n",
+        )
+        .expect("写文件失败");
 
         let st = state();
         st.set_data_dir(dir.clone());
-        let body = only_text(about(&ctx("/about"), &st));
-        assert!(body.contains("免费软件"), "应包含 about_title: {body}");
-        assert!(body.contains("test license body"), "实际: {body}");
+        let actions = about(&ctx("/about"), &st);
+        assert_eq!(actions.len(), 1, "清单应内嵌，不再单独发 document");
+        let Action::ReplyRich { markdown, .. } = &actions[0] else {
+            panic!("应产出 rich message，实际 {actions:?}");
+        };
+        assert!(!markdown.contains("未找到许可文件"), "有文件时不该提示缺失");
+        assert!(markdown.contains("<details><summary>📜 第三方依赖许可证清单"));
+        assert!(markdown.contains("# Rust deps"), "文件内容应内嵌进折叠块");
+        assert!(markdown.contains("- `tokio` · MIT"));
+        assert_eq!(markdown.matches("</details>").count(), 2, "English + 清单两个折叠块");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn about_rich_markdown_follows_block_syntax_rules() {
+        let md = about_markdown(&state(), None);
+        // 速查文档 §5.2：标题紧贴列表会被吞，前后必须各留一个空行。
+        for heading in ["## 运行信息", "## 许可说明", "## 致谢"] {
+            let at = md.find(heading).unwrap_or_else(|| panic!("缺标题 {heading}"));
+            assert!(md[..at].ends_with("\n\n"), "{heading} 前需空行");
+            assert!(md[at + heading.len()..].starts_with("\n\n"), "{heading} 后需空行");
+        }
+        assert!(md.contains("| 项目 | 值 |\n| :-- | :-- |\n"));
+        assert!(md.contains("\n> "), "文件缺失提示应走引用块");
+        assert_eq!(md.matches("</details>").count(), 1);
+
+        let with_file = about_markdown(&state(), Some("# 清单\n\n- `tokio` · MIT"));
+        assert!(!with_file.contains("未找到许可文件"));
+        assert!(with_file.contains("<details><summary>📜 第三方依赖许可证清单"));
+        assert!(with_file.contains("</details>\n\n<details>"), "两个折叠块之间要留空行");
+        assert_eq!(with_file.matches("</details>").count(), 2);
+    }
+
+    #[test]
+    fn about_truncates_embedded_license_when_too_long() {
+        let dir = std::env::temp_dir().join(format!("koipy_about_long_{}", std::process::id()));
+        let resources = dir.join("resources");
+        std::fs::create_dir_all(&resources).expect("建目录失败");
+        std::fs::write(resources.join("THIRD-PARTY-LICENSES.md"), "x".repeat(EMBED_LIMIT + 500)).expect("写文件失败");
+
+        let st = state();
+        st.set_data_dir(dir.clone());
+        let embedded = embedded_license(&st).expect("应读到清单");
+        assert!(
+            embedded.chars().count() <= EMBED_LIMIT + 60,
+            "实际长度: {}",
+            embedded.chars().count()
+        );
+        assert!(embedded.contains("清单过长已截断"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 真实清单内嵌后仍要装得进单条消息。rich message 的 markdown 长度上限未公开，
+    /// 这里按普通 TG 消息的 4096 字符保守守着，防止以后清单变长把整条消息撑炸。
+    #[test]
+    fn about_with_real_license_fits_one_message() {
+        let license = include_str!("../../../../resources/THIRD-PARTY-LICENSES.md");
+        let md = about_markdown(&state(), Some(license));
+        let len = md.chars().count();
+        assert!(len < 4096, "实际长度: {len} 字符");
+        assert!(md.contains("闭源软件"), "真实清单应带闭源声明");
+        assert!(md.contains("`tokio` 1.53.2"));
+        assert_eq!(md.matches("</details>").count(), 2);
     }
 
     #[test]
@@ -326,6 +607,27 @@ mod tests {
         assert!(body.contains("控制面板"), "应包含 panel 文案: {body}");
         assert!(body.contains(env!("CARGO_PKG_VERSION")));
         assert!(body.contains("提交哈希"), "应包含 commit 行: {body}");
+    }
+
+    /// 回归：普通 `cargo build` / `cargo test` 也必须拿到构建元数据，不能一直是 unknown。
+    #[test]
+    fn build_metadata_is_injected_without_external_env() {
+        let commit = option_env!("KOIPY_COMMIT").unwrap_or("unknown");
+        let build_time = option_env!("KOIPY_BUILD_TIME").unwrap_or("unknown");
+        let body = botinfo(&state());
+        assert!(body.contains(commit) && body.contains(build_time), "实际: {body}");
+
+        // 有 .git 时 build.rs 必须给出真实值；源码 tarball（无 .git）不强制。
+        let git_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.git");
+        if git_dir.exists() {
+            assert_ne!(commit, "unknown", "build.rs 未注入提交哈希");
+            assert_ne!(build_time, "unknown", "build.rs 未注入编译时间");
+            assert!(commit.len() >= 7, "提交哈希异常: {commit}");
+            assert!(
+                build_time.ends_with('Z') && build_time.contains('T'),
+                "时间格式应为 UTC ISO: {build_time}"
+            );
+        }
     }
 
     #[test]

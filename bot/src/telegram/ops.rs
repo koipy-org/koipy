@@ -173,6 +173,41 @@ impl TelegramOps {
         self.client.edit_message(peer, msg_id, input).await.map_err(Error::from)
     }
 
+    /// 发送图片或图片文件，并回复到指定消息（原版 `check.py::check_photo` 的发送段）。
+    ///
+    /// `force_document` 为真走 `send_document`（`InputMessage::document`），
+    /// 否则走 `send_photo`（`InputMessage::photo`）；两条路都先发对应的 chat action。
+    /// 返回 `(chat_id, message_id)`。
+    pub async fn send_media(
+        &self,
+        chat_id: i64,
+        reply_to: i32,
+        data: &[u8],
+        name: &str,
+        caption: Option<&str>,
+        force_document: bool,
+    ) -> Result<(i64, i32)> {
+        let peer = self.peer(chat_id).await?;
+        self.send_chat_action(chat_id, force_document).await?;
+        let mut cursor = data;
+        let uploaded = self
+            .client
+            .upload_stream(&mut cursor, data.len(), name.to_string())
+            .await
+            .map_err(|e| Error::SignIn(format!("图片上传失败: {e}")))?;
+        let base = if force_document {
+            InputMessage::new().document(uploaded)
+        } else {
+            InputMessage::new().photo(uploaded)
+        };
+        let mut input = with_caption(base, caption, self.parse_mode);
+        if reply_to > 0 {
+            input = input.reply_to(Some(reply_to));
+        }
+        let sent = self.client.send_message(peer, input).await.map_err(Error::from)?;
+        Ok((sent.peer_id().bot_api_dialog_id_unchecked(), sent.id()))
+    }
+
     /// 用 grammers 发送文档（对应原版 `message.reply_document`）。
     pub async fn send_document(
         &self,

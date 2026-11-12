@@ -45,5 +45,9 @@ tracing-subscriber.workspace = true
 # 钉在仍使用 num-bigint 0.4 的 rc0。上游修好后可移除本行。
 glass_pumpkin = "=2.0.0-rc0"
 
+[build-dependencies]
+# build.rs 生成提交哈希 / 编译时间（格式与 xtask、CI 注入保持一致）。
+chrono.workspace = true
+
 [lints]
 workspace = true

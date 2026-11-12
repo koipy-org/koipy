@@ -91,7 +91,7 @@ about-copyright: '
 
   '
 about-no-license-file: ❌未找到许可文件，请尝试重新安装
-about-title: ⚖️ [koipy](https://koipy.gitbook.io/koipy) 是免费软件，授权所有个人或组织免费使用⚖️
+about-title: ⚖️ koipy-rust 目前为闭源软件；本页仅列出第三方依赖的许可信息 ⚖️
 b-add-conf: '{c:primary}➕新增配置{}'
 b-alive: '{c:primary}🩺节点存活率{}'
 b-all: '{c:primary}♾️全测{}'

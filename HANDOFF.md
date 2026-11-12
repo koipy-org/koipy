@@ -1,7 +1,7 @@
 # koipy-rust 交接文档
 
 > 面向接手本项目的下一个 AI agent。**先读这份，再读 `MIGRATION_PLAN.md`。**
-> 最后更新：2026-11-03（第十轮：guest 三缺口补齐 + 性能基准轮收尾）
+> 最后更新：2026-11-10（第十一轮实机修复 + 绘图性能优化轮；功能轮次见 §3）
 
 ---
 
@@ -123,12 +123,25 @@ ResultCleaner、pyrogram 兼容的 Markdown 解析等），并做了绘图性能
 | 页脚耗时 `81.929999` | 原版 `str(int(...))` 只到整数秒 | 新增 `format_duration_bare/format_duration` |
 | 日志文件名不对 | 原版 `koipy_{time}.log`（每次启动一个新文件） | 改 `rolling::never(...)` |
 
-性能：
+性能（2026-10-12 首轮，**历史数据**）：
 
-- **绘图 logo 缓存**（`KoiDraw.logo_cache` + `logo_for()` 记忆化）：
+- **绘图 logo 缓存**（当时是 `KoiDraw.logo_cache` + `logo_for()` 记忆化）：
   KoiDraw `render()` 619 ms → **215.6 ms**；相对 Python(PIL) 的 3700 ms 约 **17×**。
 - **跨语言性能基准**（见 `docs/perf/README.md`）：渲染 18×、logo 绘制 20×、配置加载 16×；
   但 `logo_resize`（CatmullRom 降采样）Rust 比 PIL **慢约 1.7×**（已知，未优化）。
+
+性能（2026-11-10 绘图优化轮，**当前 `opt-level=3` 口径**，详见 `docs/perf/README.md`）：
+
+- 30 节点 × 9 列生产出图链路 **165.6 ms → 76.6 ms（−54%）**；300 节点长图约 **806 ms**
+  （2412×19825，RGBA 单缓冲 191 MB，耗时随像素量线性、无超线性瓶颈）。
+- 三轮零像素改动：进程级字体 / emoji / 栈图 / 协议 logo 缓存、`Canvas` 行切片、
+  纯色块快速路径；第四轮加 emoji 分词剪枝。`default`/`gradient` 两场景像素指纹
+  恒为 `c255141b050cc3dd`，逐字节未变。同进程 A/B：`fill_rect` 2×、`to_nodes` 8.4×。
+- **更正旧结论**：旧文档「PNG 编码 179 ms」是 `opt-level="z"` 时代的数字；当前生产
+  `canvas.to_png()` 30 节点约 18 ms、300 节点约 176 ms。RGBA→RGB 路径经实测**更慢**
+  （整图拷贝 121 ms > 编码省的 22 ms），已否决；`Fast/Sub` 省约 4 ms 但体积 +47%，
+  **已决定保持 `Fast` + RGBA**（负责人 2026-11-10 拍板，体积不作为约束）。
+- `logo_resize` 仍比 PIL 慢 1.7×，但进程级缓存让它在稳态出图里不再出现。
 
 ---
 
@@ -216,14 +229,25 @@ ResultCleaner、pyrogram 兼容的 Markdown 解析等），并做了绘图性能
   `utils/tests/reverse_pool_loopback.rs` + `bot/tests/reverse_client_loopback.rs`），
   本 HANDOFF 的「未实现」登记过时；实现按 `docs/reverse-pool-plan.md` 的 1→4 步落地，待负责人 review。
 
+### 3.9 第十一轮：实机报障修复（2026-11-09）
+
+| 问题 | 根因 | 修复 |
+| --- | --- | --- |
+| `/checkslave` 期间其它指令全无响应 | 更新循环是串行 `await`，而 handler 里 `block_in_place` 做 ping/测量，整条更新流被占住（原版每个 handler 是独立 asyncio task） | 新增 `Action::CheckSlaves(CheckSlavesJob)` 两段式：handler 只做判定 + 占名额，telegram 层先回提示再 `spawn_blocking` 跑 `run_check_job` |
+| `/checkslave` 后没有立刻告知前端 | `ws_info9` 提示排在同一次同步体检之后才发出 | 提示在派发后台任务**之前**发送（对齐原版 `await message.reply(lang.ws_info9)`） |
+| `/lang` 只有自定义语言 | 遍历的是 `translation.resources`；原版是 `SYS_CONFIG.translation`，恒含内置 `zh_CN` / `en_us` | 新增 `telegram::available_languages`，`/lang` 与 `refresh_language` 共用 |
+
+细节见 `docs/compat/known-issues.md` 的 FIX-013。质量门：fmt / clippy(-D warnings) /
+`cargo test --workspace -j 2`（996 passed）全绿。
+
 ---
 
 ## 4. 未完成 / 未验证
 
-### 4.1 当前工作区状态（2026-11-03，**未提交**）
+### 4.1 当前工作区状态（2026-11-09）
 
-性能基准轮的临时产物已清理：`perf_bench.rs` 已删、CRLF 已修、manifest 条目已同步。
-**本轮（第十轮）按负责人要求未编译**，收工前需跑质量门：
+第十轮那批改动已提交（`fb23523`）；本轮（第十一轮）改动停在工作区，未提交。
+收工前需跑质量门：
 
 ```bash
 cargo fmt --all -- --check

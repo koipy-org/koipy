@@ -15,6 +15,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 static EMOJI_TABLE: OnceLock<HashSet<&'static str>> = OnceLock::new();
 static EMOJI_MAX_LEN: OnceLock<usize> = OnceLock::new();
+static EMOJI_FIRST_CHARS: OnceLock<HashSet<char>> = OnceLock::new();
+
+/// 所有 emoji 表项的首字符集合。
+///
+/// 分词时若当前字符不可能作为任何 emoji 的开头，就不必再按长度降序尝试
+/// 候选；这不改变匹配结果，只是把绝大多数位置从 O(max_len) 降到 O(1)。
+fn emoji_first_chars() -> &'static HashSet<char> {
+    EMOJI_FIRST_CHARS.get_or_init(|| emoji_table().iter().filter_map(|e| e.chars().next()).collect())
+}
 
 fn emoji_table() -> &'static HashSet<&'static str> {
     EMOJI_TABLE.get_or_init(|| {
@@ -61,13 +70,21 @@ pub fn to_nodes(text: &str) -> Vec<Vec<Node>> {
             let line = line.strip_suffix('\r').unwrap_or(line);
             let chars: Vec<char> = line.chars().collect();
             let mut nodes: Vec<Node> = Vec::new();
+            // 候选字符串复用同一块堆缓冲：原先每个位置、每个候选长度都要
+            // 分配一次 String（长图里是数十万次堆分配）。
+            let mut cand = String::with_capacity(max_len * 4);
             let mut i = 0usize;
             while i < chars.len() {
                 let mut matched: Option<usize> = None;
-                let upper = max_len.min(chars.len() - i);
+                let upper = if emoji_first_chars().contains(&chars[i]) {
+                    max_len.min(chars.len() - i)
+                } else {
+                    0
+                };
                 // 等价于正则的长度降序 alternation：先长后短。
                 for l in (1..=upper).rev() {
-                    let cand: String = chars[i..i + l].iter().collect();
+                    cand.clear();
+                    cand.extend(chars[i..i + l].iter().copied());
                     if is_emoji(&cand) {
                         matched = Some(l);
                         break;
@@ -88,10 +105,15 @@ pub fn to_nodes(text: &str) -> Vec<Vec<Node>> {
                         // 尽量把连续非 emoji 字符合并成一个 text node。
                         let mut j = i + 1;
                         while j < chars.len() {
-                            let upper2 = max_len.min(chars.len() - j);
+                            let upper2 = if emoji_first_chars().contains(&chars[j]) {
+                                max_len.min(chars.len() - j)
+                            } else {
+                                0
+                            };
                             let mut hit = false;
                             for l in (1..=upper2).rev() {
-                                let cand: String = chars[j..j + l].iter().collect();
+                                cand.clear();
+                                cand.extend(chars[j..j + l].iter().copied());
                                 if is_emoji(&cand) {
                                     hit = true;
                                     break;

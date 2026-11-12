@@ -91,7 +91,7 @@ about-copyright: '
 
   '
 about-no-license-file: ❌License file not found, try reinstalling
-about-title: ⚖️ [koipy](https://koipy.gitbook.io/koipy) is free software, free for all personal or organizational use⚖️
+about-title: ⚖️ koipy-rust is currently closed source; this page lists third-party dependency licenses only ⚖️
 b-add-conf: "{c:primary}➕Add Config{}"
 b-alive: "{c:primary}🩺Survival Rate{}"
 b-all: "{c:primary}♾️Full Test{}"

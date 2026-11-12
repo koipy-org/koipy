@@ -219,12 +219,3 @@ pub(crate) fn format_time_cost(started: &Instant) -> String {
         format!("{ms:.2}ms")
     }
 }
-
-/// 把长文本截断到 Telegram 单条消息的安全长度以内。
-pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let cut: String = text.chars().take(max_chars).collect();
-    format!("{cut}\n…（内容过长已截断）")
-}

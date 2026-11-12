@@ -186,8 +186,8 @@ fn load_font(resources_dir: &Path, config: &KoiConfig, size: i64) -> Result<KoiF
     } else {
         resources_dir.join(raw.strip_prefix("resources/").unwrap_or(raw))
     };
-    let bytes = std::fs::read(&path).map_err(|e| format!("读取字体 {} 失败: {e}", path.display()))?;
-    KoiFont::from_bytes(bytes, size).map_err(|e| format!("字体加载失败: {e}"))
+    // 走进程级字体缓存：实时渲染每帧都会调用这里，避免重复读盘 + OTF 解析。
+    KoiFont::load(&path, size).map_err(|e| format!("字体加载失败: {e}"))
 }
 
 /// 渲染任务结果图片（原版 `publishing.py::_publish_image` 的渲染段）。
