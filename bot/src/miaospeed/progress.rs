@@ -200,7 +200,7 @@ impl ProgressSink for EditQueueProgressSink {
     }
 }
 
-/// 实时渲染钩子（DRAW-01 未接入前的占位）。
+/// 实时渲染钩子；默认空实现，线上由 `realtime::ImageRealtimeHook` 接管。
 pub trait RealtimeHook: Send + Sync {
     fn render<'a>(
         &'a self,

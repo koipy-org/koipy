@@ -27,6 +27,8 @@ pub struct AppState {
     /// bot 自己的用户名（对应原版 `app.me.username`）。邀请深链
     /// `https://t.me/<username>?start=...` 需要它；登录成功后由 telegram 层写入。
     bot_username: RwLock<String>,
+    /// bot 自己的 user id（判断「群组里回复 bot 的消息」）。
+    bot_id: RwLock<Option<i64>>,
     /// cron 队列与计数器（TG-05 消息生命周期）。
     cron_hub: Arc<CronHub>,
     /// 任务执行器（MS-03/04 接入后的 `/test` 系指令委托目标）。
@@ -58,6 +60,7 @@ impl AppState {
             data_dir: RwLock::new(None),
             resources_dir: RwLock::new(None),
             bot_username: RwLock::new(String::new()),
+            bot_id: RwLock::new(None),
             cron_hub: Arc::new(CronHub::default()),
             task_executor: RwLock::new(None),
             pending_input: Mutex::new(HashMap::new()),
@@ -113,6 +116,15 @@ impl AppState {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// bot 自己的 user id；未登录前为 `None`。
+    pub fn bot_id(&self) -> Option<i64> {
+        *self.bot_id.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn set_bot_id(&self, id: i64) {
+        *self.bot_id.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id);
     }
 
     pub fn set_bot_username(&self, username: impl Into<String>) {

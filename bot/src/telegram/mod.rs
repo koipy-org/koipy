@@ -231,6 +231,8 @@ pub async fn run(
     info!(bot_id, username = %username, "登录成功");
     // 邀请深链需要 bot 自己的用户名（原版 `app.me.username`）。
     state.set_bot_username(username.clone());
+    // 「群组里回复 bot 的消息」需要 bot 自己的 id。
+    state.set_bot_id(bot_id);
 
     // 任务执行器（MS-03/04）：`/test` `/speed` 等指令经它真实执行。
     let connection_registry = std::sync::Arc::new(crate::miaospeed::ConnectionRegistry::new());
@@ -350,32 +352,70 @@ async fn handle_update(
             // 登记 chat → PeerRef，供 cron 的编辑/删除按 chat_id 使用。
             tg_ops.learn_peer(&message).await;
             let mut context = context_from_message(&message);
+            // 被回复消息的上下文（原版 pyrogram 自带 `reply_to_message`）：
+            // grammers 要一次 `get_reply()` RPC，只对「指令 + 带回复」的消息预取。
+            if context.reply_to_message_id.is_some()
+                && context.text.trim_start().starts_with('/')
+                && let Ok(Some(reply)) = message.get_reply().await
+            {
+                context.reply_to_sender_id = reply.sender_id().and_then(|id: PeerId| id.bare_id());
+                context.replies_to_bot =
+                    context.reply_to_sender_id.is_some() && context.reply_to_sender_id == state.bot_id();
+                let text = reply.text().to_string();
+                if !text.is_empty() {
+                    context.reply_text = Some(text);
+                }
+            }
 
             let config = state.config();
             // 原版全局 `app.parse_mode`（默认 MARKDOWN）：所有回复都按它解析。
             let parse_mode = resolve_parse_mode(&config);
 
+            // 管理员上传配置文件（对应原版 `reload_from_webapi`）：
+            // 校验后替换内存配置，由「确认重载」按钮落盘。
+            if context.text.trim_start().starts_with("#koipy_config_update")
+                && context
+                    .sender_id
+                    .is_some_and(|id| crate::filters::is_admin_actor(&config.admin, id, None))
+            {
+                let lang = |key: &str, fallback: &str| state.language().get_or(key, fallback).to_string();
+                let status = message
+                    .reply(InputMessage::new().text(lang("reload6", "正在校验配置…")))
+                    .await;
+                let outcome = match download_message_bytes(client, &message, "config-update").await {
+                    Some(bytes) => match String::from_utf8(bytes) {
+                        Ok(text) => koipy_core::config::model::KoiConfig::from_yaml_str_named(&text, "上传的配置")
+                            .map(|next| state.replace_config(next))
+                            .map_err(|error| error.to_string()),
+                        Err(error) => Err(error.to_string()),
+                    },
+                    None => Err("无法读取上传的配置文件".to_string()),
+                };
+                if let Ok(status) = status {
+                    let ok = outcome.is_ok();
+                    let body = if ok {
+                        format!("{}\n", lang("reload_ok2", "配置校验通过"))
+                    } else {
+                        format!("{}:\n{}", lang("fail", "❌失败"), outcome.err().unwrap_or_default())
+                    };
+                    let mut input = InputMessage::new().text(body);
+                    if ok {
+                        let board = vec![vec![crate::query::InlineButton::localized(
+                            &lang("b_reload_conf", "🔄重载配置"),
+                            crate::query::Api::CFG_RELOAD_PAGE,
+                        )]];
+                        input = input.reply_markup(ops::markup_from_buttons(&board));
+                    }
+                    let _ = status.edit(input).await;
+                }
+                return Ok(false);
+            }
+
             // 邀请等待：被邀请方这条消息要交给 `invite_pass` 的等待队列
             // （原版 `get_url_from_invite` 是一个独立的 message handler，
             // 在普通指令分发之前把消息截走）。
             if context.chat_kind == ChatKind::Private && invite::invite_waiting_for(context.chat_id) {
-                let document = if let Some(media) = message.media() {
-                    // grammers 的 `download_media` 只写文件，落到临时文件再读回来。
-                    let path = std::env::temp_dir().join(format!("koipy-invite-{}.bin", message.id()));
-                    match client.download_media(&media, &path).await {
-                        Ok(()) => {
-                            let bytes = std::fs::read(&path).ok();
-                            let _ = std::fs::remove_file(&path);
-                            bytes
-                        }
-                        Err(error) => {
-                            tracing::warn!(error = %error, "邀请订阅文档下载失败");
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
+                let document = download_message_bytes(client, &message, "invite").await;
                 match invite::deliver_invite_input(state, context.chat_id, &context.text, document) {
                     invite::InviteDelivery::Delivered => return Ok(false),
                     invite::InviteDelivery::Reply(key) => {
@@ -437,6 +477,7 @@ async fn handle_update(
                     if needs_reply_text(&invocation.name, &config)
                         && invocation.args.is_empty()
                         && context.reply_to_message_id.is_some()
+                        && context.reply_text.is_none()
                     {
                         context.reply_text = fetch_reply_text(&message).await;
                     }
@@ -503,6 +544,27 @@ async fn handle_update(
 }
 
 /// 由 grammers 消息构造 [`MessageContext`]（更新循环与任务 job 共用）。
+/// 下载消息媒体到内存（grammers 只写文件，落临时文件再读回）。
+async fn download_message_bytes(
+    client: &Client,
+    message: &grammers_client::message::Message,
+    tag: &str,
+) -> Option<Vec<u8>> {
+    let media = message.media()?;
+    let path = std::env::temp_dir().join(format!("koipy-{tag}-{}.bin", message.id()));
+    match client.download_media(&media, &path).await {
+        Ok(()) => {
+            let bytes = std::fs::read(&path).ok();
+            let _ = std::fs::remove_file(&path);
+            bytes
+        }
+        Err(error) => {
+            warn!(error = %error, "媒体下载失败");
+            None
+        }
+    }
+}
+
 fn context_from_message(message: &grammers_client::message::Message) -> MessageContext {
     let chat_kind = match message.peer_id().kind() {
         PeerKind::User => ChatKind::Private,
@@ -519,11 +581,8 @@ fn context_from_message(message: &grammers_client::message::Message) -> MessageC
         text: message.text().to_string(),
         chat_kind,
         reply_to_message_id: message.reply_to_message_id(),
-        // TODO: 回复授权（/grant <reply>）需要被回复消息的发送者；
-        //       grammers 0.10 离线拿不到 reply header 的 from_id，暂传 None。
+        // 以下三项由 `handle_update` 用一次 `get_reply()` RPC 回填（见该函数）。
         reply_to_sender_id: None,
-        // TODO: 群组里「回复 bot 的消息」判定需要读取 reply header 的 from_id，
-        //       当前 grammers 0.10 未暴露该字段；暂时只支持 /cmd@bot 形式。
         replies_to_bot: false,
         // 被回复消息的文本：默认不预取（`get_reply` 是一次 RPC），
         // 只在任务类指令缺位置参数时按需填充（见 `handle_update`）。

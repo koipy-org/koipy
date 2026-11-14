@@ -89,10 +89,8 @@ pub fn stop_task(conn_key: &str, lang: &LanguagePack) -> StopOutcome {
 /// 候选顺序：`resolved_task_id`（命中会话时的注册键）→ `"{chat_id}:{message_id}"`
 /// （原版回退键）。命中即返回；都不命中时返回「延迟取消」结果。
 ///
-/// TODO: wire from `telegram/callback.rs`'s `SpeedStop` branch — compute
-///   `resolved_task_id` from `TaskSessionRepo` (chat_key) and call this. The
-///   session repo must be populated at task start (`run_task_job`) for the
-///   task-id key to resolve; otherwise only the fallback key is tried.
+/// 已由 `telegram/callback.rs` 的 `SpeedStop` 分支接线；任务开始时
+/// `run_task_job` 会把 taskID 登记进 `TaskSessionRepo`。
 pub fn stop_task_for_message(
     chat_id: i64,
     message_id: i64,
