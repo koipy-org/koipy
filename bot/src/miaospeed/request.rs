@@ -79,12 +79,9 @@ pub fn build_request_matrix(items: Option<&[ItemType]>) -> Vec<SlaveRequestMatri
 /// 对应 `resolve_runtime_options`：返回归一化副本，不改输入。
 pub fn resolve_runtime_options(runtime: &SlaveRuntimeOption, defaults: Option<&RuntimeCfg>) -> SlaveRuntimeOption {
     let mut resolved = runtime.clone();
-    let Some(defaults) = defaults else {
-        if resolved.output.is_none() {
-            resolved.output = Some(OUTPUT_IMAGE.to_string());
-        }
-        return resolved;
-    };
+    // 原版 `defaults or CONFIG.runtime`：未注入配置时用内置默认值兜底。
+    let fallback = RuntimeCfg::default();
+    let defaults = defaults.unwrap_or(&fallback);
     if resolved.ipstack.is_none() {
         resolved.ipstack = defaults.ipstack;
     }
@@ -369,6 +366,16 @@ mod tests {
         assert_eq!(resolved.enableDNSInject, Some(false));
         // 输入未被修改
         assert_eq!(SlaveRuntimeOption::default(), runtime);
+    }
+
+    /// 回归：未注入配置时也要回落内置 CONFIG.runtime，否则 entrance 为空会删掉「入口ip段」列。
+    #[test]
+    fn resolve_runtime_without_defaults_uses_builtin_runtime() {
+        let resolved = resolve_runtime_options(&SlaveRuntimeOption::default(), None);
+        assert_eq!(resolved.entrance, Some(true));
+        assert_eq!(resolved.ipstack, Some(true));
+        assert_eq!(resolved.output.as_deref(), Some("image"));
+        assert!(!resolved.speedFiles.is_empty());
     }
 
     #[test]

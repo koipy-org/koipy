@@ -252,9 +252,11 @@ pub fn install_task_executor(
     let resources = state
         .resources_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("resources"));
+    // 接上 CONFIG.runtime 默认值，否则 entrance/ipstack 为 None 会让拓扑图丢列。
     let mut service = MiaoSpeedTaskService::new(registry, state.language())
         .with_progress_hub(state.cron_hub())
-        .with_cleaner(cleaner.clone());
+        .with_cleaner(cleaner.clone())
+        .with_runtime_defaults(config.runtime.clone());
     // 实时渲染需要 Telegram 客户端；离线场景（示例/测试）没有客户端，跳过。
     if let Some(tg_client) = tg_client {
         let realtime: Arc<dyn crate::miaospeed::realtime::RealtimeFactory> =

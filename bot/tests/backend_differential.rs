@@ -429,6 +429,25 @@ fn cleaning_geo_cn_entrance_keeps_region_aligned() {
     assert_eq!(details, vec!["-", "Beijing", "-"]);
 }
 
+/// 回归：任务未显式指定 runtime 时，归一化后仍须保留「入口ip段」列。
+#[test]
+fn default_runtime_keeps_inbound_ip_range_column() {
+    let k = koipy_bot::miaospeed::results::ResultKeys::from_pack(&builtin_language());
+    let runtime = resolve_runtime_options(&SlaveRuntimeOption::default(), None);
+    let res = vec![geo_slot(geo_matrices(), "node-1")];
+    let cleaned = cleaning_geo(&res, &runtime, &k);
+    let inbound = cleaned
+        .get("inbound")
+        .and_then(Value::as_object)
+        .expect("inbound 表存在");
+    let column = inbound
+        .get(&k.inbound_ip_range)
+        .and_then(Value::as_array)
+        .expect("入口ip段列存在");
+    assert_eq!(column.len(), 1);
+    assert_eq!(column[0], json!("8.8.*.*"));
+}
+
 #[test]
 fn accumulator_cases() {
     let base = baseline();
