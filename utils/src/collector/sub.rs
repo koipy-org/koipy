@@ -245,16 +245,13 @@ impl SubCollector {
 
     /// 对应 `get_sub_config`：下载订阅内容（含大小限制 / age 解密 / 本地转换 / 回退）。
     ///
-    /// 注意原版行为：这里只用传入的 `proxy` 参数，不回退到 `network.httpProxy`；
-    /// 非 2xx/3xx 且与原始 URL 不同时会回退重试，且重试调用**不携带**
-    /// `save_path` / `proxy`（原版递归调用同样丢失这两个参数）。
+    /// 2.1.1 起入口回退到 `network.httpProxy`，且回退重试保留 `save_path` 与 `proxy`。
     pub async fn get_sub_config(
         &mut self,
         save_path: Option<&str>,
         proxy: Option<&str>,
     ) -> CollectorResult<SubConfigResult> {
-        let mut save_path = save_path;
-        let mut proxy = proxy;
+        let proxy = proxy.or(self.network.httpProxy.as_deref());
 
         loop {
             let suburl = match &self.subcvt_conf {
@@ -303,10 +300,8 @@ impl SubCollector {
             } else if self.raw_url == self.cvt_url {
                 return Ok(SubConfigResult::Failed);
             } else {
-                // 回退到原始 URL 重试
+                // 回退到原始 URL 重试，代理与保存路径保持不变。
                 self.cvt_url = self.raw_url.clone();
-                save_path = None;
-                proxy = None;
             }
         }
     }
