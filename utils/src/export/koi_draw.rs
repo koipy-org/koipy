@@ -21,6 +21,12 @@ use chrono::Timelike;
 
 const CLOCK_EMOJI_LIST: [&str; 12] = ["🕛", "🕐", "🕑", "🕒", "🕓", "🕔", "🕕", "🕖", "🕗", "🕘", "🕙", "🕚"];
 
+/// Python `//` 的向下取整语义（Rust `/` 对负数是向零取整）。
+fn py_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b;
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
 /// 协议 logo 的进程级记忆化：`(kind, background, is_ssr, logosize) → 已缩放的 logo`。
 ///
 /// 原版 `_draw_type` 对每个节点都重新 `Logo.draw()`（读盘 + 解码）再 `resize(LANCZOS)`。
@@ -455,24 +461,63 @@ impl KoiDraw {
             let f2 = self.footer2(&self.cfg.clock_emoji(), &self.cfg.tz_name());
             maxwidth = max3(img_width, self.text_width(&f1), self.text_width(&f2));
         }
-        if self.info.keys().last().map(String::as_str) != Some(self.lang.Export_SpeedPerSecond.as_str()) {
+        let speed_keys = [&self.lang.Export_SpeedPerSecond, &self.lang.Export_UpSpeedPerSecond];
+        if !self.info.keys().last().is_some_and(|key| speed_keys.contains(&key)) {
             maxwidth += 28;
         }
         if width_list.is_empty() {
             return (maxwidth, width_list);
         }
-        let last = width_list.len() - 1;
-        width_list[last] += maxwidth - img_width;
+        // 2.1.1 起补偿量先进 maxwidth，再统一按非固定列比例分摊。
         let compensation = if compensation != 0 {
             compensation
         } else {
             self.cfg.last_index_compensation
         };
         if compensation != 0 {
-            width_list[last] += compensation;
             maxwidth += compensation;
         }
+        let extra = maxwidth - img_width;
+        if extra != 0 {
+            let fixed = self.fixed_width_columns();
+            Self::spread_extra_width(&mut width_list, extra, &fixed);
+        }
         (maxwidth, width_list)
+    }
+
+    /// 对应 `_fixed_width_columns`：首列、速度列与栈列不参与分摊。
+    fn fixed_width_columns(&self) -> std::collections::HashSet<usize> {
+        let mut fixed = std::collections::HashSet::new();
+        fixed.insert(0);
+        for (index, key) in self.info.keys().enumerate() {
+            if *key == self.lang.Export_SpeedPerSecond
+                || *key == self.lang.Export_UpSpeedPerSecond
+                || *key == self.lang.Export_Stack
+            {
+                fixed.insert(index);
+            }
+        }
+        fixed
+    }
+
+    /// 对应 `_spread_extra_width`：按原宽比例分摊，余数给最后一个可分配列。
+    fn spread_extra_width(width_list: &mut [i64], extra: i64, skip: &std::collections::HashSet<usize>) {
+        let targets: Vec<usize> = (0..width_list.len()).filter(|i| !skip.contains(i)).collect();
+        let total: i64 = targets.iter().map(|i| width_list[*i]).sum();
+        if targets.is_empty() || total <= 0 {
+            if let Some(last) = width_list.last_mut() {
+                *last += extra;
+            }
+            return;
+        }
+        let mut allocated = 0;
+        for index in &targets[..targets.len() - 1] {
+            let share = py_floor_div(extra * width_list[*index], total);
+            width_list[*index] += share;
+            allocated += share;
+        }
+        let tail = targets[targets.len() - 1];
+        width_list[tail] += extra - allocated;
     }
 
     pub fn get_mid(&self, start_x: i64, end_x: i64, text: &str) -> i64 {
