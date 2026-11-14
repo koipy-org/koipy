@@ -25,6 +25,7 @@ config.yaml.tmp
 # 本机专属内容，不入库
 /tests/
 /docs/
+/HANDOFF.md
 
 # 编辑器
 .idea/
