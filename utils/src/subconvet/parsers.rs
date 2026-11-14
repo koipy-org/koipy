@@ -7,7 +7,8 @@ use serde_yaml::{Mapping, Value};
 
 use super::util::{
     Proxy, b64decode_component, b64decode_text, default_name, get, get_str, int_or_none, name, normalize_proxy,
-    parse_query, set, split_fragment, split_host_port, split_userinfo_hostport, unquote, urlsplit, value_to_bool,
+    parse_query, set, split_fragment, split_host_port, split_userinfo_hostport, to_bool, unquote, urlsplit,
+    value_to_bool,
 };
 
 /// 原版 `SUPPORTED_PROXY_TYPES`。
@@ -16,6 +17,7 @@ pub const SUPPORTED_PROXY_TYPES: &[&str] = &[
     "http",
     "hysteria",
     "hysteria2",
+    "miu",
     "ss",
     "ssr",
     "socks5",
@@ -823,6 +825,60 @@ fn parse_x365_uri(line: &str) -> Result<Proxy> {
     Ok(proxy)
 }
 
+/// 对应 `_parse_miu_uri`。
+fn parse_miu_uri(line: &str) -> Result<Proxy> {
+    let parsed = urlsplit(line);
+    let query = parse_query(&parsed.query);
+    let (server, port) = (parsed.hostname.clone(), parsed.port);
+    if server.is_empty() || port.is_none() {
+        return Err(ParseError::Invalid("invalid miu uri".to_string()));
+    }
+
+    let mut proxy = Proxy::new();
+    set(
+        &mut proxy,
+        "name",
+        name(&unquote(&parsed.fragment), "miu", &server, port),
+    );
+    set(&mut proxy, "type", "miu");
+    set(&mut proxy, "server", server);
+    set_if_port(&mut proxy, port);
+    set(&mut proxy, "psk", unquote(parsed.username.as_deref().unwrap_or("")));
+    set(&mut proxy, "udp", query_str(&query, "udp").is_some_and(to_bool));
+    set(&mut proxy, "tls", true);
+    set(&mut proxy, "network", "tcp");
+    let insecure = first_truthy(&[
+        query.get(Value::String("allowInsecure".to_string())),
+        query.get(Value::String("insecure".to_string())),
+        query.get(Value::String("skip-cert-verify".to_string())),
+    ])
+    .is_some_and(value_to_bool);
+    set(&mut proxy, "skip-cert-verify", insecure);
+
+    let sni = unquote(query_first(&query, &["sni", "servername", "peer"]).unwrap_or(""));
+    if !sni.is_empty() {
+        set(&mut proxy, "sni", sni);
+    }
+    if let Some(fp) = query_str(&query, "fp") {
+        set(&mut proxy, "client-fingerprint", unquote(fp));
+    }
+    if let Some(pbk) = query_str(&query, "pbk") {
+        let mut opts = Mapping::new();
+        opts.insert(Value::String("public-key".to_string()), Value::String(pbk.to_string()));
+        opts.insert(
+            Value::String("short-id".to_string()),
+            Value::String(query_str(&query, "sid").unwrap_or("").to_string()),
+        );
+        set(&mut proxy, "reality-opts", Value::Mapping(opts));
+    }
+    let pin = unquote(query_first(&query, &["tls-fingerprint", "fingerprint", "pin"]).unwrap_or(""));
+    if !pin.is_empty() {
+        set(&mut proxy, "tls-fingerprint", pin.clone());
+        set(&mut proxy, "fingerprint", pin);
+    }
+    Ok(proxy)
+}
+
 /// 对应 `_parse_socks_uri`。
 fn parse_socks_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
@@ -1351,6 +1407,7 @@ const LINE_PARSERS: &[(LineKind, &str)] = &[
     (LineKind::Prefix("tuic://"), "tuic-uri"),
     (LineKind::Prefix("anytls://"), "anytls-uri"),
     (LineKind::Prefix("x365://"), "x365-uri"),
+    (LineKind::Prefix("miu://"), "miu-uri"),
     (LineKind::Prefix("socks://"), "socks-uri"),
     (LineKind::Prefix("socks5://"), "socks-uri"),
     (LineKind::Prefix("socks5+tls://"), "socks-uri"),
@@ -1372,6 +1429,7 @@ fn dispatch_prefix(prefix: &str, line: &str) -> Result<Proxy> {
         "tuic://" => parse_tuic_uri(line),
         "anytls://" => parse_anytls_uri(line),
         "x365://" => parse_x365_uri(line),
+        "miu://" => parse_miu_uri(line),
         "socks://" | "socks5://" | "socks5+tls://" => parse_socks_uri(line),
         "http://" | "https://" => parse_http_proxy_uri(line),
         "wireguard://" => parse_wireguard_uri(line),

@@ -175,6 +175,7 @@ fn corpus_covers_every_supported_protocol() {
         "tuic",
         "anytls",
         "x365",
+        "miu",
         "socks5",
         "http",
         "wireguard",

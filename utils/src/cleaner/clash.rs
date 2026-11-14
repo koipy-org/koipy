@@ -27,6 +27,7 @@ pub const SUPPORT_PROXY_TYPE: &[&str] = &[
     "tailscale",
     "shadowquic",
     "x365",
+    "miu",
 ];
 
 const MAX_NODE_NAME_LEN: usize = 128;
