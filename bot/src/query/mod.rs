@@ -19,6 +19,7 @@ pub mod guest_view;
 pub mod keyboard;
 pub mod realtime;
 pub mod router;
+pub mod rule_selector;
 pub mod selector;
 pub mod stopspeed;
 
@@ -30,6 +31,9 @@ pub use keyboard::{
 pub use realtime::{
     RealtimeKeyboard, clear_realtime_state, realtime_enabled, realtime_keyboard, realtime_toggle_target,
     set_realtime_enabled,
+};
+pub use rule_selector::{
+    ADMIN_CODE as RULE_ADMIN_CODE, rule_command_board, rule_detail_board, rule_list_board, visible_rule_names,
 };
 pub use selector::{
     BUILTIN_TASK_TYPES, INVITE_TASK_ALIASES, InviteOption, SelectionCache, TaskFlowStage, VisibleSlave,

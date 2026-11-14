@@ -6,20 +6,27 @@
 //! 按钮矩阵、编码）已在 `crate::query` 覆盖差分，这里只做 I/O 编排。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use grammers_client::Client;
 use grammers_client::message::{InputMessage, ReplyMarkup};
+use grammers_client::session::types::PeerKind;
 use grammers_client::update::CallbackQuery;
 use tracing::warn;
 
+use koipy_core::config::model::Rule;
 use koipy_core::types::items::BuiltinItemPresetCatalog;
+
+use crate::command::ChatKind;
+use crate::command::impls::rule::{owner_of, print_rule};
 
 use crate::error::Result;
 use crate::query::router::CallbackRoute;
 use crate::query::{
-    Api, InlineButton, SelectionCache, script_names, script_selector_buttons_callback, script_selector_buttons_initial,
-    slave_multi_selector_buttons, slave_selection_validate, slave_selector_buttons, sort_option_value,
-    sort_selector_buttons, submission_keyboard, submission_text, visible_slaves,
+    Api, InlineButton, RULE_ADMIN_CODE, SelectionCache, rule_detail_board, rule_list_board, script_names,
+    script_selector_buttons_callback, script_selector_buttons_initial, slave_multi_selector_buttons,
+    slave_selection_validate, slave_selector_buttons, sort_option_value, sort_selector_buttons, submission_keyboard,
+    submission_text, visible_rule_names, visible_slaves,
 };
 use crate::state::AppState;
 
@@ -102,6 +109,24 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
         (CallbackRoute::CfgDel, Some(msg), _) => cfg_del(state, msg).await,
         (CallbackRoute::CfgEdit, Some(msg), _) => cfg_edit(client, state, msg).await,
         (CallbackRoute::LangSelect { code }, Some(msg), _) => lang_callback(state, msg, code).await,
+        (CallbackRoute::RuleSettingPage { page }, Some(msg), _) => {
+            let sender = query.sender_id().bare_id().unwrap_or_default();
+            let owner = owner_of(state, sender);
+            let names = visible_rule_names(&state.config().rules, owner);
+            let board = rule_list_board(&state.language(), &names, *page);
+            let text = msg.text().to_string();
+            msg.edit(parsed_input(state, &text).reply_markup(markup_from_buttons(&board)))
+                .await
+                .map_err(crate::Error::from)
+        }
+        (CallbackRoute::RuleSetting { action, name }, Some(msg), _) => {
+            let sender = query.sender_id().bare_id().unwrap_or_default();
+            rule_setting(state, msg, sender, action.as_deref(), name.as_deref()).await
+        }
+        (CallbackRoute::RuleNew, Some(msg), _) => {
+            let sender = query.sender_id().bare_id().unwrap_or_default();
+            rule_new_callback(state, msg, sender).await
+        }
         (CallbackRoute::ScriptPage { page }, Some(msg), Some(key)) => {
             let mut cache = state.selection_cache(key).unwrap_or_default();
             cache.page = Some(*page);
@@ -373,6 +398,219 @@ fn reload_page_text(state: &AppState) -> String {
         lang("reload5"),
         lang("reload3"),
     )
+}
+
+// ---------------------------------------------------------------------------
+// 规则设置（`rule.py::rule_callback` / `rule_new_callback`）
+// ---------------------------------------------------------------------------
+
+/// 规则输入等待窗口（原版 `tg_listen` 默认 60 秒）。
+const RULE_INPUT_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn chat_kind_of(msg: &grammers_client::message::Message) -> ChatKind {
+    match msg.peer_id().kind() {
+        PeerKind::User => ChatKind::Private,
+        PeerKind::Chat => ChatKind::Group,
+        PeerKind::Channel => ChatKind::Channel,
+    }
+}
+
+/// 发提示并等待该会话的下一条消息（对应原版 `tg_listen`）。
+async fn listen_for_text(
+    state: &Arc<AppState>,
+    msg: &grammers_client::message::Message,
+    prompt: &str,
+) -> Option<String> {
+    let chat_id = msg.peer_id().bot_api_dialog_id_unchecked();
+    let rx = state.register_pending_input(chat_id);
+    let _ = msg.reply(parsed_input(state, prompt)).await;
+    match tokio::time::timeout(RULE_INPUT_TIMEOUT, rx).await {
+        Ok(Ok(text)) => {
+            let text = text.trim();
+            if text == "/cancel" {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        }
+        _ => {
+            state.clear_pending_input(chat_id);
+            None
+        }
+    }
+}
+
+/// `rule_callback`：查看 / 编辑 / 删除。
+async fn rule_setting(
+    state: &Arc<AppState>,
+    msg: &grammers_client::message::Message,
+    sender_id: i64,
+    action: Option<&str>,
+    name: Option<&str>,
+) -> Result<()> {
+    let owner = owner_of(state, sender_id);
+    let Some(name) = name.filter(|value| !value.is_empty()) else {
+        msg.reply(parsed_input(state, &lang_or!(state, "rule8", "❌未找到该规则")))
+            .await
+            .map_err(crate::Error::from)?;
+        return Ok(());
+    };
+    let Some(rule) = state
+        .config()
+        .rules
+        .iter()
+        .find(|rule| rule.name.as_deref() == Some(name))
+        .cloned()
+    else {
+        msg.reply(parsed_input(state, &lang_or!(state, "rule8", "❌未找到该规则")))
+            .await
+            .map_err(crate::Error::from)?;
+        return Ok(());
+    };
+    if rule.owner.unwrap_or(-1) != owner && owner != RULE_ADMIN_CODE {
+        msg.reply(parsed_input(state, &lang_or!(state, "rule3", "❌没有权限操作该规则")))
+            .await
+            .map_err(crate::Error::from)?;
+        return Ok(());
+    }
+    match action {
+        Some("del") => {
+            let mut config = (*state.config()).clone();
+            config.rules.retain(|rule| rule.name.as_deref() != Some(name));
+            match state.commit_config(config) {
+                Ok(()) => {
+                    let text = format!("{}`{name}`\n", lang_or!(state, "rule10", "✅已删除规则:"));
+                    msg.edit(parsed_input(state, &text)).await.map_err(crate::Error::from)?;
+                }
+                Err(error) => {
+                    warn!(error = %error, "规则删除保存失败");
+                    let text = format!("{}`{name}`", lang_or!(state, "rule11", "❌删除失败:"));
+                    msg.reply(parsed_input(state, &text))
+                        .await
+                        .map_err(crate::Error::from)?;
+                }
+            }
+            Ok(())
+        }
+        Some("edit") => {
+            let prompt = lang_or!(state, "rule_set_value", "请发送新的URL，发送 /cancel 取消");
+            let Some(value) = listen_for_text(state, msg, &prompt).await else {
+                return Ok(());
+            };
+            let Some(url) = crate::command::impls::parse_url_simple(&value) else {
+                msg.reply(parsed_input(
+                    state,
+                    &lang_or!(state, "rule_invalid_url", "❌无效的 URL"),
+                ))
+                .await
+                .map_err(crate::Error::from)?;
+                return Ok(());
+            };
+            let mut config = (*state.config()).clone();
+            if let Some(rule) = config.rules.iter_mut().find(|rule| rule.name.as_deref() == Some(name)) {
+                rule.url = Some(url);
+            }
+            match state.commit_config(config) {
+                Ok(()) => {
+                    let text = print_rule(state, name, owner, chat_kind_of(msg));
+                    let board = rule_detail_board(&state.language(), name, 1);
+                    msg.edit(parsed_input(state, &text).reply_markup(markup_from_buttons(&board)))
+                        .await
+                        .map_err(crate::Error::from)?;
+                }
+                Err(error) => {
+                    warn!(error = %error, "规则编辑保存失败");
+                    let text = format!("{}{}", lang_or!(state, "rule6", "❌保存失败:"), name);
+                    msg.reply(parsed_input(state, &text))
+                        .await
+                        .map_err(crate::Error::from)?;
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            let text = print_rule(state, name, owner, chat_kind_of(msg));
+            if text.is_empty() {
+                msg.reply(parsed_input(state, &lang_or!(state, "rule8", "❌未找到该规则")))
+                    .await
+                    .map_err(crate::Error::from)?;
+                return Ok(());
+            }
+            let board = rule_detail_board(&state.language(), name, 1);
+            msg.edit(parsed_input(state, &text).reply_markup(markup_from_buttons(&board)))
+                .await
+                .map_err(crate::Error::from)?;
+            Ok(())
+        }
+    }
+}
+
+/// `rule_new_callback`：依次询问名称与 URL，校验后落盘。
+async fn rule_new_callback(
+    state: &Arc<AppState>,
+    msg: &grammers_client::message::Message,
+    sender_id: i64,
+) -> Result<()> {
+    let prompt = lang_or!(state, "rule_new_name_prompt", "请发送规则名称，发送 /cancel 取消");
+    let Some(name) = listen_for_text(state, msg, &prompt).await else {
+        return Ok(());
+    };
+    if crate::query::rule_selector::BUILDIN_RULES.contains(&name.as_str()) {
+        msg.reply(parsed_input(state, &lang_or!(state, "rule15", "❌不能使用内置规则名")))
+            .await
+            .map_err(crate::Error::from)?;
+        return Ok(());
+    }
+    if state
+        .config()
+        .rules
+        .iter()
+        .any(|rule| rule.name.as_deref() == Some(name.as_str()))
+    {
+        msg.reply(parsed_input(
+            state,
+            &lang_or!(state, "rule_name_exists", "❌规则名称已存在"),
+        ))
+        .await
+        .map_err(crate::Error::from)?;
+        return Ok(());
+    }
+    let prompt = lang_or!(state, "rule_new_url_prompt", "请发送规则的URL，发送 /cancel 取消");
+    let Some(value) = listen_for_text(state, msg, &prompt).await else {
+        return Ok(());
+    };
+    let Some(url) = crate::command::impls::parse_url_simple(&value) else {
+        msg.reply(parsed_input(
+            state,
+            &lang_or!(state, "rule_invalid_url", "❌无效的 URL"),
+        ))
+        .await
+        .map_err(crate::Error::from)?;
+        return Ok(());
+    };
+    let mut config = (*state.config()).clone();
+    config.rules.push(Rule {
+        name: Some(name.clone()),
+        url: Some(url),
+        owner: Some(sender_id),
+        ..Rule::default()
+    });
+    match state.commit_config(config) {
+        Ok(()) => {
+            let text = format!("{}{}", lang_or!(state, "rule4", "✅规则已保存:"), name);
+            msg.reply(parsed_input(state, &text))
+                .await
+                .map_err(crate::Error::from)?;
+        }
+        Err(error) => {
+            warn!(error = %error, "规则新建保存失败");
+            let text = format!("{}{}", lang_or!(state, "rule6", "❌保存失败:"), name);
+            msg.reply(parsed_input(state, &text))
+                .await
+                .map_err(crate::Error::from)?;
+        }
+    }
+    Ok(())
 }
 
 /// 执行配置重载。`save=true` 对应原版 `CONFIG.reload(CONFIG_PATH, True)`

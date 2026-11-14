@@ -53,6 +53,15 @@ pub enum CallbackRoute {
     SlaveMultiOk,
     /// 选择确认（`/api/ok`）。
     SelectOk,
+    /// 规则列表翻页（`/api/rule?page=<n>`）。
+    RuleSettingPage { page: i64 },
+    /// 规则项查看 / 编辑 / 删除（`/api/rule?name=<name>&action=<action>`）。
+    RuleSetting {
+        action: Option<String>,
+        name: Option<String>,
+    },
+    /// 新建规则（`/api/rule/new`）。
+    RuleNew,
     /// 配置浏览翻页（`koipy:/api/config/page/<n>`）。
     CfgPage { page: i64 },
     /// 配置浏览进入子项（`koipy:/api/config?c=<index>`）。
@@ -131,6 +140,7 @@ pub fn route_str(raw: &str) -> CallbackRoute {
         Api::HIJACK => return CallbackRoute::Hijack,
         Api::ALIVE => return CallbackRoute::Alive,
         Api::SELECT_OK => return CallbackRoute::SelectOk,
+        Api::RULE_NEW => return CallbackRoute::RuleNew,
         Api::SLAVE_MULTI_OK => return CallbackRoute::SlaveMultiOk,
         Api::CFG_RELOAD => return CallbackRoute::CfgReload,
         Api::CFG_SAVE_AND_RELOAD => return CallbackRoute::CfgSaveAndReload,
@@ -181,8 +191,22 @@ pub fn route_str(raw: &str) -> CallbackRoute {
     if let Some(code) = data.strip_prefix(Api::LANG_SELECT) {
         return CallbackRoute::LangSelect { code: code.to_string() };
     }
+    // 规则设置：分页前缀必须先于内容前缀判断。
+    if let Some(page) = data.strip_prefix(Api::RULE_SETTING_PAGE) {
+        return CallbackRoute::RuleSettingPage {
+            page: page.parse().unwrap_or(1),
+        };
+    }
     if data.starts_with(Api::RULE_SETTING) {
-        return CallbackRoute::Unknown { data: data.to_string() };
+        let parsed = parse_callback(data);
+        let name = parsed
+            .params
+            .get("name")
+            .or_else(|| parsed.params.get("value"))
+            .or_else(|| parsed.params.get("raw"))
+            .cloned();
+        let action = parsed.params.get("action").cloned();
+        return CallbackRoute::RuleSetting { action, name };
     }
 
     // ---- koipy: URI 的 query 形式（gsid / config?c= 等）----
@@ -272,6 +296,29 @@ mod tests {
             route_str("/api/lang?code=zh_CN"),
             CallbackRoute::LangSelect {
                 code: "zh_CN".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn rule_setting_routes() {
+        assert_eq!(route_str("/api/rule/new"), CallbackRoute::RuleNew);
+        assert_eq!(
+            route_str("koipy:/api/rule?page=3"),
+            CallbackRoute::RuleSettingPage { page: 3 }
+        );
+        assert_eq!(
+            route_str("/api/rule?name=foo"),
+            CallbackRoute::RuleSetting {
+                action: None,
+                name: Some("foo".to_string()),
+            }
+        );
+        assert_eq!(
+            route_str("koipy:/api/rule?name=foo&action=del"),
+            CallbackRoute::RuleSetting {
+                action: Some("del".to_string()),
+                name: Some("foo".to_string()),
             }
         );
     }

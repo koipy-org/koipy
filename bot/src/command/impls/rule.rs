@@ -24,8 +24,17 @@ pub fn rule_new(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         if text == lang_text(state, "rule8") {
             text.push_str(&format!("\n{}", lang_text(state, "help_rule")));
         }
-        // 原版此处追加「新建规则」按钮（rule16），按钮属 TG-04。
-        return vec![Action::plain(text)];
+        let names = crate::query::visible_rule_names(&state.config().rules, owner);
+        let board = if names.is_empty() {
+            // 原版列表为空时会 `None.append` 崩溃，这里退化为只有「新建规则」。
+            vec![vec![crate::query::InlineButton::localized(
+                &lang_text(state, "rule16"),
+                crate::query::Api::RULE_NEW,
+            )]]
+        } else {
+            crate::query::rule_command_board(&state.language(), &names)
+        };
+        return vec![Action::keyboard(text, board)];
     }
 
     let maybe_url = args[1].as_str();
@@ -130,7 +139,7 @@ pub fn rule_remove(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
 }
 
 /// `rule.py::print_rule`：规则详情；群聊里隐藏 URL（换成 `rule13`）。
-fn print_rule(state: &AppState, rulename: &str, owner: i64, chat_kind: ChatKind) -> String {
+pub(crate) fn print_rule(state: &AppState, rulename: &str, owner: i64, chat_kind: ChatKind) -> String {
     let config = state.config();
     let Some(rule) = config.rules.iter().find(|r| r.name.as_deref() == Some(rulename)) else {
         return String::new();
@@ -161,7 +170,7 @@ fn format_rule(rule: &Rule) -> String {
 }
 
 /// 管理员视角的 owner（原版 `owner = ID if ID not in admin else ADMIN_CODE`）。
-fn owner_of(state: &AppState, sender_id: i64) -> i64 {
+pub(crate) fn owner_of(state: &AppState, sender_id: i64) -> i64 {
     if is_admin(state, sender_id) {
         ADMIN_CODE
     } else {
