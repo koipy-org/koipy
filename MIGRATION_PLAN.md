@@ -8,10 +8,11 @@
 | --- | --- |
 | 原项目 | `E:\koipy` |
 | Rust 项目 | `E:\Project\koipy-rust` |
-| 审计日期 | 2026-07-21 |
-| 原项目分支 | `dev` |
-| 原项目基线提交 | `65dd63f19734db3420006e893033df4a76a56604` |
-| 原项目运行版本 | `utils/config.py` 中的 `2.0.2-dev` |
+| 审计日期 | 2026-07-21（初版）；**2026-11-12 重锚到 2.1.1** |
+| 原项目分支 | `dev`（初版）；`build`（2.1.1） |
+| 原项目基线提交 | `dbb7160`（2.1.1 正式版，2026-10-21） |
+| 原项目运行版本 | `utils/config.py` 中的 `2.1.1` |
+| 历史基线 | `65dd63f` / `2.0.2-dev`（2026-07-21 初版审计，仅用于对照历史结论） |
 | 包元数据版本 | `pyproject.toml` 中的 `2.0.1` |
 | `version.txt` | `1.12.1`（与运行版本不一致，迁移时必须统一版本来源） |
 | 原项目规模 | Git 跟踪的生产 Python 文件 120 个，约 19,252 行；跟踪测试 3 个，约 257 行 |
@@ -449,21 +450,23 @@ Rust 版不得在关键路径比 Python p95 慢 10% 以上，峰值 RSS 不得�
 
 状态仅允许：`TODO`、`DOING`、`BLOCKED`、`DONE`、`N/A(approved)`。
 
-> **矩阵现状（2026-11-03）**：除 `SEC-02`（TODO，负责人暂缓）外，其余项均为 `DONE`。
+> **矩阵现状（2026-11-12，重锚 2.1.1）**：全部历史项均 `DONE`；`SEC-02` 为 `BLOCKED`
+> （许可证读取需要把原版内嵌私钥搬进 Rust，属负责人拍板项）。本轮新增的 `V211-01` ~
+> `V211-05` 已 `DONE`。
+> **差分基线已统一到 2.1.1**：`tests/oracle/regen_2_1_1.py` 从原版 `dbb7160` 离线导出源码并
+> 重跑全部 oracle；`tests/fixtures/*.json` 现为该提交的基线（2026-11-12 重生成）。
 > `BASE-01` 已于 2026-10-31 收口：`xtask/src/manifest.rs`（gen/verify，离线可重放，带单测）
-> + 仓库根 `manifest.sha256`。注意：工作区代码变动后需 `cargo run -p xtask -- manifest gen`
-> 重新生成（2026-11-03 删除 `utils/tests/perf_bench.rs` 时已同步移除该条目）。
+> + 仓库根 `manifest.sha256`。工作区代码变动后需 `cargo run -p xtask -- manifest gen`。
 > `DONE` 只代表「功能已移植且有差分/契约测试」，**不代表链路已在真机跑通** ——
-> 2026-10-11 ~ 10-12 的实机报障（选择器按钮、进度队列、`ResultCleaner`、Markdown 等）
-> 正是「矩阵全 DONE ≠ 链路能跑」的例证。真机验证状态、已实现但未接线的功能、
-> 以及性能基准结论，统一以 `HANDOFF.md`（第 3/4 节）与 `docs/compat/known-issues.md` 为准。
+> 真机验证状态、已实现但未接线的功能、以及性能基准结论，统一以 `HANDOFF.md`
+> （第 3/4 节）与 `docs/compat/known-issues.md` 为准。
 
 | ID | 功能 | 优先级 | Python 来源 | 最低证据 | 状态 |
 | --- | --- | --- | --- | --- | --- |
 | CFG-01 | 完整 KoiConfig/default/raw/save/reload | P0 | `utils/types/config.py`, `manager.py` | config differential suite | DONE |
 | CFG-02 | YAML path CRUD/schema/Web apply | P0 | `utils/parser.py`, `webapi/config_api.py` | API + property tests | DONE |
 | SEC-01 | age X25519 subscription | P0 | `utils/safe.py`, `collector.py` | official vector + fuzz | DONE |
-| SEC-02 | legacy license read/validate | P0 | `types/license.py` | sanitized known-answer | TODO |
+| SEC-02 | legacy license read/validate | P0 | `types/license.py` | sanitized known-answer | BLOCKED |
 | SUB-01 | fetch/cache/proxy/subinfo/blacklist | P0 | `collector.py`, `cache.py` | mock HTTP contracts | DONE |
 | SUB-02 | all subscription parsers | P0 | `subconvet/parsers.py` | per-protocol corpus/diff | DONE |
 | SUB-03 | builtin/external conversion | P0 | `subconvet/*`, `cleaner.py` | output/URL golden | DONE |
@@ -492,6 +495,11 @@ Rust 版不得在关键路径比 Python p95 慢 10% 以上，峰值 RSS 不得�
 | BASE-02 | Python oracle runner（离线、脱敏） | P0 | 无（新工具） | fixture 可复现 + Rust 差分 | DONE |
 | CFG-03 | reload hooks / apply_patch / safe_copy | P0 | `manager.py` | 单元测试 | DONE |
 | TG-00 | Telegram 库选型 ADR | P0 | 无 | ADR + 真实登录验证 | DONE |
+| V211-01 | miu:// 协议解析 + 白名单 | P0 | `4f65a21`, `parsers.py::_parse_miu_uri` | 36 条 URI 差分 + 协议覆盖断言 | DONE |
+| V211-02 | 规则回调分页 + 配置文档上传重载 | P0 | `rule.py`, `reload.py::reload_from_webapi` | 路由单测 + 键盘单测 | DONE |
+| V211-03 | 回复授权 / 群组回复 bot | P0 | `loader.py`, `grant.py` | `get_reply()` 回填 + `decide` 单测 | DONE |
+| V211-04 | 配置解析定位 + 原子保存 | P0 | `3fc0613`, `manager.py` | `config_parse_error` 3 单测 | DONE |
+| V211-05 | 2.1.1 尾批行为（列宽/IPv6 掩码/订阅代理/CA） | P0 | `080f0b3`/`c522e9d`/`0b00bc8`/`57b7638`/`b2c990c` | draw/backend/collector 差分 + 资源 hash | DONE |
 
 任何 agent 新发现功能必须先新增矩阵项，再实现；不得只在 PR 描述中口头提及。
 

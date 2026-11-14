@@ -71,7 +71,8 @@ koipy --data-dir <path>                   # 默认当前工作目录（logs/、r
 
 ## 当前进度
 
-**矩阵除 SEC-02（许可证，负责人要求暂缓）与 BASE-01（tracked 清单，未开始）外全部 DONE。**
+**矩阵已重锚到原版 2.1.1（`dbb7160`）：除 SEC-02（许可证，`BLOCKED`）外全部 DONE。**
+差分基线由 `tests/oracle/regen_2_1_1.py` 从该提交离线重生成；`BASE-01` 已于 2026-10-31 收口。
 详见 `MIGRATION_PLAN.md` 第 8 节功能矩阵、`HANDOFF.md` 第 3/4 节。
 
 - **质量门**（2026-10-12 实测）：`cargo clippy --workspace --all-targets -- -D warnings` **0 告警**；
@@ -158,12 +159,11 @@ done
 
 ## 未决事项（需负责人拍板）
 
-1. **SEC-02 许可证实现**：负责人明确「先不做，可能会改实现」。
-   过滤器里的 license gate 已做成可插拔桩（当前放行 + 告警），实现定了直接接上。
-2. **BASE-01 tracked 清单 + SHA-256 manifest**：矩阵里唯一未开始的一项。
-3. **实机端到端验证**：真实 Telegram 消息往返、真实 miaospeed 后端、有 ffmpeg 的视频编码
+1. **SEC-02 许可证实现（BLOCKED）**：读取需要把原版内嵌 RSA 私钥搬进 Rust，且生成工具属
+   高风险设计，等负责人定策略；过滤器里的 license gate 仍是可插拔桩（当前放行 + 告警）。
+2. **实机端到端验证**：真实 Telegram 消息往返、真实 miaospeed 后端、有 ffmpeg 的视频编码
    （见 `docs/compat/known-issues.md` 的 GAP-008~010）。
-4. **绘图性能取舍已定**：生产 PNG 保持 `Fast` + RGBA，体积不作为约束（负责人 2026-11-10 拍板）；
+3. **绘图性能取舍已定**：生产 PNG 保持 `Fast` + RGBA，体积不作为约束（负责人 2026-11-10 拍板）；
    `logo_resize` 换降采样算法会改像素，仍需批准 —— 见 `docs/perf/README.md` 第 5、6 节。
-5. **一批「已实现但未接线」的功能**（配置浏览页 / `/subinfo` / 任务 `?output=` / `/re` /
-   `/leave` / `/demo`）—— 见 `HANDOFF.md` 4.3。
+4. **grammers 上游能力缺口**：http 代理（GAP-005/007）、`TG_E` 自定义 emoji 发送侧（GAP-006）
+   需要上游或自定义实现，见 `docs/compat/known-issues.md`。
