@@ -269,18 +269,21 @@ fn normalize_proxy_type_case() {
 #[test]
 fn ip_mask_case() {
     let base = baseline();
-    let ips = ["1.2.3.4", "2001:db8::1", "a.b.c", ""];
+    // 2.1.1 起 ip_mask 只有 (ip_str, mask_level)，IPv6 固定打码末尾 4 组。
+    let ips = [
+        "1.2.3.4",
+        "2001:db8::1",
+        "2001:0db8:0000:0000:0000:0000:0000:0001",
+        "::ffff:1.2.3.4",
+        "fe80::1%eth0",
+        "a.b.c",
+        "",
+        "999.1.1.1",
+    ];
     let mut actual = serde_json::Map::new();
     for ip in ips {
-        for level in [1usize, 2] {
-            for rev in [false, true] {
-                // 键名对齐 Python str(bool)：True / False。
-                let rev_key = if rev { "True" } else { "False" };
-                actual.insert(
-                    format!("{ip}|{level}|{rev_key}"),
-                    Value::String(ip_mask(ip, level, rev)),
-                );
-            }
+        for level in [1usize, 2, 9] {
+            actual.insert(format!("{ip}|{level}"), Value::String(ip_mask(ip, level)));
         }
     }
     assert_case(&base, "ip_mask", Value::Object(actual));

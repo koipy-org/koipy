@@ -3,6 +3,7 @@
 //! `cleaning_geo_multi`（MS-04 依赖，cleaner 全量清洗属 SUB-03）。
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde_json::{Map, Value, json};
 
@@ -21,42 +22,44 @@ pub fn normalize_proxy_type(value: &Value) -> String {
     koipy_core::cleaner::result::normalize_proxy_type(value)
 }
 
-/// 对应 `ResultCleaner.ip_mask`。
-///
-/// 复刻 Python 切片语义：星号段长度取自 `parts[-mask_level:]`（等长打码），
-/// `reverse=True` 时打码开头 `mask_level` 段、保留 `parts[mask_level:]`；
-/// `mask_level` 为 0 或超过段数时按 Python 负索引切片的自然结果处理。
-pub fn ip_mask(ip_str: &str, mask_level: usize, reverse: bool) -> String {
-    let is_v6 = ip_str.contains(':');
-    let parts: Vec<&str> = if is_v6 {
-        ip_str.split(':').collect()
-    } else {
-        ip_str.split('.').collect()
+/// 2.1.1 的 `IPV6_MASKED_GROUPS`：IPv6 固定打码末尾 4 组。
+const IPV6_MASKED_GROUPS: usize = 4;
+
+/// 对应 `ResultCleaner.ip_mask`（2.1.1 起基于 `ipaddress` 实现）。
+pub fn ip_mask(ip_str: &str, mask_level: usize) -> String {
+    let raw = ip_str.split('%').next().unwrap_or("").trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let addr: IpAddr = match raw.parse() {
+        Ok(addr) => addr,
+        Err(_) => return String::new(),
     };
-    let len = parts.len();
-    // Python `parts[-n:]`：n == 0 时等价 `parts[0:]`（全部），n > len 时为全部。
-    let stars_from_tail = |count: usize| -> Vec<String> {
-        let start = if count == 0 { 0 } else { len.saturating_sub(count) };
-        parts[start..].iter().map(|p| "*".repeat(p.len())).collect()
-    };
-    let masked: Vec<String> = if reverse {
-        // ['*'*len(p) for p in parts[-mask_level:]] + parts[mask_level:]
-        let mut m = stars_from_tail(mask_level);
-        let skip = mask_level.min(len);
-        m.extend(parts[skip..].iter().map(|s| s.to_string()));
-        m
-    } else {
-        // parts[:-mask_level] + ['*'*len(p) for p in parts[-mask_level:]]
-        let keep_end = if mask_level == 0 {
-            0
-        } else {
-            len.saturating_sub(mask_level)
-        };
-        let mut m: Vec<String> = parts[..keep_end].iter().map(|s| s.to_string()).collect();
-        m.extend(stars_from_tail(mask_level));
-        m
-    };
-    if is_v6 { masked.join(":") } else { masked.join(".") }
+    match addr {
+        IpAddr::V4(v4) => {
+            let parts: Vec<String> = v4.octets().iter().map(u8::to_string).collect();
+            let keep = parts.len().saturating_sub(mask_level);
+            let mut masked: Vec<String> = parts[..keep].to_vec();
+            masked.extend(vec!["*".to_string(); parts.len() - keep]);
+            masked.join(".")
+        }
+        IpAddr::V6(v6) => {
+            let octets = v6.octets();
+            // Python 的 `ipv4_mapped`：::ffff:a.b.c.d 退回 IPv4 分支。
+            if octets[..10] == [0; 10] && octets[10] == 0xff && octets[11] == 0xff {
+                let mapped = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
+                return ip_mask(&mapped.to_string(), mask_level);
+            }
+            let groups: Vec<String> = octets
+                .chunks(2)
+                .map(|pair| format!("{:02x}{:02x}", pair[0], pair[1]))
+                .collect();
+            let keep = groups.len().saturating_sub(IPV6_MASKED_GROUPS);
+            let mut masked: Vec<String> = groups[..keep].to_vec();
+            masked.extend(vec!["****".to_string(); groups.len() - keep]);
+            masked.join(":")
+        }
+    }
 }
 
 /// 对应 `ResultCleaner.get_stack`。
@@ -181,7 +184,7 @@ pub fn cleaning_geo(res: &[Value], runtime: &SlaveRuntimeOption, keys: &ResultKe
                 append_num(&mut inbound, &k.cluster, cluster as i64);
                 // inbound ip+address
                 let ip = main_stack_field(payload, "ip");
-                append_str(&mut inbound, &k.inbound_ip_range, &ip_mask(&ip, 2, false));
+                append_str(&mut inbound, &k.inbound_ip_range, &ip_mask(&ip, 2));
                 append_str(&mut inbound, &k.inbound_address, &ip);
             } else if mtype == "GEOIP_OUTBOUND" {
                 let mut out_region = main_stack_field(payload, "country_code");
