@@ -45,7 +45,8 @@ pub fn default_candidates(dir: impl AsRef<Path>) -> Vec<PathBuf> {
 pub fn load_file(path: impl AsRef<Path>) -> crate::Result<LoadedConfig> {
     let path = path.as_ref();
     let text = std::fs::read_to_string(path).map_err(|e| crate::Error::io(path, e))?;
-    let config = KoiConfig::from_yaml_str(&text)?;
+    let source = path.display().to_string();
+    let config = KoiConfig::from_yaml_str_named(&text, &source)?;
     Ok(LoadedConfig {
         path: Some(path.to_path_buf()),
         source: ConfigSource::File(path.to_path_buf()),

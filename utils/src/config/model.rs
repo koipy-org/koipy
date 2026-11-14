@@ -182,6 +182,37 @@ cfg_struct! {
 }
 
 impl RuntimeCfg {
+    /// 对应 2.1.1 的 `RuntimeCFG.to_display(masked)`：字段名按声明顺序，None 跳过。
+    pub fn to_display(&self, masked: &[&str]) -> String {
+        let mut lines = Vec::new();
+        let mut add = |name: &str, value: Option<String>| {
+            if let Some(value) = value {
+                let text = if masked.contains(&name) {
+                    "***".to_string()
+                } else {
+                    value
+                };
+                lines.push(format!("\r{name}={text}"));
+            }
+        };
+        add("pingURL", self.pingURL.clone());
+        add("speedFiles", self.speedFiles.as_ref().map(|v| py_str_list(v)));
+        add("speedNodes", self.speedNodes.map(|v| v.to_string()));
+        add("speedThreads", self.speedThreads.map(|v| v.to_string()));
+        add("ipstack", self.ipstack.map(py_bool));
+        add("duration", self.duration.map(|v| v.to_string()));
+        add("entrance", self.entrance.map(py_bool));
+        add("includeFilter", self.includeFilter.clone());
+        add("excludeFilter", self.excludeFilter.clone());
+        add("sort", self.sort.clone());
+        add("output", self.output.clone());
+        add("realtime", self.realtime.map(py_bool));
+        add("disableSubCvt", self.disableSubCvt.map(py_bool));
+        add("protectContent", self.protectContent.map(py_bool));
+        add("enableDNSInject", self.enableDNSInject.map(py_bool));
+        format!("RuntimeCFG({})", lines.join("\n"))
+    }
+
     /// 对应 `RuntimeCFG.null()`：把全部字段置空，供 rule 级局部覆盖使用。
     pub fn null() -> Self {
         Self {
@@ -772,8 +803,15 @@ fn python_type_name(value: &Value) -> &'static str {
 
 impl KoiConfig {
     /// 从 YAML 文本加载。空文档按原版语义「跳过」（返回默认值，不报错）。
+    /// 从 YAML 文本加载（内存来源）。
     pub fn from_yaml_str(text: &str) -> crate::Result<Self> {
-        let raw: Value = serde_yaml::from_str(text)?;
+        Self::from_yaml_str_named(text, "<memory>")
+    }
+
+    /// 从 YAML 文本加载并指定来源；2.1.1 起解析错误带行列号与源码片段。
+    pub fn from_yaml_str_named(text: &str, source: &str) -> crate::Result<Self> {
+        let raw: Value = serde_yaml::from_str(text)
+            .map_err(|err| crate::Error::ConfigParse(yaml_parse_error(&err, source, text)))?;
         Self::from_raw_value(raw)
     }
 
@@ -973,16 +1011,115 @@ impl KoiConfig {
         copy
     }
 
-    /// 保存到文件，已存在时先备份为 `<path>.backup`（对应 `ConfigManager.save`）。
+    /// 同目录临时文件 + fsync + 原子 rename；失败不截断原配置（P0 §2.1）。
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> crate::Result<()> {
+        use std::io::Write as _;
+
         let path = path.as_ref();
-        if path.exists() {
-            let backup = format!("{}.backup", path.display());
-            std::fs::copy(path, &backup).map_err(|e| crate::Error::io(&backup, e))?;
-        }
         let text = self.to_yaml_string()?;
-        std::fs::write(path, text).map_err(|e| crate::Error::io(path, e))
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config.yaml".to_string());
+        let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
+
+        let result = (|| -> crate::Result<()> {
+            let mut file = std::fs::File::create(&tmp).map_err(|e| crate::Error::io(&tmp, e))?;
+            file.write_all(text.as_bytes()).map_err(|e| crate::Error::io(&tmp, e))?;
+            file.flush().map_err(|e| crate::Error::io(&tmp, e))?;
+            file.sync_all().map_err(|e| crate::Error::io(&tmp, e))?;
+            drop(file);
+            if path.exists() {
+                let backup = format!("{}.backup", path.display());
+                std::fs::copy(path, &backup).map_err(|e| crate::Error::io(&backup, e))?;
+            }
+            std::fs::rename(&tmp, path).map_err(|e| crate::Error::io(path, e))
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
+}
+
+/// Python `str(bool)`。
+fn py_bool(value: bool) -> String {
+    if value { "True" } else { "False" }.to_string()
+}
+
+/// Python `str(list[str])`。
+fn py_str_list(values: &[String]) -> String {
+    let items: Vec<String> = values.iter().map(|v| py_repr_str(v)).collect();
+    format!("[{}]", items.join(", "))
+}
+
+/// Python `repr(str)` 的常用子集。
+fn py_repr_str(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\");
+    if escaped.contains('\'') && !escaped.contains('"') {
+        format!("\"{}\"", escaped.replace('"', "\\\""))
+    } else {
+        format!("'{}'", escaped.replace('\'', "\\'"))
+    }
+}
+
+/// 对应 2.1.1 的 `ConfigManager._raise_yaml_error`。
+fn yaml_parse_error(err: &serde_yaml::Error, source: &str, content: &str) -> crate::error::ConfigParseError {
+    let full = err.to_string();
+    let message = full.split(" at line ").next().unwrap_or(&full).to_string();
+    let (line, column, snippet) = match err.location() {
+        Some(loc) => {
+            let line = loc.line();
+            let column = loc.column();
+            (
+                Some(line),
+                Some(column),
+                Some(yaml_snippet(
+                    content,
+                    line.saturating_sub(1),
+                    column.saturating_sub(1),
+                    1,
+                )),
+            )
+        }
+        None => (None, None, None),
+    };
+    crate::error::ConfigParseError {
+        message,
+        source: source.to_string(),
+        line,
+        column,
+        snippet,
+    }
+}
+
+/// 对应 2.1.1 的 `ConfigManager._yaml_snippet`。
+fn yaml_snippet(content: &str, line: usize, column: usize, radius: usize) -> String {
+    let mut lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        lines.push("");
+    }
+    let line_index = line.min(lines.len() - 1);
+    let start = line_index.saturating_sub(radius);
+    let end = (line_index + radius + 1).min(lines.len());
+    let width = end.to_string().len();
+    let mut out = Vec::new();
+    for (index, content_line) in lines.iter().enumerate().take(end).skip(start) {
+        let marker = if index == line_index { ">" } else { " " };
+        out.push(format!(
+            "{marker} {:>width$} | {content_line}",
+            index + 1,
+            width = width
+        ));
+        if index == line_index {
+            out.push(format!("  {} | {}^", " ".repeat(width), " ".repeat(column)));
+        }
+    }
+    out.join("\n")
 }
 
 /// 把 `slaves` 里的解析结果序列化成导出用的值。

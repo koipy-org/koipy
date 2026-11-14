@@ -12,6 +12,9 @@ pub enum Error {
     #[error("配置路径错误: {0}")]
     ConfigPath(String),
 
+    #[error(transparent)]
+    ConfigParse(#[from] ConfigParseError),
+
     #[error("YAML 解析失败: {0}")]
     Yaml(#[from] serde_yaml::Error),
 
@@ -43,6 +46,35 @@ pub enum Error {
     #[error("不支持的输入: {0}")]
     Unsupported(String),
 }
+
+/// 对应 2.1.1 的 `ConfigParseError`：带行列号与源码片段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigParseError {
+    pub message: String,
+    pub source: String,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub snippet: Option<String>,
+}
+
+impl std::fmt::Display for ConfigParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut location = self.source.clone();
+        if let Some(line) = self.line {
+            location.push_str(&format!(": 第 {line} 行"));
+            if let Some(column) = self.column {
+                location.push_str(&format!("，第 {column} 列"));
+            }
+        }
+        write!(f, "配置文件解析失败 ({location}): {}", self.message)?;
+        if let Some(snippet) = &self.snippet {
+            write!(f, "\n\n{snippet}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ConfigParseError {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
