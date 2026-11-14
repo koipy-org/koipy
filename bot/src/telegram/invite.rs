@@ -46,20 +46,30 @@ pub enum InviteDelivery {
     Reply(&'static str),
 }
 
-/// 对应 `Rule.invite_print`：四行规则摘要。
+/// 2.1.1 的 `RUNTIME_URL_FIELDS`：邀请展示里需要脱敏的 runtime 字段。
+const RUNTIME_URL_FIELDS: &[&str] = &["pingURL", "speedFiles"];
+
+/// 对应 `Rule.invite_print`：四行规则摘要，runtime 里的 URL 字段用 `***` 遮蔽。
 pub fn invite_rule_print(rule: &Rule) -> String {
     let runtime = match &rule.runtime {
-        Some(value) => serde_yaml::from_value::<RuntimeCfg>(value.clone())
-            .map(|rt| serde_yaml::to_string(&rt).unwrap_or_default().trim().to_string())
-            .unwrap_or_else(|_| serde_yaml::to_string(value).unwrap_or_default().trim().to_string()),
-        None => String::new(),
+        Some(value) => serde_yaml::from_value::<RuntimeCfg>(value.clone()).map_or_else(
+            |_| serde_yaml::to_string(value).unwrap_or_default().trim().to_string(),
+            |rt| rt.to_display(RUNTIME_URL_FIELDS),
+        ),
+        None => "None".to_string(),
     };
     format!(
-        "Rule.name: `{}`\nRule.script: `{:?}`\nRule.slaveid: `{:?}`\nRule.runtime: `{runtime}`\n",
-        rule.name.clone().unwrap_or_default(),
-        rule.script,
-        rule.slaveid,
+        "Rule.name: `{}`\nRule.script: `{}`\nRule.slaveid: `{}`\nRule.runtime: `{runtime}`\n",
+        rule.name.clone().unwrap_or_else(|| "None".to_string()),
+        py_list(&rule.script),
+        py_list(&rule.slaveid),
     )
+}
+
+/// 对应 Python `str(list[str])`。
+fn py_list(values: &[String]) -> String {
+    let items: Vec<String> = values.iter().map(|v| format!("'{v}'")).collect();
+    format!("[{}]", items.join(", "))
 }
 
 /// 对应 `task.py::process_rule` 里与邀请相关的那部分：
@@ -591,5 +601,46 @@ mod tests {
             InvitePayload::Urls(urls) => assert_eq!(urls, vec!["https://a.b/sub".to_string()]),
             other => panic!("应为 Urls，实际 {other:?}"),
         }
+    }
+
+    /// 2.1.1：邀请规则展示必须遮蔽 pingURL / speedFiles。
+    #[test]
+    fn invite_rule_print_masks_runtime_urls() {
+        let runtime: serde_yaml::Value = serde_yaml::from_str(
+            "pingURL: https://secret.example/generate_204\nspeedFiles: [https://secret.example/10mb]\nduration: 10\n",
+        )
+        .unwrap();
+        let rule = Rule {
+            name: Some("myrule".to_string()),
+            script: vec!["netflix".to_string()],
+            slaveid: vec!["s1".to_string()],
+            runtime: Some(runtime),
+            ..Rule::default()
+        };
+        let text = invite_rule_print(&rule);
+        assert!(text.starts_with("Rule.name: `myrule`\n"), "{text}");
+        assert!(text.contains("Rule.script: `['netflix']`"), "{text}");
+        assert!(text.contains("Rule.slaveid: `['s1']`"), "{text}");
+        assert!(text.contains("RuntimeCFG("), "{text}");
+        assert!(text.contains("\rpingURL=***"), "{text}");
+        assert!(text.contains("\rspeedFiles=***"), "{text}");
+        assert!(text.contains("\rduration=10"), "{text}");
+        assert!(!text.contains("secret.example"), "URL 泄漏: {text}");
+    }
+
+    /// runtime 缺省时按 Python `str(None)` 输出。
+    #[test]
+    fn invite_rule_print_none_runtime() {
+        let rule = Rule {
+            name: Some("r".to_string()),
+            ..Rule::default()
+        };
+        assert!(invite_rule_print(&rule).contains("Rule.runtime: `None`"));
+    }
+
+    /// `null()` 的展示不应带任何字段。
+    #[test]
+    fn runtime_display_skips_none_fields() {
+        assert_eq!(RuntimeCfg::null().to_display(RUNTIME_URL_FIELDS), "RuntimeCFG()");
     }
 }
