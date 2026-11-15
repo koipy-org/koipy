@@ -1,6 +1,13 @@
 //! `ClashCleaner`，对应 Python `utils/cleaner.py` 的同名类。
 
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde_json::{Map as JsonMap, Value as JsonValue};
 use serde_yaml::{Mapping, Value};
+
+/// 对应 `PASS_INFO_PATTERN`：ninja 订阅用注释下发 pass 层参数。
+const PASS_INFO_PATTERN: &str = r"(?m)^[ \t]*#!PASS-INFO[ \t]+\S+[ \t]*$";
 
 /// 对应 `SUPPORT_PROXY_TYPE`（mihomo 支持的节点类型白名单）。
 pub const SUPPORT_PROXY_TYPE: &[&str] = &[
@@ -28,9 +35,15 @@ pub const SUPPORT_PROXY_TYPE: &[&str] = &[
     "shadowquic",
     "x365",
     "miu",
+    "ninja",
 ];
 
 const MAX_NODE_NAME_LEN: usize = 128;
+
+fn pass_info_regex() -> Option<&'static Regex> {
+    static PATTERN: OnceLock<Option<Regex>> = OnceLock::new();
+    PATTERN.get_or_init(|| Regex::new(PASS_INFO_PATTERN).ok()).as_ref()
+}
 
 /// yaml 配置清洗。
 #[derive(Debug)]
@@ -38,6 +51,8 @@ pub struct ClashCleaner {
     pub yaml: Value,
     pub unsupport_type: Vec<String>,
     pub ignore_unsupport_proxy_type: bool,
+    /// 对应 `pass_info`：订阅原文里第一条 pass-info 注释。
+    pub pass_info: Option<String>,
 }
 
 impl ClashCleaner {
@@ -47,6 +62,7 @@ impl ClashCleaner {
             yaml: Value::Mapping(Mapping::new()),
             unsupport_type: Vec::new(),
             ignore_unsupport_proxy_type: true,
+            pass_info: None,
         };
         if strict_mode {
             cleaner.ignore_unsupport_proxy_type = false;
@@ -68,24 +84,61 @@ impl ClashCleaner {
         config.replace('\t', "  ")
     }
 
+    /// 对应 `read_raw_text` 的 str 分支：路径读文件，其余原样返回。
+    pub fn read_raw_text(data: &str) -> String {
+        let raw = if super::is_valid_path(data) {
+            std::fs::read_to_string(data).unwrap_or_default()
+        } else {
+            data.to_string()
+        };
+        Self::strip_bom(&raw)
+    }
+
+    /// 对应 `read_raw_text` 的 bytes 分支：`utf-8-sig` + `errors=replace`。
+    pub fn read_raw_bytes(data: &[u8]) -> String {
+        Self::strip_bom(&String::from_utf8_lossy(data))
+    }
+
+    fn strip_bom(text: &str) -> String {
+        text.strip_prefix('\u{FEFF}').unwrap_or(text).to_string()
+    }
+
+    /// 对应 `extract_pass_info`：返回第一条 ninja pass-info 注释行。
+    pub fn extract_pass_info(text: &str) -> Option<String> {
+        pass_info_regex()?.find(text).map(|m| m.as_str().trim().to_string())
+    }
+
+    /// 对应 `extras`：收集按协议划分的附加参数。
+    pub fn extras(&self) -> JsonMap<String, JsonValue> {
+        let mut extra = JsonMap::new();
+        if let Some(pass_info) = &self.pass_info {
+            let mut ninja = JsonMap::new();
+            ninja.insert("passInfo".to_string(), JsonValue::String(pass_info.clone()));
+            extra.insert("ninja".to_string(), JsonValue::Object(ninja));
+        }
+        extra
+    }
+
     /// 对应 `load`。
     pub fn load(&mut self, data: &str) {
+        let raw = Self::read_raw_text(data);
+        self.pass_info = Self::extract_pass_info(&raw);
         let is_path = super::is_valid_path(data);
 
         let parsed: Option<Value> = if is_path {
             match std::fs::read_to_string(data) {
-                Ok(text) => serde_yaml::from_str(&text).ok(),
+                Ok(text) => serde_yaml::from_str(&Self::strip_bom(&text)).ok(),
                 Err(error) => {
                     tracing::error!("{error}");
                     None
                 }
             }
         } else {
-            match serde_yaml::from_str(data) {
+            match serde_yaml::from_str(&raw) {
                 Ok(value) => Some(value),
                 Err(_) => {
                     // 对应 yaml.MarkedYAMLError 的重试路径：把 \t 换成两个空格再试。
-                    match serde_yaml::from_str(&Self::notag(data)) {
+                    match serde_yaml::from_str(&Self::notag(&raw)) {
                         Ok(value) => Some(value),
                         Err(error) => {
                             tracing::error!("{error}");
@@ -427,5 +480,51 @@ mod tests {
     fn scalar_root_becomes_empty() {
         let cleaner = ClashCleaner::new(Some("just a string"), false);
         assert!(cleaner.yaml.as_mapping().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pass_info_takes_first_matching_comment() {
+        let raw = "# other\n  \t#!PASS-INFO first\n#!PASS-INFO second\nproxies: []\n";
+        let cleaner = ClashCleaner::new(Some(raw), false);
+        assert_eq!(cleaner.pass_info.as_deref(), Some("#!PASS-INFO first"));
+        assert_eq!(
+            cleaner.extras()["ninja"]["passInfo"],
+            JsonValue::String("#!PASS-INFO first".into())
+        );
+    }
+
+    #[test]
+    fn pass_info_rejects_malformed_lines() {
+        for raw in [
+            "#!PASS-INFO\n",
+            "#!PASS-INFO a b\n",
+            "proxies: [] #!PASS-INFO x\n",
+            "#!PASS-INFO a\r\n",
+        ] {
+            assert_eq!(ClashCleaner::extract_pass_info(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn extras_empty_without_pass_info() {
+        let cleaner = ClashCleaner::new(Some("proxies: []\n"), false);
+        assert!(cleaner.extras().is_empty());
+    }
+
+    #[test]
+    fn raw_bytes_strip_bom_and_replace_invalid_utf8() {
+        assert_eq!(
+            ClashCleaner::read_raw_bytes(b"\xef\xbb\xbf#!PASS-INFO bom\n"),
+            "#!PASS-INFO bom\n"
+        );
+        assert_eq!(
+            ClashCleaner::read_raw_bytes(b"#!PASS-INFO \xff"),
+            "#!PASS-INFO \u{fffd}"
+        );
+    }
+
+    #[test]
+    fn ninja_is_whitelisted() {
+        assert!(SUPPORT_PROXY_TYPE.contains(&"ninja"));
     }
 }

@@ -25,7 +25,8 @@ pub use transport::{
     is_local_address,
 };
 pub use types::{
-    MatrixResponse, MiaoSpeedSchemeData, MihomoDnsInjector, ProxyInfo, Script, ScriptType, SlaveEntrySlot,
-    SlaveRequest, SlaveRequestBasics, SlaveRequestConfigs, SlaveRequestMatrixEntry, SlaveRequestMatrixType,
-    SlaveRequestNode, SlaveRequestOptions, SlaveResponse, SlaveTask, SslType, VendorType, VersionPatch,
+    EXTRA_MIN_API_VERSION, MatrixResponse, MiaoSpeedSchemeData, MihomoDnsInjector, ProxyInfo, Script, ScriptType,
+    SlaveEntrySlot, SlaveRequest, SlaveRequestBasics, SlaveRequestConfigs, SlaveRequestMatrixEntry,
+    SlaveRequestMatrixType, SlaveRequestNode, SlaveRequestOptions, SlaveResponse, SlaveTask, SslType, VendorType,
+    VersionPatch, canonical_extra,
 };

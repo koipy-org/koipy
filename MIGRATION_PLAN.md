@@ -455,6 +455,13 @@ Rust 版不得在关键路径比 Python p95 慢 10% 以上，峰值 RSS 不得�
 > `V211-05` 已 `DONE`。
 > **差分基线已统一到 2.1.1**：`tests/oracle/regen_2_1_1.py` 从原版 `dbb7160` 离线导出源码并
 > 重跑全部 oracle；`tests/fixtures/*.json` 现为该提交的基线（2026-11-12 重生成）。
+> **API v4 例外**：`miaospeed_frames_baseline.json` 与 `miaospeed_extra_baseline.json`
+> 由 `tests/oracle/regen_api_v4.py` 单独重锚到原版 `1c75462`（2026-11-15），因为该提交
+> 改变了请求帧的字段集合；其余基线仍锚在 `dbb7160`。
+> **注释保留例外**：`subconvet_parsers_baseline.json` 与
+> `tests/fixtures/subscription_docs.json` 由 `regen_2_1_1.py --commit 61caf27
+> --only subconvet_parsers` 单独重锚到原版 `61caf27`（2026-11-15），因为该提交
+> 改变了订阅转换输出（前置 `#!` 注释）。
 > `BASE-01` 已于 2026-10-31 收口：`xtask/src/manifest.rs`（gen/verify，离线可重放，带单测）
 > + 仓库根 `manifest.sha256`。工作区代码变动后需 `cargo run -p xtask -- manifest gen`。
 > `DONE` 只代表「功能已移植且有差分/契约测试」，**不代表链路已在真机跑通** ——
@@ -500,6 +507,8 @@ Rust 版不得在关键路径比 Python p95 慢 10% 以上，峰值 RSS 不得�
 | V211-03 | 回复授权 / 群组回复 bot | P0 | `loader.py`, `grant.py` | `get_reply()` 回填 + `decide` 单测 | DONE |
 | V211-04 | 配置解析定位 + 原子保存 | P0 | `3fc0613`, `manager.py` | `config_parse_error` 3 单测 | DONE |
 | V211-05 | 2.1.1 尾批行为（列宽/IPv6 掩码/订阅代理/CA） | P0 | `080f0b3`/`c522e9d`/`0b00bc8`/`57b7638`/`b2c990c` | draw/backend/collector 差分 + 资源 hash | DONE |
+| V300-01 | API v4 protocol extras（ninja / pass-info / Extra 载荷） | P0 | `1c75462`, `cleaner.py`/`types/miaospeed.py`/`types/task.py`/`request.py`/`submit.py` | `miaospeed_extra_differential` 5 组差分 + cleaner/request/submit 单测 | DONE |
+| V300-02 | 订阅转换保留 `#!` 注释 | P0 | `61caf27`, `subconvet/{converter,parsers,producers}.py` | `subconvet_differential` 6 组差分（含转换输出逐字节） | DONE |
 
 任何 agent 新发现功能必须先新增矩阵项，再实现；不得只在 PR 描述中口头提及。
 

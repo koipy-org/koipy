@@ -284,14 +284,17 @@ pub fn cleaner_from_raw(raw: &str) -> koipy_core::cleaner::clash::ClashCleaner {
         return cleaner;
     }
 
+    // 转换输出对结构化文档会前置 #! 注释；行路径仍不带，回填保证 pass-info 不丢。
+    let pass_info = cleaner.pass_info.clone();
     // 不是 Clash 配置：按节点行/整包订阅解析后再清洗。
     if let Ok(text) = koipy_core::subconvet::convert(raw, "clashmeta", false)
         && !text.trim().is_empty()
     {
-        let mut cleaner = ClashCleaner::new(None, false);
-        cleaner.load(&text);
-        cleaner.check();
-        return cleaner;
+        let mut converted = ClashCleaner::new(None, false);
+        converted.load(&text);
+        converted.check();
+        converted.pass_info = pass_info;
+        return converted;
     }
     cleaner
 }

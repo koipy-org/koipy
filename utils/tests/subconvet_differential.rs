@@ -1,7 +1,7 @@
 //! 订阅解析的 Python/Rust 差分测试。
 //!
 //! 基线由 `tests/oracle/subconvet_parsers_oracle.py` 生成，
-//! 覆盖 34 条单行 URI 与 6 份完整订阅文档。
+//! 覆盖 34 条单行 URI 与 9 份完整订阅文档（含 `#!` 注释保留用例）。
 #![allow(clippy::panic)]
 
 use koipy_core::config::to_canonical_json;
@@ -88,6 +88,10 @@ fn rust_docs_result() -> Value {
                     Value::Sequence(document.proxies.iter().map(proxy_value).collect()),
                 );
                 entry.insert(Value::String("metadata".to_string()), Value::Mapping(document.metadata));
+                entry.insert(
+                    Value::String("comments".to_string()),
+                    Value::Sequence(document.comments.iter().map(|c| Value::String(c.clone())).collect()),
+                );
             }
             Err(error) => {
                 entry.insert(Value::String("ok".to_string()), Value::Bool(false));
@@ -148,6 +152,55 @@ fn document_parsing_matches_python() {
     let expected = baseline_field("docs");
     let actual = canonical(&rust_docs_result());
     assert_eq!(actual, expected, "整份订阅文档的解析结果与 Python 基线不一致");
+}
+
+/// 转换输出（含 `#!` 注释前置）逐字节比对 Python。
+#[test]
+fn converted_output_matches_python() {
+    let docs: serde_json::Value = serde_json::from_str(DOCS).unwrap_or_else(|e| panic!("{e}"));
+    let mut out = Vec::new();
+    for doc in docs.as_array().unwrap_or(&Vec::new()) {
+        let name = doc["name"].as_str().unwrap_or_default();
+        let text = doc["text"].as_str().unwrap_or_default();
+        let strict = doc["strict"].as_bool().unwrap_or(false);
+        let produced = koipy_core::subconvet::convert(text, "ClashMeta", strict).unwrap_or_default();
+        let mut entry = Mapping::new();
+        entry.insert(Value::String("name".to_string()), Value::String(name.to_string()));
+        entry.insert(Value::String("text".to_string()), Value::String(produced));
+        out.push(Value::Mapping(entry));
+    }
+    assert_eq!(
+        canonical(&Value::Sequence(out)),
+        baseline_field("converted"),
+        "转换输出与 Python 基线不一致"
+    );
+}
+
+/// 原版只在结构化文档路径收集注释；纯 URI 行路径不收集。
+#[test]
+fn comments_only_from_structured_documents() {
+    let docs: serde_json::Value = serde_json::from_str(DOCS).unwrap_or_else(|e| panic!("{e}"));
+    let by_name = |name: &str| -> String {
+        docs.as_array()
+            .unwrap_or(&Vec::new())
+            .iter()
+            .find(|d| d["name"].as_str() == Some(name))
+            .and_then(|d| d["text"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let parser = SubscriptionParser::new(false);
+    let structured = parser
+        .parse_document(&by_name("clash-json-passinfo"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        structured.comments,
+        vec!["#!PASS-INFO second-token".to_string(), "#!NINJA-FLAG abc".to_string()]
+    );
+    let line_based = parser
+        .parse_document(&by_name("multiline-passinfo"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(line_based.comments.is_empty());
 }
 
 #[test]

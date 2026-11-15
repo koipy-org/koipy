@@ -183,24 +183,38 @@ fn normalize_proxies(proxies: &[Mapping]) -> Vec<Mapping> {
     proxies.iter().map(producer_normalize_proxy).collect()
 }
 
+/// 对应 `"\n".join(str(line) for line in comments)`。
+fn comment_lines(value: &Value) -> Vec<String> {
+    match value {
+        Value::Sequence(seq) => seq.iter().map(py_str).collect(),
+        Value::String(s) => s.chars().map(|c| c.to_string()).collect(),
+        Value::Mapping(map) => map.keys().map(py_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// 对应 `ClashMetaProducer.produce`。
 pub fn produce_clashmeta(proxies: &[Mapping], metadata: Option<&Mapping>) -> String {
-    let payload = match metadata {
-        Some(meta) => meta.clone(),
-        None => Mapping::new(),
-    };
-    let mut payload = payload;
+    let mut payload = metadata.cloned().unwrap_or_default();
+    let comments = payload.remove(Value::String("_comments".to_string()));
     payload.insert(
         Value::String("proxies".to_string()),
         Value::Sequence(normalize_proxies(proxies).into_iter().map(Value::Mapping).collect()),
     );
-    dump(
+    let text = dump(
         &Value::Mapping(payload),
         YamlDumpOptions {
             allow_unicode: true,
             sort_keys: false,
         },
-    )
+    );
+    let lines = comments.map(|v| comment_lines(&v)).unwrap_or_default();
+    if lines.is_empty() {
+        text
+    } else {
+        // 只有写在文档正文之前，YAML 注释才不会被后续解析吞掉。
+        format!("{}\n{}", lines.join("\n"), text)
+    }
 }
 
 /// 把 `serde_yaml::Value` 转成 `serde_json::Value`（用于 JSON 产出与差分）。

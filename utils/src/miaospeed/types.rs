@@ -730,6 +730,40 @@ impl SlaveRequestNode {
     }
 }
 
+/// 对应 `EXTRA_MIN_API_VERSION`：能承载协议附加参数的最低 API 版本。
+pub const EXTRA_MIN_API_VERSION: i64 = 4;
+
+/// 对应 `canonical_extra`：递归排序映射键，让签名 JSON 对齐 Go 编码器。
+pub fn canonical_extra(extra: &Value) -> Value {
+    match extra {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = Map::new();
+            for key in keys {
+                if let Some(value) = map.get(key) {
+                    sorted.insert(key.clone(), canonical_extra(value));
+                }
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_extra).collect()),
+        other => other.clone(),
+    }
+}
+
+/// 对应 Python `if not extra` 的真假判定。
+fn extra_is_empty(extra: &Value) -> bool {
+    match extra {
+        Value::Null => true,
+        Value::Bool(v) => !v,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f == 0.0),
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(m) => m.is_empty(),
+    }
+}
+
 /// 对应 `SlaveRequest`：miaospeed 的任务请求帧。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlaveRequest {
@@ -738,6 +772,8 @@ pub struct SlaveRequest {
     pub Configs: SlaveRequestConfigs,
     pub Vendor: VendorType,
     pub Nodes: Vec<SlaveRequestNode>,
+    /// 对应 `Extra`：字段顺序与 Go 结构体一致，位于 Nodes 之后。
+    pub Extra: Value,
     pub RandomSequence: String,
     pub Challenge: String,
 }
@@ -750,6 +786,7 @@ impl Default for SlaveRequest {
             Configs: SlaveRequestConfigs::default(),
             Vendor: VendorType::Clash,
             Nodes: Vec::new(),
+            Extra: Value::Object(Map::new()),
             RandomSequence: String::new(),
             Challenge: String::new(),
         }
@@ -757,6 +794,22 @@ impl Default for SlaveRequest {
 }
 
 impl SlaveRequest {
+    /// 对应 `apply_extra`：附加协议参数并把 API 版本抬到能承载它的等级。
+    pub fn apply_extra(&mut self, extra: Option<&Value>) {
+        let Some(extra) = extra.filter(|v| !extra_is_empty(v)) else {
+            self.Extra = Value::Object(Map::new());
+            return;
+        };
+        let version = self.Configs.ApiVersion;
+        if version < 3 {
+            // 旧后端只认旧签名布局，不能带 Extra。
+            self.Extra = Value::Object(Map::new());
+            return;
+        }
+        self.Extra = canonical_extra(extra);
+        self.Configs.ApiVersion = version.max(EXTRA_MIN_API_VERSION);
+    }
+
     pub fn from_obj(value: &Value) -> Self {
         let mut r = Self::default();
         let Some(obj) = obj_of(value) else {
@@ -788,6 +841,9 @@ impl SlaveRequest {
         {
             r.Configs = SlaveRequestConfigs::from_obj(raw);
         }
+        if let Some(raw) = obj.get("Extra") {
+            r.Extra = raw.clone();
+        }
         if let Some(v) = wire_str(obj, "RandomSequence") {
             r.RandomSequence = v;
         }
@@ -797,21 +853,37 @@ impl SlaveRequest {
         r
     }
 
+    /// 对应 `default=lambda o: o.__dict__` 的嵌套序列化：Extra 始终输出。
     pub fn to_wire_value(&self) -> Value {
-        json!({
-            "Basics": self.Basics.to_wire_value(),
-            "Options": self.Options.to_wire_value(),
-            "Configs": self.Configs.to_wire_value(),
-            "Vendor": self.Vendor.as_str(),
-            "Nodes": self.Nodes.iter().map(|n| n.to_wire_value()).collect::<Vec<_>>(),
-            "RandomSequence": self.RandomSequence,
-            "Challenge": self.Challenge,
-        })
+        self.wire_value(true)
+    }
+
+    /// 对应 `payload_dict`：低于 v4 时裁掉 Extra。
+    pub fn payload_wire_value(&self) -> Value {
+        self.wire_value(self.Configs.ApiVersion >= EXTRA_MIN_API_VERSION)
+    }
+
+    fn wire_value(&self, include_extra: bool) -> Value {
+        let mut obj = Map::new();
+        obj.insert("Basics".to_string(), self.Basics.to_wire_value());
+        obj.insert("Options".to_string(), self.Options.to_wire_value());
+        obj.insert("Configs".to_string(), self.Configs.to_wire_value());
+        obj.insert("Vendor".to_string(), Value::String(self.Vendor.as_str().to_string()));
+        obj.insert(
+            "Nodes".to_string(),
+            Value::Array(self.Nodes.iter().map(|n| n.to_wire_value()).collect()),
+        );
+        if include_extra {
+            obj.insert("Extra".to_string(), self.Extra.clone());
+        }
+        obj.insert("RandomSequence".to_string(), Value::String(self.RandomSequence.clone()));
+        obj.insert("Challenge".to_string(), Value::String(self.Challenge.clone()));
+        Value::Object(obj)
     }
 
     /// 对应 `SlaveRequest.to_json`：紧凑 JSON + Go 风格的 `<`/`>`/`&` 转义。
     pub fn to_json(&self) -> String {
-        let s = serde_json::to_string(&self.to_wire_value()).unwrap_or_default();
+        let s = serde_json::to_string(&self.payload_wire_value()).unwrap_or_default();
         s.replace('<', "\\u003c")
             .replace('>', "\\u003e")
             .replace('&', "\\u0026")

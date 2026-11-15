@@ -1,5 +1,7 @@
 //! 对应 Python `bot/miaospeed/request.py`：请求归一化、矩阵构造与签名。
 
+use serde_json::{Map, Value};
+
 use koipy_core::config::model::{MiaoSpeedSlave, RuntimeCfg};
 use koipy_core::miaospeed::{
     Script as MiaoSpeedScript, ScriptType, SlaveRequest, SlaveRequestBasics, SlaveRequestConfigs,
@@ -161,9 +163,10 @@ impl MiaoSpeedRequestFactory {
                 Filter: String::new(),
                 Matrices: build_request_matrix(Some(&task_request.items)),
             },
-            Configs: source_config.clone(),
+            Configs: source_config,
             Vendor: VendorType::Clash,
             Nodes: Vec::new(),
+            Extra: Value::Object(Map::new()),
             RandomSequence: String::new(),
             Challenge: String::new(),
         };
@@ -176,7 +179,10 @@ impl MiaoSpeedRequestFactory {
                 Payload: node_to_payload(node),
             })
             .collect();
+        protocol_request.apply_extra(Some(&Value::Object(task_request.extra.clone())));
         append_scripts(&mut protocol_request, &task_request.items);
+        // 原版 BuiltRequest.config 与 request.Configs 是同一对象，apply_extra 的版本提升要同步。
+        let config = protocol_request.Configs.clone();
         Ok(BuiltRequest {
             spec: BackendRunSpec {
                 slave: normalized_slave,
@@ -187,7 +193,7 @@ impl MiaoSpeedRequestFactory {
                     total: backend_total.max(1),
                 },
             },
-            config: source_config,
+            config,
         })
     }
 }

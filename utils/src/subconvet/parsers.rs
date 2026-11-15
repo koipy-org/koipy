@@ -44,6 +44,8 @@ pub type Result<T> = std::result::Result<T, ParseError>;
 pub struct SubscriptionDocument {
     pub proxies: Vec<Proxy>,
     pub metadata: Mapping,
+    /// 对应 `comments`：订阅里的 `#!` 注释行，转换时前置回输出。
+    pub comments: Vec<String>,
 }
 
 // ---------------------------------------------------------------- 平台无关小工具
@@ -1305,6 +1307,53 @@ fn extract_structured_proxies(data: &Value) -> Vec<Proxy> {
     }
 }
 
+/// 对应 `str.splitlines()`：按 Python 的换行边界切分，末尾不产生空行。
+fn python_splitlines(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        let is_break = matches!(
+            ch,
+            '\n' | '\r'
+                | '\u{000B}'
+                | '\u{000C}'
+                | '\u{001C}'
+                | '\u{001D}'
+                | '\u{001E}'
+                | '\u{0085}'
+                | '\u{2028}'
+                | '\u{2029}'
+        );
+        if !is_break {
+            continue;
+        }
+        lines.push(&text[start..index]);
+        if ch == '\r'
+            && let Some(&(next_index, '\n')) = chars.peek()
+        {
+            chars.next();
+            start = next_index + 1;
+            continue;
+        }
+        start = index + ch.len_utf8();
+    }
+    if start < text.len() {
+        lines.push(&text[start..]);
+    }
+    lines
+}
+
+/// 对应 `_extract_comments`：收集以 `#!` 开头的注释行。
+fn extract_comments(text: &str) -> Vec<String> {
+    python_splitlines(text)
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| line.starts_with("#!"))
+        .map(str::to_string)
+        .collect()
+}
+
 /// 对应 `_parse_structured_document`。
 fn parse_structured_document(text: &str) -> Option<SubscriptionDocument> {
     let data: Value = serde_yaml::from_str(text).ok()?;
@@ -1320,7 +1369,11 @@ fn parse_structured_document(text: &str) -> Option<SubscriptionDocument> {
     {
         metadata.insert(Value::String("dns".to_string()), Value::Mapping(dns.clone()));
     }
-    Some(SubscriptionDocument { proxies, metadata })
+    Some(SubscriptionDocument {
+        proxies,
+        metadata,
+        comments: extract_comments(text),
+    })
 }
 
 /// 对应 `_parse_structured_line`。
@@ -1526,6 +1579,7 @@ impl SubscriptionParser {
             return Ok(SubscriptionDocument {
                 proxies,
                 metadata: Mapping::new(),
+                comments: Vec::new(),
             });
         }
         if self.strict && !errors.is_empty() {

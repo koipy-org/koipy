@@ -1,7 +1,7 @@
 //! 本地订阅转换总入口，对应 Python 的 `utils/subconvet/converter.py` 与
 //! `utils/subconvet/__init__.py` 导出的 `convert` / `parse_subscription`。
 
-use serde_yaml::Mapping;
+use serde_yaml::{Mapping, Value};
 
 use super::parsers::{ParseError, SubscriptionParser};
 use super::producers::{produce, produce_clashmeta, produce_json};
@@ -43,7 +43,15 @@ impl SubscriptionConverter {
                 "No valid proxy found in subscription content".to_string(),
             ));
         }
-        self.produce(&document.proxies, Some(&document.metadata))
+        // 对应 `metadata["_comments"] = document.comments`，由 producer 前置回输出。
+        let mut metadata = document.metadata.clone();
+        if !document.comments.is_empty() {
+            metadata.insert(
+                Value::String("_comments".to_string()),
+                Value::Sequence(document.comments.iter().map(|c| Value::String(c.clone())).collect()),
+            );
+        }
+        self.produce(&document.proxies, Some(&metadata))
     }
 }
 

@@ -208,6 +208,8 @@ pub struct TaskRequest {
     pub runtime: SlaveRuntimeOption,
     /// 订阅清洗后的节点字典（原版 `proxies: List[dict]`）。
     pub proxies: Vec<Value>,
+    /// 对应 `extra`：按协议划分的附加参数。
+    pub extra: Map<String, Value>,
     pub dns_conf: Value,
     pub hosts_conf: Value,
     pub ready: bool,

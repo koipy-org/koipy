@@ -65,6 +65,7 @@ impl<'a> TaskSubmissionService<'a> {
         let _ = cleaner.node_filter(&request.runtime.includeFilter, &request.runtime.excludeFilter, false);
         let nodes = cleaner.get_proxies();
         request.proxies = nodes.iter().filter_map(|p| serde_json::to_value(p).ok()).collect();
+        request.extra = cleaner.extras();
 
         // `limit_n = runtime.speedNodes or config.runtime.speedNodes`
         let limit_n = request

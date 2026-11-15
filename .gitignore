@@ -26,6 +26,8 @@ config.yaml.tmp
 /tests/
 /docs/
 /HANDOFF.md
+# 依赖本地差分基线的测试不入库
+/utils/tests/miaospeed_extra_differential.rs
 
 # 编辑器
 .idea/
