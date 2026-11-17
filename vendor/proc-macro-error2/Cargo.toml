@@ -1,0 +1,12 @@
+[package]
+name = "proc-macro-error2"
+version = "2.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Minimal local replacement: only abort!/emit_error!/proc_macro_error are needed by i18n-embed-fl"
+publish = false
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+proc-macro-error-attr2 = "=2.0.0"

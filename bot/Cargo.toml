@@ -17,7 +17,6 @@ url.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, features = ["net"] }
-clap.workspace = true
 grammers-client.workspace = true
 chrono.workspace = true
 regex.workspace = true

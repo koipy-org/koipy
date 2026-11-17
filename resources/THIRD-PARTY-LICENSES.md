@@ -10,7 +10,7 @@
 - Telegram：`grammers-client` 0.10.0 与 `grammers-tl-types` / `grammers-mtproto` / `grammers-mtsender` / `grammers-session` / `grammers-crypto` 0.10.0（MIT OR Apache-2.0）；`glass_pumpkin` 2.0.0-rc0 (Apache-2.0，上游缺陷 workaround)
 - 配置 / CLI / 日志：`serde` / `serde_json` / `serde_yaml`、`indexmap`、`clap`、`anyhow` / `thiserror`（MIT OR Apache-2.0 或 Apache-2.0 OR MIT）、`tracing` / `tracing-subscriber` / `tracing-appender` (MIT)、`chrono`、`regex` / `url` / `percent-encoding` / `zip`
 - 绘图：`image` 0.25.10 (MIT OR Apache-2.0)、`ab_glyph` 0.2.32 (Apache-2.0)、`color_quant` 1.1.0 (MIT)
-- 协议 / 加密：`rsa` / `aes` / `cbc` / `chacha20poly1305` / `hkdf` / `sha1` / `sha2` / `hmac` / `base64` / `rand`（MIT OR Apache-2.0）；`x25519-dalek` / `subtle` (BSD-3-Clause)；`zeroize` (Apache-2.0 OR MIT)
+- 协议 / 加密：`aes` / `cbc` / `chacha20poly1305` / `hkdf` / `sha1` / `sha2` / `hmac` / `base64` / `rand`（MIT OR Apache-2.0）；`x25519-dalek` / `subtle` (BSD-3-Clause)；`zeroize` (Apache-2.0 OR MIT)
 
 ## 资源与致谢
 

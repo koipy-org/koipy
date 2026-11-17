@@ -31,7 +31,7 @@ const RUST_LICENSE_SUMMARY_MD: &str = "\
 - `serde` / `serde_json` / `serde_yaml` / `chrono` / `clap` · MIT OR Apache-2.0
 - `reqwest` / `hyper` / `tokio-tungstenite` / `rustls` · MIT / Apache-2.0 / ISC — 网络与 TLS
 - `image` / `ab_glyph` · MIT OR Apache-2.0 / Apache-2.0 — 结果图绘制
-- `rsa` / `x25519-dalek` / `chacha20poly1305` · MIT / BSD-3-Clause / Apache-2.0 — 协议加密";
+- `x25519-dalek` / `chacha20poly1305` · BSD-3-Clause / Apache-2.0 — 协议加密";
 
 const RUST_CREDITS_MD: &str = "\
 - 上游 [koipy](https://github.com/koipy-org/koipy)（Python 原版）与 [fulltclash](https://github.com/airportr/fulltclash)
