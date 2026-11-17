@@ -229,7 +229,9 @@ impl Canvas {
             let sy = (dy - y) as u32;
             let s = row_ref(src, sy, sx0, sx1);
             let d = row_mut(&mut self.img, dy as u32, x0 as usize, x1 as usize);
-            for (sp, dp) in s.chunks_exact(4).zip(d.chunks_exact_mut(4)) {
+            let (s_chunks, _) = s.as_chunks::<4>();
+            let (d_chunks, _) = d.as_chunks_mut::<4>();
+            for (sp, dp) in s_chunks.iter().zip(d_chunks.iter_mut()) {
                 let cov = sp[3] as f32 / 255.0;
                 if cov <= 0.0 {
                     continue;
@@ -365,7 +367,7 @@ impl Canvas {
             // 渐变只随 y 变化：算一次颜色，整行批量写。
             let px = [r, g, b, alpha];
             let row = row_mut(&mut img, y, 0, w as usize);
-            for p in row.chunks_exact_mut(4) {
+            for p in row.as_chunks_mut::<4>().0 {
                 p.copy_from_slice(&px);
             }
         }
@@ -540,7 +542,9 @@ impl Canvas {
         let mut out = image::RgbImage::new(w, h);
         let src: &[u8] = &rgba;
         let dst: &mut [u8] = &mut out;
-        for (sp, dp) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+        let (s_chunks, _) = src.as_chunks::<4>();
+        let (d_chunks, _) = dst.as_chunks_mut::<3>();
+        for (sp, dp) in s_chunks.iter().zip(d_chunks.iter_mut()) {
             dp[0] = sp[0];
             dp[1] = sp[1];
             dp[2] = sp[2];
@@ -551,7 +555,7 @@ impl Canvas {
     /// 对应 `ImageOps.invert`（RGB 域：255 - c）。
     pub fn invert_rgb(&mut self) {
         let raw: &mut [u8] = &mut self.img;
-        for p in raw.chunks_exact_mut(4) {
+        for p in raw.as_chunks_mut::<4>().0 {
             p[0] = 255 - p[0];
             p[1] = 255 - p[1];
             p[2] = 255 - p[2];

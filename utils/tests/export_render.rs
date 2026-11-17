@@ -280,11 +280,11 @@ fn koi_basic_render_structure() {
     assert!(hits >= samples * 4 / 5, "分隔线覆盖带应大量命中，命中 {hits}/{samples}");
 
     // 标题行有中文墨水（感知阈值：不比对字形，只验墨水存在）。
-    let ink = non_background_pixels(&img, 0, 0, kd.width, ls as i64, bg);
+    let ink = non_background_pixels(&img, 0, 0, kd.width, ls, bg);
     assert!(ink > 100, "标题区墨水像素 {ink} 应 > 100");
 
     // 表头文字有墨水。
-    let header_ink = non_background_pixels(&img, 0, ls as i64, kd.width, (ls * 2) as i64, bg);
+    let header_ink = non_background_pixels(&img, 0, ls, kd.width, ls * 2, bg);
     assert!(header_ink > 100, "表头墨水像素 {header_ink} 应 > 100");
 }
 

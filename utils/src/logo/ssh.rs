@@ -217,10 +217,8 @@ pub fn parse_svg_path(path_data: &str) -> Vec<Vec<(f64, f64)>> {
                 current_pos = (x, y);
                 last_control_pt = Some((x2, y2));
             }
-            'Z' => {
-                if !current_poly.is_empty() {
-                    polygons.push(std::mem::take(&mut current_poly));
-                }
+            'Z' if !current_poly.is_empty() => {
+                polygons.push(std::mem::take(&mut current_poly));
             }
             _ => {}
         }

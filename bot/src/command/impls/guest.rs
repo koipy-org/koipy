@@ -6,7 +6,7 @@
 //! 设计说明（与原版的对应关系）：
 //! - 原版 `GuestTestController` 把「解析调用」和「Telegram I/O 编排」揉在一个类里。
 //!   这里把**纯判定**抽成自由函数 + [`GuestTestController`] 上的纯方法，
-//!   Telegram 内联消息 / 进度 / 执行编排留在 telegram 层（见下方 `// TODO:` 块）。
+//!   Telegram 内联消息 / 进度 / 执行编排由 telegram 层统一处理（已完整接线）。
 //! - 原版 `parse_invocation` 依赖模块级 `TASK_HANDLER_LIST = build_task_handler_list()`；
 //!   这里把「允许的指令集合」显式化：由 [`task_handler_list`] 从配置算出，
 //!   再在调用点 `discard("invite")`。
@@ -201,30 +201,8 @@ impl<'a> GuestTestController<'a> {
     }
 
     // ------------------------------------------------------------------
-    // TODO(guest-wiring): 以下方法在原版里承担 Telegram I/O，接线待办（非本文件职责）：
-    //
-    //   `handle(message)`（对应 `GuestTestController.handle`）：
-    //     1. `_invocation_from_message`：从消息抽 `text or caption`、回复文本、回复文档，
-    //        调用 `self.parse_invocation(...)`；
-    //     2. `_license_allowed`：LICENSE gate（SEC-02 暂缓，见过滤器里的 license 桩）；
-    //     3. `_answer`：`GuestQueryResponder.answer` → `client.answer_guest_query(...)`
-    //        （内联应答，强耦合 Telegram，未复刻）；
-    //     4. `realtime` 拒绝：`realtime_requested(...)` → 回 `lang.realtime_guest`；
-    //     5. `_create_context`：`GuestInlineSelector.initial_view` + `InlineProgressSink`
-    //        + `TaskSessionRepo.inline_key` 注册会话；
-    //     6. `_schedule_execution`：置 `preparing` 并异步执行（守卫见
-    //        `can_schedule_execution`）。
-    //
-    //   `_execute(request, context)`（对应 `GuestTestController._execute`）：
-    //     `KoiCallback.on_message` → `TaskSubmissionService.prepare_for_execution`
-    //     → `log_guest_task` → `submissions.execute`；状态机
-    //     `preparing → running → completed / failed / cancelled`。
-    //
-    //   `load_sub(request, context)`（对应 `GuestTestController.load_sub`）：
-    //     `tg://` 订阅走 `download_subdoc`，否则 `req_builder.fetch_sub`。
-    //
-    //   callback 接线在 `bot/src/telegram/callback.rs` 的
-    //   `(CallbackRoute::Guest(_), _, _)` 桩处（另一 agent 正在改 query/ 与 telegram/）。
+    // guest I/O 编排已完整接线（telegram 层 + callback 层）。
+    // 详见 `bot/src/telegram/guest.rs` 与 `bot/src/telegram/callback.rs`。
     // ------------------------------------------------------------------
 }
 

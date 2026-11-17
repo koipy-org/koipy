@@ -65,10 +65,8 @@ impl Automata2 {
                 self.fractional_part = self.fractional_part * 10 + i64::from(c as u8 - b'0');
                 self.fractional_scale *= 10;
             }
-            "sign" => {
-                if c == '-' {
-                    self.sign = -1;
-                }
+            "sign" if c == '-' => {
+                self.sign = -1;
             }
             _ => {}
         }

@@ -125,7 +125,7 @@ pub fn sanitize_file_stem(input: &str) -> String {
             _ => c,
         })
         .collect();
-    let trimmed = cleaned.trim_end_matches(|c: char| c == ' ' || c == '.');
+    let trimmed = cleaned.trim_end_matches([' ', '.']);
     if trimmed.is_empty() {
         "unnamed".to_string()
     } else {

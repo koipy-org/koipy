@@ -216,13 +216,12 @@ struct DelimMatch {
     link: Option<(bool, String, String)>,
 }
 
-fn chars_start_with(chars: &[char], at: usize, needle: &str) -> bool {
-    let mut i = at;
+fn chars_start_with(chars: &[char], mut at: usize, needle: &str) -> bool {
     for ch in needle.chars() {
-        if chars.get(i) != Some(&ch) {
+        if chars.get(at) != Some(&ch) {
             return false;
         }
-        i += 1;
+        at += 1;
     }
     true
 }

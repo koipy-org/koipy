@@ -394,7 +394,7 @@ fn get_latest_log(dir: &Path) -> Option<std::path::PathBuf> {
             Some((modified, e.path()))
         })
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
     files.into_iter().next().map(|(_, path)| path)
 }
 

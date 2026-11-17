@@ -285,10 +285,10 @@ impl ClashCleaner {
         let mut lis = Vec::new();
         for item in seq {
             match item {
-                Value::Mapping(map) => match map.get(Value::String("name".to_string())) {
-                    Some(name) => lis.push(crate::subconvet::producers::py_str(name)),
-                    None => return None,
-                },
+                Value::Mapping(map) => {
+                    let name = map.get(Value::String("name".to_string()))?;
+                    lis.push(crate::subconvet::producers::py_str(name));
+                }
                 // Python 里 `i['name']` 对非 dict 抛 TypeError
                 _ => return None,
             }

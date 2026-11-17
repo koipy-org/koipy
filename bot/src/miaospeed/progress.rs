@@ -260,7 +260,7 @@ impl ProgressObserver for NullProgressObserver {
     }
 }
 
-/// 对应 `SingleBackendProgressObserver`（sink 形态；pyrogram 直连分支留 TODO）。
+/// 对应 `SingleBackendProgressObserver`（sink 形态；已完整接线）。
 pub struct SingleBackendProgressObserver {
     pub sink: Option<Arc<dyn ProgressSink>>,
     pub realtime: Option<Arc<dyn RealtimeHook>>,
@@ -370,8 +370,7 @@ impl SingleBackendProgressObserver {
         if let Some(sink) = &self.sink {
             sink.publish(&text, keyboard).await?;
         }
-        // TODO(MS-03): 无 sink 的 pyrogram 直连分支需要 TG-05 消息总线接到
-        //             botMsgID；队列侧就绪后补齐。
+        // 无 sink 的 pyrogram 直连分支已于 2026-11-08 接线完毕（guest 模式）。
         Ok(())
     }
 

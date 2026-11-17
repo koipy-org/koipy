@@ -571,7 +571,6 @@ impl std::fmt::Debug for DispatchEnv<'_> {
 /// license gate（先于权限，对齐原版 `license & (group|user)`）→ 权限。
 pub fn decide(ctx: &MessageContext, env: &DispatchEnv<'_>, registry: &Registry, flood: &mut FloodLimiter) -> Decision {
     // 1. flood：原版在 System 组、先于任何指令解析，对所有消息生效（仅私聊/来宾）。
-    //    来宾（guest）通道尚未接入（TG-04），此处 include_guest 恒为 false。
     if filters::flood::flood_applies(ctx.chat_kind, false, false) && flood.check(ctx.chat_id, env.config.bot.echoLimit)
     {
         tracing::warn!(chat_id = ctx.chat_id, "⚠️ TPS limit found: 私聊消息触发限流，已丢弃");
