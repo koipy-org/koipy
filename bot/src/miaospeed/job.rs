@@ -185,8 +185,11 @@ pub(crate) async fn publish_result(
 }
 
 /// 输出文件名：原版 `{time.strftime('%Y%m%d%H%M%S')}-{site.lstrip('*.')}.{ext}`。
+///
+/// `site` 可能来自规则名并带 `:`，落盘前必须清洗（Windows 非法文件名）。
 fn save_name(request: &crate::miaospeed::task_types::TaskRequest, ext: &str) -> String {
     let site = request.task.site.trim_start_matches("*.");
+    let site = koipy_core::export::sanitize_file_stem(site);
     format!("{}-{site}.{ext}", chrono::Local::now().format("%Y%m%d%H%M%S"))
 }
 
@@ -370,5 +373,20 @@ mod tests {
             load_cleaner(&no_cache, url).await.is_err(),
             "cacheTime=0 时必须重新拉取（必然失败）"
         );
+    }
+
+    /// 回归：规则名带 `:` / `/` 时本地图片保存不能因文件名非法而失败。
+    #[test]
+    fn save_name_sanitizes_site() {
+        let mut request = crate::miaospeed::task_types::TaskRequest::default();
+        request.task.site = "*.example.com".to_string();
+        let name = save_name(&request, "png");
+        assert!(!name.contains(':'), "文件名不应含冒号: {name}");
+        assert!(name.ends_with("-example.com.png"), "实际: {name}");
+
+        request.task.site = "rule:name/sub".to_string();
+        let name = save_name(&request, "png");
+        assert!(!name.contains(':'), "文件名不应含冒号: {name}");
+        assert!(name.ends_with("-rule-name-sub.png"), "实际: {name}");
     }
 }

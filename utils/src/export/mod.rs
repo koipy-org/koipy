@@ -111,3 +111,43 @@ pub fn next_export_time() -> String {
     *guard = Some(label.clone());
     label
 }
+
+/// 清洗文件名片段：把 Windows 非法字符替换为 `-`，并去掉末尾空格与点。
+///
+/// `site` 可来自规则名，可能含 `:` / `/` 等字符；直接拼进文件名会让落盘失败。
+/// 原版在 Linux 上无此限制，这是有意平台差异。
+#[must_use]
+pub fn sanitize_file_stem(input: &str) -> String {
+    let cleaned: String = input
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\u{0000}'..='\u{001f}' => '-',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim_end_matches(|c: char| c == ' ' || c == '.');
+    if trimmed.is_empty() {
+        "unnamed".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::panic)]
+
+    use super::sanitize_file_stem;
+
+    #[test]
+    fn sanitize_replaces_windows_illegal_chars() {
+        assert_eq!(sanitize_file_stem("sub:8080/path?x=1"), "sub-8080-path-x=1");
+        assert_eq!(sanitize_file_stem("a<b>c\"d|e?f*g"), "a-b-c-d-e-f-g");
+    }
+
+    #[test]
+    fn sanitize_trims_trailing_space_and_dot() {
+        assert_eq!(sanitize_file_stem("site. "), "site");
+        assert_eq!(sanitize_file_stem("  "), "unnamed");
+    }
+}

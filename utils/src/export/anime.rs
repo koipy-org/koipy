@@ -12,7 +12,7 @@ use tokio::process::Command;
 
 use crate::Result;
 use crate::export::koi_draw::KoiDraw;
-use crate::export::{finalize_tail, next_export_time};
+use crate::export::{finalize_tail, next_export_time, sanitize_file_stem};
 
 /// 对应 `KoiAnimeDraw`（`is_anime` 恒为 True，高度判断在原版已被注释）。
 #[derive(Debug)]
@@ -51,7 +51,7 @@ impl KoiAnimeDraw {
         let video_name = format!(
             "{}-{}.mp4",
             next_export_time(),
-            self.inner.cfg.slavereq.task_site.trim_start_matches('*')
+            sanitize_file_stem(self.inner.cfg.slavereq.task_site.trim_start_matches('*'))
         );
         let video_save_path = output_dir.join(video_name);
 
@@ -115,7 +115,7 @@ impl KoiAnimeDraw {
         let video_name = format!(
             "{}-{}.mp4",
             next_export_time(),
-            self.inner.cfg.slavereq.task_site.trim_start_matches('*')
+            sanitize_file_stem(self.inner.cfg.slavereq.task_site.trim_start_matches('*'))
         );
         let video_save_path = output_dir.join(video_name);
 
