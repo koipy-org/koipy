@@ -96,6 +96,30 @@ jobs:
         shell: bash
         run: cargo build --release -p koipy --target ${{ matrix.target }}
 
+      - name: Compress with UPX
+        shell: bash
+        run: |
+          EXE="koipy"
+          if [ "${{ matrix.platform }}" = "windows" ]; then EXE="koipy.exe"; fi
+          BINARY="target/${{ matrix.target }}/release/${EXE}"
+
+          if ! command -v upx &> /dev/null; then
+            echo "⚠️  UPX not found, skipping compression"
+            exit 0
+          fi
+
+          COMPRESSED="${BINARY}-compressed"
+          echo "🗜️  Compressing ${BINARY}..."
+          upx --best --lzma "${BINARY}" -o "${COMPRESSED}" || {
+            echo "⚠️  UPX compression failed, using original"
+            exit 0
+          }
+
+          ORIG_SIZE=$(stat -f%z "${BINARY}" 2>/dev/null || stat -c%s "${BINARY}")
+          COMP_SIZE=$(stat -f%z "${COMPRESSED}" 2>/dev/null || stat -c%s "${COMPRESSED}")
+          RATIO=$((COMP_SIZE * 100 / ORIG_SIZE))
+          echo "✅ Compressed: $(numfmt --to=iec-i --suffix=B ${ORIG_SIZE:-0}) -> $(numfmt --to=iec-i --suffix=B ${COMP_SIZE:-0}) (${RATIO}%)"
+
       - name: Assemble
         shell: bash
         run: |
@@ -103,7 +127,17 @@ jobs:
           EXE="koipy"
           if [ "${{ matrix.platform }}" = "windows" ]; then EXE="koipy.exe"; fi
           mkdir -p "dist/${NAME}"
-          cp "target/${{ matrix.target }}/release/${EXE}" "dist/${NAME}/"
+
+          # 优先使用压缩版本，如果不存在则使用原始版本
+          COMPRESSED="target/${{ matrix.target }}/release/${EXE}-compressed"
+          if [ -f "${COMPRESSED}" ]; then
+            cp "${COMPRESSED}" "dist/${NAME}/${EXE}"
+            echo "✅ Using compressed binary"
+          else
+            cp "target/${{ matrix.target }}/release/${EXE}" "dist/${NAME}/"
+            echo "⚠️  Using uncompressed binary (UPX not available)"
+          fi
+
           cp -r resources "dist/${NAME}/resources"
           # resources/emoji（约 30 MB）不进产物：首次启动由 ensure_twemoji 按需下载。
           # Docker 镜像不受影响（Dockerfile 单独 COPY resources）。
