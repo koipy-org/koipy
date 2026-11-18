@@ -44,7 +44,7 @@ pub async fn run_task_job(
     let lang = state.language();
 
     // 1) 订阅拉取 + Clash 清洗 + 节点过滤（对应原版 `submit.prepare`）。
-    let mut cleaner = match load_cleaner(&config, &plan.request.task.url).await {
+    let mut cleaner = match load_task_cleaner(&config, &lang, &plan.request).await {
         Ok(cleaner) => cleaner,
         Err(err) => {
             edit(&mut ops, chat_id, bot_msg_id, &format!("❌订阅获取失败：{err}")).await;
@@ -265,6 +265,20 @@ pub async fn load_cleaner(
     Ok(cleaner_from_raw(&raw))
 }
 
+/// 任务订阅清洗：`tg://` 走回复文档下载，其余保持原订阅链路。
+pub async fn load_task_cleaner(
+    config: &koipy_core::config::model::KoiConfig,
+    lang: &koipy_core::localization::LanguagePack,
+    request: &crate::miaospeed::task_types::TaskRequest,
+) -> Result<koipy_core::cleaner::clash::ClashCleaner, String> {
+    if !request.task.url.starts_with("tg://") {
+        return load_cleaner(config, &request.task.url).await;
+    }
+    crate::cache::cached_sub_raw_any(&request.task.url)
+        .map(|raw| cleaner_from_raw(&raw))
+        .ok_or_else(|| lang.get_or("subget_err", "❌获取订阅失败，出错域名:").to_string())
+}
+
 /// 订阅原文 → 清洗器（[`load_cleaner`] 的后半段）。
 ///
 /// guest 的 `tg://` 回复文档订阅拿到内存文本后也走这里（对应原版
@@ -365,6 +379,26 @@ mod tests {
             load_cleaner(&no_cache, url).await.is_err(),
             "cacheTime=0 时必须重新拉取（必然失败）"
         );
+    }
+
+    /// `tg://` 来源直接读预下载正文，不再走订阅拉取。
+    #[tokio::test]
+    async fn load_task_cleaner_reads_tg_subdoc_from_cache() {
+        let config = koipy_core::config::model::KoiConfig::default();
+        let lang = crate::state::builtin_language();
+        let url = "tg://unit-subdoc";
+        crate::cache::store_sub_raw(
+            url,
+            "proxies:\n  - name: HK-01\n    type: ss\n    server: 1.2.3.4\n    port: 8388\n    cipher: aes-256-gcm\n    password: pw\n",
+            0.0,
+        );
+        let mut request = crate::miaospeed::task_types::TaskRequest::default();
+        request.task.url = url.to_string();
+
+        let cleaner = load_task_cleaner(&config, &lang, &request)
+            .await
+            .expect("tg:// 来源应命中预下载缓存");
+        assert_eq!(cleaner.get_proxies().len(), 1);
     }
 
     /// 回归：结果文件名保留原版格式，并对规则名里的非法字符做清洗。

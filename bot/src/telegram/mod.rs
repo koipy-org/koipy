@@ -224,7 +224,6 @@ async fn bot_sign_in_with_retry(
 
         match client.bot_sign_in(&credentials.bot_token, &credentials.api_hash).await {
             Ok(user) => {
-                info!(attempt, "登录成功");
                 return Ok(user);
             }
             Err(err) => {
@@ -409,6 +408,8 @@ async fn handle_update(
             // 登记 chat → PeerRef，供 cron 的编辑/删除按 chat_id 使用。
             tg_ops.learn_peer(&message).await;
             let mut context = context_from_message(&message);
+            let config = state.config();
+            let mut reply_for_task = None;
             // 被回复消息的上下文（原版 pyrogram 自带 `reply_to_message`）：
             // grammers 要一次 `get_reply()` RPC，只对「指令 + 带回复」的消息预取。
             if context.reply_to_message_id.is_some()
@@ -422,9 +423,9 @@ async fn handle_update(
                 if !text.is_empty() {
                     context.reply_text = Some(text);
                 }
+                reply_for_task = Some(reply);
             }
 
-            let config = state.config();
             // 原版全局 `app.parse_mode`（默认 MARKDOWN）：所有回复都按它解析。
             let parse_mode = resolve_parse_mode(&config);
 
@@ -526,6 +527,12 @@ async fn handle_update(
                         chat_id = context.chat_id,
                         "命中指令"
                     );
+                    if is_task_handler(&invocation.name, &config)
+                        && !invocation.name.starts_with("invite")
+                        && let Some(reply) = reply_for_task.as_ref()
+                    {
+                        cache_reply_subdoc(client, state, &context, reply).await;
+                    }
                     // 回复消息 URL 兜底（原版 `task.py::process` 的 `guess_text(message)`）：
                     // 任务类指令且没有位置参数时，取被回复消息的文本作为订阅地址来源。
                     //
@@ -620,6 +627,48 @@ async fn download_message_bytes(
             None
         }
     }
+}
+
+/// 缓存任务回复里的订阅文档，供请求构造与执行期复用。
+async fn cache_reply_subdoc(
+    client: &Client,
+    state: &Arc<AppState>,
+    context: &MessageContext,
+    reply: &grammers_client::message::Message,
+) {
+    let Some(grammers_client::media::Media::Document(media)) = reply.media() else {
+        return;
+    };
+    let Some(tl::enums::Document::Document(document)) = &media.raw.document else {
+        return;
+    };
+    crate::cache::store_reply_document(context.chat_id, reply.id(), document.id);
+
+    let lang = state.language();
+    const SUB_SIZE_LIMIT: i64 = 10 * 1024 * 1024;
+    if document.size > SUB_SIZE_LIMIT {
+        let text = lang
+            .get_or("file_too_large", "❌ 文件过大，请上传小于10MB的文件")
+            .to_string();
+        let _ = reply.reply(InputMessage::new().text(text)).await;
+        return;
+    }
+
+    let subget_err = || lang.get_or("subget_err", "❌获取订阅失败，出错域名:").to_string();
+    let Some(bytes) = download_message_bytes(client, reply, "subdoc").await else {
+        let _ = reply.reply(InputMessage::new().text(subget_err())).await;
+        return;
+    };
+    if bytes.is_empty() {
+        let _ = reply.reply(InputMessage::new().text(subget_err())).await;
+        return;
+    }
+    let raw = String::from_utf8_lossy(&bytes).to_string();
+    crate::cache::store_sub_raw(
+        &format!("tg://{}", document.id),
+        &raw,
+        crate::miaospeed::task_types::now_secs(),
+    );
 }
 
 fn context_from_message(message: &grammers_client::message::Message) -> MessageContext {
@@ -1279,7 +1328,7 @@ pub(crate) async fn run_selected_task_job(
     let config = state.config();
     let lang = state.language();
 
-    let mut cleaner = match crate::miaospeed::job::load_cleaner(&config, &request.task.url).await {
+    let mut cleaner = match crate::miaospeed::job::load_task_cleaner(&config, &lang, &request).await {
         Ok(cleaner) => cleaner,
         Err(err) => {
             edit_task_message(&mut tg, chat_id, bot_msg_id, &format!("❌订阅获取失败：{err}")).await;

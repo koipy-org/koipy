@@ -333,7 +333,7 @@ pub fn result_delivery_caption(
 ) -> String {
     let elapsed = result.timeUsed as i64;
     let total_elapsed = if with_total_elapsed {
-        (crate::miaospeed::task_types::now_secs() as f64 - request.task.createTime) as i64
+        (crate::miaospeed::task_types::now_secs() - request.task.createTime) as i64
     } else {
         0
     };

@@ -71,6 +71,8 @@ pub struct ProcessCaches {
     pub slave_req: Mutex<SlaveReqCache>,
     /// 订阅缓存（原版 `SUB_CACHE`，容量 100，满即整表清空）。
     pub sub: Mutex<SubCache>,
+    /// 回复文档 id（原版直接从 `reply_to_message.document` 读取，容量 100）。
+    pub reply_doc: Mutex<BoundedOrderedMap<String, i64>>,
     /// 被邀请人原消息（原版 `INVITE_CACHE`）。
     pub invite: Mutex<InviteMsgCache>,
     /// bot 发送消息的上下文关联缓存（原版 `BOT_MESSAGE_CACHE`）。
@@ -88,6 +90,7 @@ impl ProcessCaches {
             accept: Mutex::new(LastUpdatedOrderedMap::new(100)),
             slave_req: Mutex::new(LastUpdatedOrderedMap::new(100)),
             sub: Mutex::new(BoundedOrderedMap::new(100)),
+            reply_doc: Mutex::new(BoundedOrderedMap::new(100)),
             invite: Mutex::new(TimedBoundedCache::new(TASK_CACHE_MAX_SIZE, TASK_CACHE_TTL_SECONDS)),
             bot_message: Mutex::new(TimedBoundedCache::new(TASK_CACHE_MAX_SIZE, TASK_CACHE_TTL_SECONDS)),
             invite_session: Mutex::new(TimedBoundedCache::new(TASK_CACHE_MAX_SIZE, TASK_CACHE_TTL_SECONDS)),
@@ -286,6 +289,33 @@ pub fn store_sub_raw(url: &str, raw: &str, now: f64) {
     cache.insert(url.to_string(), (raw.to_string(), now));
 }
 
+/// 取订阅正文缓存（忽略 TTL，`tg://` 文档来源用）。
+pub fn cached_sub_raw_any(url: &str) -> Option<String> {
+    let cache = PROCESS_CACHES
+        .sub
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.get(&url.to_string()).map(|(raw, _)| raw.clone())
+}
+
+/// 记录某条回复消息里的文档 id。
+pub fn store_reply_document(chat_id: i64, message_id: i32, document_id: i64) {
+    let mut cache = PROCESS_CACHES
+        .reply_doc
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.insert(format!("{chat_id}:{message_id}"), document_id);
+}
+
+/// 取回复文档 id（任务构造与执行共用）。
+pub fn reply_document_id(chat_id: i64, message_id: i32) -> Option<i64> {
+    let cache = PROCESS_CACHES
+        .reply_doc
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.get(&format!("{chat_id}:{message_id}")).copied()
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
@@ -393,5 +423,19 @@ mod tests {
         assert_eq!(cached_sub_raw(url, 0, 10.0), None);
         // 负数 → 原版比较的是配置原值，等价于永不命中
         assert_eq!(cached_sub_raw(url, -1, 10.0), None);
+    }
+
+    #[test]
+    fn reply_document_id_roundtrip() {
+        store_reply_document(7_001, 99, 123_456);
+        assert_eq!(reply_document_id(7_001, 99), Some(123_456));
+        assert_eq!(reply_document_id(7_001, 100), None);
+    }
+
+    #[test]
+    fn cached_sub_raw_any_ignores_ttl() {
+        let url = "tg://cache-any";
+        store_sub_raw(url, "proxies: []", 1000.0);
+        assert_eq!(cached_sub_raw_any(url).as_deref(), Some("proxies: []"));
     }
 }

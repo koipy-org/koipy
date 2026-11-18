@@ -17,7 +17,7 @@ use crate::command::impls::task::TaskExecutor;
 use crate::miaospeed::connections::ConnectionRegistry;
 use crate::miaospeed::domain::BackendRunMetadata;
 use crate::miaospeed::service::MiaoSpeedTaskService;
-use crate::miaospeed::task_builder::{TaskInvocation, TaskRequestBuilder};
+use crate::miaospeed::task_builder::{TaskDocument, TaskInvocation, TaskRequestBuilder};
 use crate::miaospeed::task_types::{TaskRequest, TaskResult, new_task_id};
 use crate::state::AppState;
 
@@ -115,14 +115,20 @@ impl MiaoSpeedTaskExecutor {
         // `args` 与 Python 的 `tgargs` 同形：第 0 项是指令 token（`/test?...`），
         // 真参数从第 1 项起（对应原版 `arguments = tgargs[1:]`）。
         let arguments: Vec<String> = args.iter().skip(1).cloned().collect();
+        let reply_document = ctx
+            .reply_to_message_id
+            .and_then(|message_id| crate::cache::reply_document_id(ctx.chat_id, message_id));
         let invocation = TaskInvocation {
             actor_id: ctx.sender_id,
             command: command.to_string(),
             arguments,
             options: options.clone(),
             text: ctx.text.clone(),
-            reply_text: None,
-            document: None,
+            reply_text: ctx.reply_text.clone(),
+            document: reply_document.map(|id| TaskDocument {
+                file_id: Some(id.to_string()),
+                file_unique_id: None,
+            }),
         };
 
         // 非交互路径没有选择器，先用全局 runtime 打底（原版由选择器逐项填充，
@@ -164,7 +170,7 @@ impl MiaoSpeedTaskExecutor {
 
         // 任务元信息（原版在 `process()` 里从消息补上，不在 builder 内）。
         request.task.taskID = new_task_id();
-        request.task.messageID = Some(ctx.message_id as i64);
+        request.task.messageID = Some(ctx.reply_to_message_id.unwrap_or(ctx.message_id) as i64);
         request.task.chatID = Some(ctx.chat_id);
         request.task.botMsgID = Some(ctx.message_id as i64);
         request.task.botMsgChatID = Some(ctx.chat_id);

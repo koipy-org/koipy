@@ -247,8 +247,12 @@ impl<'a> TaskRequestBuilder<'a> {
         let mut arguments = invocation.arguments.clone();
         let options: Map<String, Value> = invocation.options.as_object().cloned().unwrap_or_default();
 
-        // candidate = arguments.pop(0) or reply_text（仅当没有文档时兜底）
-        let mut candidate = if arguments.is_empty() {
+        // 回复文档时只有显式源或规则名占位，其余位置参数全留给过滤器。
+        let keep_filters = invocation.document.is_some()
+            && arguments
+                .first()
+                .is_some_and(|value| !self.is_rule_name(value) && !Self::is_explicit_source(value));
+        let mut candidate = if keep_filters || arguments.is_empty() {
             String::new()
         } else {
             arguments.remove(0)
@@ -286,6 +290,16 @@ impl<'a> TaskRequestBuilder<'a> {
             result.materialize(self.config);
         }
         Ok(result)
+    }
+
+    /// 对应原版 `_is_explicit_source`：只把带 scheme 的参数视为订阅源。
+    fn is_explicit_source(value: &str) -> bool {
+        value.contains("://") || koipy_core::cleaner::parse_url(value, None).is_some()
+    }
+
+    /// 位置参数是否命中已配置规则。
+    fn is_rule_name(&self, value: &str) -> bool {
+        self.config.rules.iter().any(|rule| rule.name.as_deref() == Some(value))
     }
 
     /// 对应 `build_guest`。
@@ -658,6 +672,41 @@ mod tests {
         });
         let result = build(&base_config(), &inv);
         assert_eq!(result.request.task.url, "tg://FILE123");
+    }
+
+    /// 回复文档不是显式订阅源，位置参数应全部保留为过滤器。
+    #[test]
+    fn document_keeps_positional_filters() {
+        let mut inv = invocation("test", &["HK", "JP"]);
+        inv.document = Some(TaskDocument {
+            file_id: Some("FILE123".to_string()),
+            file_unique_id: None,
+        });
+        let result = build(&base_config(), &inv);
+        assert_eq!(result.request.task.url, "tg://FILE123");
+        assert_eq!(result.request.runtime.includeFilter, "HK");
+        assert_eq!(result.request.runtime.excludeFilter, "JP");
+    }
+
+    /// 回复文档时仍可先用规则名配置任务，再追加位置过滤器。
+    #[test]
+    fn document_keeps_filters_after_positional_rule() {
+        let mut config = base_config();
+        config.rules = vec![Rule {
+            name: Some("posrule".to_string()),
+            url: Some("https://pos.example/sub".to_string()),
+            ..Rule::default()
+        }];
+        let mut inv = invocation("test", &["posrule", "HK", "JP"]);
+        inv.document = Some(TaskDocument {
+            file_id: Some("FILE123".to_string()),
+            file_unique_id: None,
+        });
+        let result = build(&config, &inv);
+        assert_eq!(result.request.task.url, "tg://FILE123");
+        assert!(result.resolution.positional_rule.is_some());
+        assert_eq!(result.request.runtime.includeFilter, "HK");
+        assert_eq!(result.request.runtime.excludeFilter, "JP");
     }
 
     /// 位置参数过滤器（覆盖命令选项），且顺序为 include 后 exclude。

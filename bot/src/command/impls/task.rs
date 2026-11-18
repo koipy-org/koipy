@@ -10,7 +10,7 @@
 
 use super::getargs;
 use crate::command::{Action, MessageContext};
-use crate::miaospeed::task_builder::{TaskInvocation, TaskRequestBuilder};
+use crate::miaospeed::task_builder::{TaskDocument, TaskInvocation, TaskRequestBuilder};
 use crate::miaospeed::task_types::new_task_id;
 use crate::query::{
     SelectionCache, TaskFlowStage, script_names, script_selector_buttons_initial, slave_multi_selector_buttons,
@@ -120,6 +120,9 @@ pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let config = state.config();
     let language = state.language();
 
+    let reply_document = ctx
+        .reply_to_message_id
+        .and_then(|message_id| crate::cache::reply_document_id(ctx.chat_id, message_id));
     let invocation = TaskInvocation {
         actor_id: ctx.sender_id,
         command: command.clone(),
@@ -129,7 +132,10 @@ pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         // 被回复消息的文本由 telegram 层按需取回（原版 `guess_text`），
         // 缺位置参数时用作订阅地址兜底。
         reply_text: ctx.reply_text.clone(),
-        document: None,
+        document: reply_document.map(|id| TaskDocument {
+            file_id: Some(id.to_string()),
+            file_unique_id: None,
+        }),
     };
 
     // 1) build(materialize=False)：只构造骨架，不落测项/后端（由选择器决定）。
@@ -494,6 +500,39 @@ mod tests {
             Action::InviteStart { .. } => {}
             other => panic!("意料之外的动作: {other:?}"),
         }
+    }
+
+    /// 回复文档 → 请求来源为 `tg://<document_id>`。
+    #[test]
+    fn reply_document_supplies_tg_source() {
+        let st = state_with_slaves(0);
+        crate::cache::store_reply_document(8_001, 99, 123_456);
+        let mut c = ctx_at("/test?slave=local&sort=订阅原序", 8_001, 1);
+        c.reply_to_message_id = Some(99);
+
+        let actions = task_stub(&c, &st);
+        assert!(!actions.is_empty());
+        let cached = st.selection_cache("8001:1").expect("选择阶段应写入缓存");
+        let request = cached.request.expect("请求应存在");
+        assert_eq!(request.task.url, "tg://123456");
+        assert_eq!(request.task.messageID, Some(99));
+    }
+
+    /// 回复文档时，位置参数仍按 include/exclude 顺序生效。
+    #[test]
+    fn reply_document_keeps_positional_filters() {
+        let st = state_with_slaves(0);
+        crate::cache::store_reply_document(8_002, 99, 123_457);
+        let mut c = ctx_at("/test?slave=local&sort=订阅原序 HK JP", 8_002, 1);
+        c.reply_to_message_id = Some(99);
+
+        let actions = task_stub(&c, &st);
+        assert!(!actions.is_empty());
+        let cached = st.selection_cache("8002:1").expect("选择阶段应写入缓存");
+        let request = cached.request.expect("请求应存在");
+        assert_eq!(request.task.url, "tg://123457");
+        assert_eq!(request.runtime.includeFilter, "HK");
+        assert_eq!(request.runtime.excludeFilter, "JP");
     }
 
     /// 缓存里没有记录 → 回 `error_7`。
