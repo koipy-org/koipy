@@ -66,6 +66,7 @@ pub async fn sync_bot_commands(client: &Client, config: &KoiConfig, lang: &Langu
         let target = tl::types::BotCommand {
             command: item.name.trim_start_matches('/').to_string(),
             description,
+            ephemeral: false,
         };
         let same = |existing: &tl::enums::BotCommand| match existing {
             tl::enums::BotCommand::Command(x) => x.command == target.command && x.description == target.description,

@@ -257,7 +257,8 @@ impl MessageOps for TelegramOps {
             let peer = self.peer(chat_id).await.ok()?;
             let messages = self.client.get_messages_by_id(peer, &[msg_id]).await.ok()?;
             let message = messages.into_iter().flatten().next()?;
-            Some(message.date().timestamp())
+            // jiff Timestamp 转秒数
+            Some(message.date().as_second() as i64)
         })
     }
 

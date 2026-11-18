@@ -40,7 +40,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive", "env"] }
 
 # --- telegram ---
-grammers-client = { version = "0.10", features = ["proxy", "html", "markdown"] }
+grammers-client = { git = "https://github.com/koipy-org/grammers.git", branch = "feature/http-proxy-support", features = ["proxy", "html", "markdown"] }
 
 # --- text / url ---
 regex = "1"

@@ -8,9 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use grammers_client::client::UpdatesConfiguration;
 use grammers_client::message::InputMessage;
-use grammers_client::sender::ConnectionParams;
+use grammers_client::sender::{ConnectionParams, UpdatesConfiguration};
 use grammers_client::session::storages::MemorySession;
 use grammers_client::session::types::{PeerId, PeerKind};
 use grammers_client::tl;
@@ -129,7 +128,7 @@ pub(crate) fn refresh_language(state: &AppState, code: &str) -> bool {
 
 /// 从配置构造连接参数，主要是把 `bot.proxy` / `bot.ipv6` 接上。
 ///
-/// grammers 只支持 `socks5://` 代理；原版还支持 http，这里遇到 http 会告警并直连。
+/// grammers 支持 `socks5://` 和 `http://` 代理（fork 版本）。
 fn connection_params(config: &koipy_core::config::KoiConfig) -> ConnectionParams {
     let mut params = ConnectionParams {
         device_model: "koipy-rust".to_string(),
@@ -142,8 +141,12 @@ fn connection_params(config: &koipy_core::config::KoiConfig) -> ConnectionParams
     if let Some(proxy) = config.bot.proxy.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
         if proxy.starts_with("socks5://") {
             params.proxy_url = Some(proxy.to_string());
+            info!("Telegram 使用 SOCKS5 代理: {}", proxy);
+        } else if proxy.starts_with("http://") || proxy.starts_with("https://") {
+            params.proxy_url = Some(proxy.to_string());
+            info!("Telegram 使用 HTTP CONNECT 代理: {}", proxy);
         } else {
-            warn!(proxy, "grammers 只支持 socks5:// 代理，已忽略该代理设置并尝试直连");
+            warn!(proxy, "未识别的代理协议，已忽略");
         }
     }
     params
@@ -281,7 +284,6 @@ pub async fn run(
             updates,
             UpdatesConfiguration {
                 catch_up: false,
-                update_queue_limit: Some(UPDATE_QUEUE_LIMIT),
             },
         )
         .await
@@ -765,8 +767,6 @@ fn rich_send_message(
         invert_media: false,
         allow_paid_floodskip: false,
         peer,
-        // 必须是「回复用户那条消息」，与 `Message::reply` 语义一致；
-        // 不是 `respond` 的「同会话但不回复」。
         reply_to: Some(
             tl::types::InputReplyToMessage {
                 reply_to_msg_id,
@@ -775,6 +775,7 @@ fn rich_send_message(
                 quote_text: None,
                 quote_entities: None,
                 quote_offset: None,
+                quote_rich: None,
                 monoforum_peer_id: None,
                 todo_item_id: None,
                 poll_option: None,

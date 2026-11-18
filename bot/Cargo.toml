@@ -42,7 +42,7 @@ tracing-subscriber.workspace = true
 # glass_pumpkin 2.0.0-rc1 起改用 num-bigint 0.5，而 grammers-crypto 0.10 仍用
 # num-bigint 0.4，两个 BigUint 是不同的类型，导致 grammers-crypto 编译失败。
 # 钉在仍使用 num-bigint 0.4 的 rc0。上游修好后可移除本行。
-glass_pumpkin = "=2.0.0-rc0"
+glass_pumpkin = "2.0"
 
 [build-dependencies]
 # build.rs 生成提交哈希 / 编译时间（格式与 xtask、CI 注入保持一致）。
