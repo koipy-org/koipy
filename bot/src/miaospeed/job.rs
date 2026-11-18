@@ -120,43 +120,44 @@ pub(crate) async fn publish_result(
         .resources_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("resources"));
     let output = publishing::effective_output(request);
-    let save_ext = match output.as_str() {
-        crate::miaospeed::task_types::OUTPUT_JSON => "json",
-        crate::miaospeed::task_types::OUTPUT_VIDEO => "mp4",
-        _ => "png",
-    };
+    let media_caption = publishing::result_delivery_caption(&lang, &config, request, result, true);
+    let json_caption = publishing::result_delivery_caption(&lang, &config, request, result, false);
 
     let rendered = match output.as_str() {
         crate::miaospeed::task_types::OUTPUT_JSON => {
             let name = publishing::result_json_filename(request);
             let data = publishing::render_result_json(result).into_bytes();
-            Ok((data, name, true))
+            Ok((data, name, true, json_caption))
         }
         crate::miaospeed::task_types::OUTPUT_VIDEO => {
             match publishing::render_result_video(request, result, &config, &lang, &resources, koipy_core::VERSION)
                 .await
             {
-                Ok(video) => Ok((video.bytes, "koipy-result.mp4".to_string(), video.force_document)),
+                Ok(video) => Ok((
+                    video.bytes,
+                    publishing::result_media_filename(request, "mp4"),
+                    video.force_document,
+                    media_caption,
+                )),
                 Err(err) => Err(err),
             }
         }
         _ => match publishing::render_result_image(request, result, &config, &lang, &resources, koipy_core::VERSION) {
-            Ok(image) => Ok((image.bytes, "koipy-result.png".to_string(), image.force_document)),
+            Ok(image) => Ok((
+                image.bytes,
+                publishing::result_media_filename(request, "png"),
+                image.force_document,
+                media_caption,
+            )),
             Err(err) => Err(err),
         },
     };
 
     match rendered {
-        Ok((bytes, name, force_document)) => {
+        Ok((bytes, name, force_document, caption)) => {
             // 对应原版 `if CONFIG.image.save: print(f"Image output: {path}")`：
             // 开关打开时把渲染结果额外落一份到 `<data_dir>/results/`。
-            maybe_save_output(state, &save_name(request, save_ext), &bytes);
-            let caption = format!(
-                "{} {} | 耗时 {}",
-                lang.get_or("checkslaves_report", "测试结果"),
-                request.task.site,
-                koipy_core::export::config::format_duration(result.timeUsed as i64)
-            );
+            maybe_save_output(state, &name, &bytes);
             // 原版 `check.py:318` 的 `reply_to_msg_id=msg.id`：图片回复的是**用户那条指令消息**。
             //
             // 不能拿回执（`bot_msg_id`）当回复目标：入队后 `delete_task_messages`
@@ -182,15 +183,6 @@ pub(crate) async fn publish_result(
             edit(ops, chat_id, bot_msg_id, &text).await;
         }
     }
-}
-
-/// 输出文件名：原版 `{time.strftime('%Y%m%d%H%M%S')}-{site.lstrip('*.')}.{ext}`。
-///
-/// `site` 可能来自规则名并带 `:`，落盘前必须清洗（Windows 非法文件名）。
-fn save_name(request: &crate::miaospeed::task_types::TaskRequest, ext: &str) -> String {
-    let site = request.task.site.trim_start_matches("*.");
-    let site = koipy_core::export::sanitize_file_stem(site);
-    format!("{}-{site}.{ext}", chrono::Local::now().format("%Y%m%d%H%M%S"))
 }
 
 /// 对应原版 `if CONFIG.image.save: print(f"Image output: {path}") else: unlink()`。
@@ -375,17 +367,17 @@ mod tests {
         );
     }
 
-    /// 回归：规则名带 `:` / `/` 时本地图片保存不能因文件名非法而失败。
+    /// 回归：结果文件名保留原版格式，并对规则名里的非法字符做清洗。
     #[test]
-    fn save_name_sanitizes_site() {
+    fn result_media_filename_matches_original() {
         let mut request = crate::miaospeed::task_types::TaskRequest::default();
         request.task.site = "*.example.com".to_string();
-        let name = save_name(&request, "png");
+        let name = publishing::result_media_filename(&request, "png");
         assert!(!name.contains(':'), "文件名不应含冒号: {name}");
         assert!(name.ends_with("-example.com.png"), "实际: {name}");
 
         request.task.site = "rule:name/sub".to_string();
-        let name = save_name(&request, "png");
+        let name = publishing::result_media_filename(&request, "png");
         assert!(!name.contains(':'), "文件名不应含冒号: {name}");
         assert!(name.ends_with("-rule-name-sub.png"), "实际: {name}");
     }

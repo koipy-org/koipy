@@ -314,6 +314,33 @@ pub fn result_json_filename(request: &TaskRequest) -> String {
     format!("{now}-{}-{}.json", request.task.site, request.task.name)
 }
 
+/// 结果图片/视频文件名（原版渲染器：`{export_time}-{site.lstrip('*.')}.{ext}`）。
+#[must_use]
+pub fn result_media_filename(request: &TaskRequest, ext: &str) -> String {
+    let site = request.task.site.trim_start_matches(['*', '.']);
+    let site = koipy_core::export::sanitize_file_stem(site);
+    format!("{}-{site}.{ext}", koipy_core::export::next_export_time())
+}
+
+/// 结果消息 caption：`int(timeUsed)` + 可选总耗时 + trace。
+#[must_use]
+pub fn result_delivery_caption(
+    lang: &LanguagePack,
+    config: &KoiConfig,
+    request: &TaskRequest,
+    result: &TaskResult,
+    with_total_elapsed: bool,
+) -> String {
+    let elapsed = result.timeUsed as i64;
+    let total_elapsed = if with_total_elapsed {
+        (crate::miaospeed::task_types::now_secs() as f64 - request.task.createTime) as i64
+    } else {
+        0
+    };
+    let trace = result_trace_caption(config, request);
+    image_delivery_caption(lang, elapsed, total_elapsed, trace.as_deref())
+}
+
 /// 渲染结果视频（原版 `publishing.py::_publish_video`，`KoiAnimeDraw.draw(frames=60, fps=30)`）。
 ///
 /// 需要环境里有 `ffmpeg`；缺失时返回与原版一致的错误文案，由调用方退化。
@@ -495,7 +522,7 @@ fn py_str(value: &Value) -> String {
     }
 }
 
-/// 对应原版 `check.py::ImageDeliveryPolicy.caption`（guest 结果图的 caption）。
+/// 对应原版 `check.py::ImageDeliveryPolicy.caption`（结果图/文件 caption）。
 ///
 /// `total_elapsed` 为 0 时不拼（Python 的 truthy 判定）；`additional_caption`
 /// 是 watermark trace 打开时的 `#uid_… #timestamp_…` 行。
@@ -830,5 +857,49 @@ mod sort_tests {
             result_trace_caption(&config, &request).as_deref(),
             Some("#uid_42 #timestamp_1699999999")
         );
+    }
+
+    /// `result_delivery_caption`：图片/视频带总耗时，JSON 不带。
+    #[test]
+    fn result_caption_matches_delivery_policy() {
+        let lang = lang();
+        let mut request = TaskRequest::default();
+        request.task.site = "*.example.com".to_string();
+        request.task.creator = Some(42);
+        let mut config = KoiConfig::default();
+        let result = TaskResult {
+            timeUsed: 5.9,
+            ..TaskResult::default()
+        };
+
+        assert_eq!(
+            result_delivery_caption(&lang, &config, &request, &result, false),
+            "⏱️测试耗时= 5s"
+        );
+
+        request.task.createTime = 1.0;
+        let caption = result_delivery_caption(&lang, &config, &request, &result, true);
+        assert!(caption.starts_with("⏱️测试耗时= 5s\n⏱️总体耗时= "), "{caption}");
+
+        config.image.watermark.trace = true;
+        let caption = result_delivery_caption(&lang, &config, &request, &result, false);
+        assert_eq!(caption, "⏱️测试耗时= 5s\n#uid_42 #timestamp_1");
+    }
+
+    /// `result_media_filename`：`{YYYY-MM-DDTHH-MM-SS.mmm}-{site}.png`。
+    #[test]
+    fn media_filename_matches_export_time_format() {
+        let mut request = TaskRequest::default();
+        request.task.site = "*.example.com".to_string();
+        let name = result_media_filename(&request, "png");
+        let (stem, ext) = name.rsplit_once('.').expect("扩展名");
+        assert_eq!(ext, "png");
+        let time = stem.strip_suffix("-example.com").expect("站点后缀");
+        assert_eq!(time.len(), 23, "{time}");
+        for index in [4, 7, 13, 16] {
+            assert_eq!(&time[index..=index], "-", "{time}");
+        }
+        assert_eq!(&time[10..=10], "T", "{time}");
+        assert_eq!(&time[19..=19], ".", "{time}");
     }
 }
