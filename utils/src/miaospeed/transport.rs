@@ -1114,9 +1114,10 @@ async fn dial_ws(
         };
 
         // 建立 HTTP CONNECT 隧道
-        let tcp_stream = http_connect_tunnel(&proxy_addr, target_host, target_port, auth).await?;
+        let _tcp_stream = http_connect_tunnel(&proxy_addr, target_host, target_port, auth).await?;
 
-        // 现在有了一条到目标的 TCP 连接，包装成 TLS 并进行 WebSocket 握手
+        // 注：隧道已建立但后续 tungstenite 使用 URL 直接连接，隧道对应的流在此处被丢弃
+        // TODO: 改进为直接使用建立的 TCP 流做 WebSocket 握手（目前通过 URL 重新连接）
         let mut request = url
             .into_client_request()
             .map_err(|e| Error::Transport(format!("invalid ws request: {e}")))?;

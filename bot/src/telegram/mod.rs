@@ -31,9 +31,6 @@ pub mod guest;
 pub mod invite;
 pub mod ops;
 
-/// 更新队列上限。bot 的突发流量比用户账号大，给一个明确上限避免无界增长。
-const UPDATE_QUEUE_LIMIT: usize = 1024;
-
 /// 内置语言的资源相对路径（对应原版 `load_tr_config` 里的硬编码条目）。
 ///
 /// 原版：
