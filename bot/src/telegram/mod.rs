@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH, Duration};
 
 use grammers_client::message::InputMessage;
 use grammers_client::sender::{ConnectionParams, UpdatesConfiguration};
@@ -30,6 +30,29 @@ pub mod callback;
 pub mod guest;
 pub mod invite;
 pub mod ops;
+
+/// 连接重试配置
+#[derive(Debug, Clone)]
+struct RetryConfig {
+    /// 延迟序列（毫秒）
+    delays: Vec<u64>,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            delays: vec![
+                5_000,      // 5s
+                10_000,     // 10s
+                30_000,     // 30s
+                60_000,     // 1min
+                300_000,    // 5min
+                600_000,    // 10min
+                // 之后保持 10min
+            ],
+        }
+    }
+}
 
 /// 内置语言的资源相对路径（对应原版 `load_tr_config` 里的硬编码条目）。
 ///
@@ -187,6 +210,45 @@ pub struct ProbeReport {
     pub display_name: String,
 }
 
+/// 带指数退避的登录重试
+async fn bot_sign_in_with_retry(
+    client: &Client,
+    credentials: &BotCredentials,
+    retry_config: &RetryConfig,
+) -> Result<grammers_client::peer::User> {
+    let mut attempt = 0;
+
+    loop {
+        attempt += 1;
+        info!(attempt, "第 {} 次尝试登录 Telegram", attempt);
+
+        match client.bot_sign_in(&credentials.bot_token, &credentials.api_hash).await {
+            Ok(user) => {
+                info!(attempt, "登录成功");
+                return Ok(user);
+            }
+            Err(err) => {
+                // 获取延迟时间（后续保持最后一个值）
+                let delay_ms = if attempt - 1 < retry_config.delays.len() {
+                    retry_config.delays[attempt - 1]
+                } else {
+                    retry_config.delays[retry_config.delays.len() - 1]
+                };
+
+                warn!(
+                    attempt,
+                    delay_ms,
+                    error = %err,
+                    "登录失败，将在 {} 毫秒后重试",
+                    delay_ms
+                );
+
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+        }
+    }
+}
+
 /// 运行到 `shutdown` 完成。
 ///
 /// 生命周期是显式的：没有原版那种 import 期副作用，
@@ -203,6 +265,8 @@ pub async fn run(
         "正在连接 Telegram"
     );
 
+    let retry_config = RetryConfig::default();
+
     let session = Arc::new(MemorySession::default());
     let pool = SenderPool::with_configuration(
         Arc::clone(&session),
@@ -218,13 +282,7 @@ pub async fn run(
     let runner_task: JoinHandle<()> = tokio::spawn(async move { runner.run().await });
     let client = Client::new(handle);
 
-    let me = match client.bot_sign_in(&credentials.bot_token, &credentials.api_hash).await {
-        Ok(user) => user,
-        Err(err) => {
-            runner_task.abort();
-            return Err(Error::SignIn(err.to_string()));
-        }
-    };
+    let me = bot_sign_in_with_retry(&client, &credentials, &retry_config).await?;
 
     let bot_id = me.id().bare_id().unwrap_or_default();
     let username = me.username().map(str::to_string).unwrap_or_else(|| me.full_name());
