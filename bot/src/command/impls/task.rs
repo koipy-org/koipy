@@ -196,6 +196,7 @@ pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
             return vec![Action::plain(super::lang_text(state, "invite_18"))];
         }
         entry.invite = true;
+        entry.invite_target_uid = Some(ctx.reply_to_sender_id.unwrap_or(actor));
         if let Some(request) = entry.request.as_mut() {
             request
                 .task
@@ -238,6 +239,7 @@ pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
             return vec![Action::InviteStart {
                 target_chat_id: ctx.chat_id,
                 target_message_id: target_id as i32,
+                target_user_id: ctx.reply_to_sender_id.unwrap_or(actor),
                 owner_id: actor,
                 owner_name: ctx.sender_username.clone().unwrap_or_else(|| actor.to_string()),
             }];
@@ -474,6 +476,28 @@ mod tests {
             matches!(&actions[0], Action::InviteStart { .. }),
             "有后端+排序后应直接出深链，实际: {actions:?}"
         );
+    }
+
+    /// 邀请会话按被回复的用户建键，未回复时才落到发起人自己。
+    #[test]
+    fn invite_session_targets_replied_user() {
+        let st = state_with_slaves(0);
+        let mut c = ctx_at("/invite?slave=local&sort=订阅原序 test", 24, 1);
+        c.chat_kind = ChatKind::Group;
+        c.reply_to_message_id = Some(41);
+        c.reply_to_sender_id = Some(777);
+        let actions = task_stub(&c, &st);
+        match &actions[0] {
+            Action::InviteStart {
+                target_user_id,
+                owner_id,
+                ..
+            } => {
+                assert_eq!(*target_user_id, 777);
+                assert_eq!(*owner_id, 2);
+            }
+            other => panic!("应直接出深链，实际: {other:?}"),
+        }
     }
 
     #[test]

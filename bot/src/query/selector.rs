@@ -428,6 +428,8 @@ pub struct SelectionCache {
     pub suburl: Option<Vec<u8>>,
     /// 是否 invite 流程（原版 `invite` 键）。
     pub invite: bool,
+    /// 邀请目标用户 ID（会话键；无回复时是发起人自己）。
+    pub invite_target_uid: Option<i64>,
     /// 待提交的任务请求（原版 `SLAVE_REQ_CACHE[msg_key]`）。
     pub request: Option<TaskRequest>,
 }

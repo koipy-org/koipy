@@ -66,6 +66,8 @@ impl Default for RetryConfig {
 pub const BUILTIN_ZH_CN: &str = "zh_CN";
 pub const BUILTIN_EN_US: &str = "en_us";
 const BUILTIN_EN_US_RESOURCE: &str = "resources/localization/en-us.yml";
+/// 订阅文件大小上限（原版 `bot/config.py::SUB_SIZE_LIMIT`）。
+const SUB_SIZE_LIMIT: i64 = 10 * 1024 * 1024;
 
 /// 可选语言表：键 = 语言码，值 = 该语言的资源文件相对路径（`None` 表示内置内容）。
 ///
@@ -473,7 +475,32 @@ async fn handle_update(
             // （原版 `get_url_from_invite` 是一个独立的 message handler，
             // 在普通指令分发之前把消息截走）。
             if context.chat_kind == ChatKind::Private && invite::invite_waiting_for(context.chat_id) {
-                let document = download_message_bytes(client, &message, "invite").await;
+                // 只接受文档；文件名作为订阅来源名，超限直接拒绝。
+                let mut document = None;
+                if let Some(grammers_client::media::Media::Document(media)) = message.media()
+                    && is_plain_document(&media)
+                {
+                    if media.size().is_some_and(|size| size as i64 > SUB_SIZE_LIMIT) {
+                        let body = state
+                            .language()
+                            .get_or("file_too_large", "❌ 文件过大，请上传小于10MB的文件")
+                            .to_string();
+                        send_reply(client, &message, body, Format::Plain, parse_mode).await?;
+                        return Ok(false);
+                    }
+                    let name = media.name().unwrap_or("subscription.yaml").to_string();
+                    match download_message_bytes(client, &message, "invite").await {
+                        Some(bytes) => document = Some(invite::InviteDocument { name, bytes }),
+                        None => {
+                            let body = state
+                                .language()
+                                .get_or("subget_err", "❌获取订阅失败，出错域名:")
+                                .to_string();
+                            send_reply(client, &message, body, Format::Plain, parse_mode).await?;
+                            return Ok(false);
+                        }
+                    }
+                }
                 match invite::deliver_invite_input(state, context.chat_id, &context.text, document) {
                     invite::InviteDelivery::Delivered => return Ok(false),
                     invite::InviteDelivery::Reply(key) => {
@@ -629,6 +656,23 @@ async fn download_message_bytes(
     }
 }
 
+/// 仅接受普通文档（pyrogram `message.document` 不含音视频/贴纸）。
+fn is_plain_document(media: &grammers_client::media::Document) -> bool {
+    let Some(tl::enums::Document::Document(document)) = &media.raw.document else {
+        return false;
+    };
+    !document.attributes.iter().any(|attr| {
+        matches!(
+            attr,
+            tl::enums::DocumentAttribute::Audio(_)
+                | tl::enums::DocumentAttribute::Video(_)
+                | tl::enums::DocumentAttribute::Sticker(_)
+                | tl::enums::DocumentAttribute::CustomEmoji(_)
+                | tl::enums::DocumentAttribute::Animated
+        )
+    })
+}
+
 /// 缓存任务回复里的订阅文档，供请求构造与执行期复用。
 async fn cache_reply_subdoc(
     client: &Client,
@@ -645,7 +689,6 @@ async fn cache_reply_subdoc(
     crate::cache::store_reply_document(context.chat_id, reply.id(), document.id);
 
     let lang = state.language();
-    const SUB_SIZE_LIMIT: i64 = 10 * 1024 * 1024;
     if document.size > SUB_SIZE_LIMIT {
         let text = lang
             .get_or("file_too_large", "❌ 文件过大，请上传小于10MB的文件")
@@ -731,6 +774,25 @@ fn context_from_message(message: &grammers_client::message::Message) -> MessageC
     }
 }
 
+/// 提取消息所在话题 ID（对应 pyrogram `message_thread_id`）。
+pub(crate) fn message_topic_id(message: &grammers_client::message::Message) -> Option<i32> {
+    let tl::enums::Message::Message(raw) = &message.raw else {
+        return None;
+    };
+    topic_id_from_header(raw.reply_to.as_ref())
+}
+
+/// 从 reply 头取话题 ID（`forum_topic` 才有意义）。
+fn topic_id_from_header(reply: Option<&tl::enums::MessageReplyHeader>) -> Option<i32> {
+    let Some(tl::enums::MessageReplyHeader::Header(header)) = reply else {
+        return None;
+    };
+    if !header.forum_topic {
+        return None;
+    }
+    header.reply_to_top_id.or(header.reply_to_msg_id).or(Some(1))
+}
+
 /// 是否任务类指令（原版 `TASK_HANDLER_LIST`，即按配置动态增删后的清单）。
 ///
 /// 注意不能用内置常量 `TASK_HANDLERS`：配置里 `rule: ping` 新建的 `/ping`
@@ -739,12 +801,13 @@ fn is_task_handler(name: &str, config: &koipy_core::config::KoiConfig) -> bool {
     crate::command::impls::task_handler_list(config).contains(name)
 }
 
-/// 该 `chat_id` 是否私聊（原版 `message.chat.type == ChatType.PRIVATE`）。
-pub(crate) fn is_private_chat(chat_id: i64) -> bool {
-    matches!(
-        grammers_client::session::types::PeerId::from_bot_api_dialog_id(chat_id).map(|p| p.kind()),
-        Some(grammers_client::session::types::PeerKind::User)
-    )
+/// 按 chat_id 判定会话类型（hook 上下文等无 Message 的场景）。
+pub(crate) fn chat_kind_of(chat_id: i64) -> ChatKind {
+    match PeerId::from_bot_api_dialog_id(chat_id).map(|peer| peer.kind()) {
+        Some(PeerKind::User) => ChatKind::Private,
+        Some(PeerKind::Chat) => ChatKind::Group,
+        Some(PeerKind::Channel) | None => ChatKind::Channel,
+    }
 }
 
 /// 需要「被回复消息文本」兜底的指令：任务类 + `/re`
@@ -1116,6 +1179,7 @@ async fn send_action(
         Action::InviteStart {
             target_chat_id,
             target_message_id,
+            target_user_id,
             owner_id,
             owner_name: _,
         } => {
@@ -1127,8 +1191,11 @@ async fn send_action(
                 crate::telegram::invite::InviteTarget {
                     target_chat_id,
                     target_message_id,
+                    command_message_id: message.id(),
+                    target_user_id,
                     owner_id,
                     owner_name,
+                    topic_id: crate::telegram::message_topic_id(message),
                 },
             )
             .await?;
@@ -1389,7 +1456,7 @@ pub(crate) async fn run_selected_task_job(
         sender_id: request.task.creator,
         sender_username: None,
         text: String::new(),
-        chat_kind: crate::command::ChatKind::Private,
+        chat_kind: chat_kind_of(chat_id),
         reply_to_message_id: None,
         reply_to_sender_id: None,
         replies_to_bot: false,
@@ -1607,6 +1674,43 @@ mod parse_mode_tests {
         let a = next_random_id();
         let b = next_random_id();
         assert!(b > a, "random_id 必须单调递增，避免 Telegram 去重吞消息");
+    }
+
+    fn reply_header(
+        forum_topic: bool,
+        reply_to_msg_id: Option<i32>,
+        reply_to_top_id: Option<i32>,
+    ) -> tl::enums::MessageReplyHeader {
+        tl::enums::MessageReplyHeader::Header(tl::types::MessageReplyHeader {
+            reply_to_scheduled: false,
+            forum_topic,
+            quote: false,
+            reply_to_ephemeral: false,
+            reply_to_msg_id,
+            reply_to_peer_id: None,
+            reply_from: None,
+            reply_media: None,
+            reply_to_top_id,
+            quote_text: None,
+            quote_entities: None,
+            quote_offset: None,
+            todo_item_id: None,
+            poll_option: None,
+            quote_rich: None,
+        })
+    }
+
+    /// 与 pyrogram 的 `message_thread_id` 推导保持一致。
+    #[test]
+    fn topic_id_prefers_top_id_then_message_id_then_general() {
+        assert_eq!(topic_id_from_header(None), None);
+        assert_eq!(topic_id_from_header(Some(&reply_header(false, Some(7), None))), None);
+        assert_eq!(
+            topic_id_from_header(Some(&reply_header(true, Some(7), Some(42)))),
+            Some(42)
+        );
+        assert_eq!(topic_id_from_header(Some(&reply_header(true, Some(7), None))), Some(7));
+        assert_eq!(topic_id_from_header(Some(&reply_header(true, None, None))), Some(1));
     }
 }
 

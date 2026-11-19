@@ -19,7 +19,7 @@ use koipy_core::config::model::{KoiConfig, Rule, RuntimeCfg};
 
 use crate::cache::PROCESS_CACHES;
 use crate::cache_invite::{
-    InviteInput, InvitePayload, cleanup_invite_caches, get_invite_session, pop_invite_session_if_current,
+    InviteInput, InviteOrigin, InvitePayload, cleanup_invite_caches, get_invite_session, pop_invite_session_if_current,
     put_invite_session,
 };
 use crate::query::{
@@ -44,6 +44,13 @@ pub enum InviteDelivery {
     Delivered,
     /// 需要回一条文案（语言包键名）。
     Reply(&'static str),
+}
+
+/// 被邀请方上传的订阅文档（文件名作为订阅来源名）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InviteDocument {
+    pub name: String,
+    pub bytes: Vec<u8>,
 }
 
 /// 2.1.1 的 `RUNTIME_URL_FIELDS`：邀请展示里需要脱敏的 runtime 字段。
@@ -146,9 +153,14 @@ pub async fn run_invite_pass(client: Client, state: Arc<AppState>, chat_id: i64,
             .await;
         return;
     };
-    let (invite_key, source, bot_msg) = {
+    let (invite_key, source, origin, bot_msg) = {
         let guard = session.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        (guard.invite_key.clone(), guard.source_msg, guard.bot_msg)
+        (
+            guard.invite_key.clone(),
+            guard.source_msg,
+            guard.origin.clone(),
+            guard.bot_msg,
+        )
     };
     if invite_key != subtext[0] {
         tracing::info!(uid, session_key = %invite_key, got = %subtext[0], "邀请会话密钥不匹配");
@@ -162,14 +174,19 @@ pub async fn run_invite_pass(client: Client, state: Arc<AppState>, chat_id: i64,
             .await;
         return;
     }
-    let (Some(source), Some(bot_msg)) = (source, bot_msg) else {
+    let Some(bot_msg) = bot_msg else {
         tracing::warn!("邀请会话缺少消息句柄");
+        pop_invite_session_if_current(&PROCESS_CACHES, &uid, &session);
+        return;
+    };
+    let Some(origin) = origin.or_else(|| source.map(InviteOrigin::from_handle)) else {
+        tracing::warn!("邀请会话缺少来源坐标");
         pop_invite_session_if_current(&PROCESS_CACHES, &uid, &session);
         return;
     };
 
     // 选择器缓存的请求（原版 `SLAVE_REQ_CACHE.pop(msg_key)` + `ACCEPT_CACHE.get(msg_key)`）。
-    let msg_key = format!("{}:{}", source.chat_id, source.message_id);
+    let msg_key = format!("{}:{}", origin.chat_id, origin.command_message_id);
     let mut entry = state.selection_cache(&msg_key).unwrap_or_default();
     let mut request = entry.request.clone().unwrap_or_default();
 
@@ -269,14 +286,13 @@ pub async fn run_invite_pass(client: Client, state: Arc<AppState>, chat_id: i64,
         }
     };
 
-    // 成功：回执 + 返回原对话按钮（非私聊才给链接按钮）。
-    let buttons = if crate::telegram::is_private_chat(source.chat_id) {
-        None
-    } else {
-        let back = text("invite_16", "🔙返回原对话");
-        let url = format!("https://t.me/c/{}", source.chat_id.unsigned_abs());
-        Some(vec![vec![crate::query::InlineButton::url(&back, url)]])
-    };
+    // 成功：确认回执发给被邀请人，任务回执留在原会话。
+    let buttons = origin.back_url().map(|url| {
+        vec![vec![crate::query::InlineButton::url(
+            &text("invite_16", "🔙返回原对话"),
+            url,
+        )]]
+    });
     let _ = ops
         .send_text(
             chat_id,
@@ -298,12 +314,18 @@ pub async fn run_invite_pass(client: Client, state: Arc<AppState>, chat_id: i64,
     // 排序 / 测项 / 后端落到请求上（与 `submit_from_cache` 共用同一套）。
     crate::telegram::callback::apply_selection_cache(&entry, &mut request, &config);
     match &input.data {
-        InvitePayload::Document(_) => request.task.url = format!("invite://{}", input.raw),
+        InvitePayload::Document(bytes) => {
+            let url = format!("invite://{invite_key}/{}", input.raw);
+            let raw = String::from_utf8_lossy(bytes).to_string();
+            crate::cache::store_sub_raw(&url, &raw, crate::miaospeed::task_types::now_secs());
+            request.task.url = url;
+            request.task.site = input.raw.clone();
+        }
         InvitePayload::Urls(urls) => {
             request.task.url = urls.first().cloned().unwrap_or_default();
+            request.task.site = koipy_core::cleaner::parse_site(&input.raw);
         }
     }
-    request.task.site = koipy_core::cleaner::parse_site(&input.raw);
     request.task.addons.insert(
         "start_params".to_string(),
         serde_json::Value::Array(
@@ -317,21 +339,52 @@ pub async fn run_invite_pass(client: Client, state: Arc<AppState>, chat_id: i64,
         .task
         .addons
         .insert("is_invite".to_string(), serde_json::Value::Bool(true));
-    request.task.creator = Some(chat_id);
-    request.task.messageID = Some(i64::from(source.message_id));
-    request.task.chatID = Some(source.chat_id);
-    entry.request = Some(request.clone());
-    state.set_selection_cache(&msg_key, entry);
+    if let Some(topic_id) = origin.topic_id {
+        request
+            .task
+            .addons
+            .insert("topic_id".to_string(), serde_json::Value::from(topic_id));
+    }
+    // 创建者沿用 /invite 指令发送者，避免被邀请方覆盖。
+    if request.task.taskID.is_empty() {
+        request.task.taskID = crate::miaospeed::task_types::new_task_id();
+    }
+    request.task.messageID = Some(i64::from(origin.message_id));
+    request.task.chatID = Some(origin.chat_id);
+    state.remove_selection_cache(&msg_key);
+
+    // 任务回执发回原会话（原版 `submit_chat` 用 `mes` 作 reply 目标）。
+    let lang = state.language();
+    let receipt_text = crate::query::submission_text(&lang, &request);
+    let receipt_buttons = crate::query::submission_keyboard(&lang, &request);
+    let Ok(receipt_id) = ops
+        .send_text_in_thread(
+            origin.chat_id,
+            &receipt_text,
+            Some(&receipt_buttons),
+            Some(origin.message_id),
+            origin.topic_id,
+        )
+        .await
+    else {
+        tracing::warn!(chat_id = origin.chat_id, "邀请任务回执发送失败");
+        return;
+    };
 
     // 交棒：原版 `ScriptSelector.accept` → `ok` → 提交。这里用「执行已构造请求」
     // 那条通路（`run_selected_task_job` 吃现成的 `TaskRequest`，不会重新规划）。
-    crate::telegram::run_selected_task_job(client, state, chat_id, success_id, request).await;
+    crate::telegram::run_selected_task_job(client, state, origin.chat_id, receipt_id, request).await;
 }
 
 /// 对应 `invite.py::get_url_from_invite`：把被邀请方发的订阅交给等待中的会话。
 ///
 /// `document` 是被邀请方上传的订阅文档字节（没有则为 `None`）。
-pub fn deliver_invite_input(state: &AppState, chat_id: i64, text: &str, document: Option<Vec<u8>>) -> InviteDelivery {
+pub fn deliver_invite_input(
+    state: &AppState,
+    chat_id: i64,
+    text: &str,
+    document: Option<InviteDocument>,
+) -> InviteDelivery {
     let uid = chat_id.to_string();
     let Some(session) = get_invite_session(&PROCESS_CACHES, &uid) else {
         return InviteDelivery::NotInvite;
@@ -349,12 +402,19 @@ pub fn deliver_invite_input(state: &AppState, chat_id: i64, text: &str, document
 
     let parts: Vec<String> = text.split_whitespace().map(str::to_string).collect();
 
-    if let Some(bytes) = document {
+    if let Some(document) = document {
+        if document.bytes.is_empty() {
+            return InviteDelivery::Reply("subget_err");
+        }
         let include = parts.first().cloned().unwrap_or_default();
         let exclude = parts.get(1).cloned().unwrap_or_default();
-        let raw = "subscription.yaml".to_string();
+        let raw = if document.name.trim().is_empty() {
+            "subscription.yaml".to_string()
+        } else {
+            document.name
+        };
         let _ = queue.send(InviteInput {
-            data: InvitePayload::Document(bytes),
+            data: InvitePayload::Document(document.bytes),
             include,
             exclude,
             raw,
@@ -423,8 +483,13 @@ fn url_domain(url: &str) -> String {
 pub struct InviteTarget {
     pub target_chat_id: i64,
     pub target_message_id: i32,
+    /// 原始指令消息（选择器缓存键）。
+    pub command_message_id: i32,
+    /// 被邀请方用户 ID（会话键）。
+    pub target_user_id: i64,
     pub owner_id: i64,
     pub owner_name: String,
+    pub topic_id: Option<i32>,
 }
 
 /// 对应 `selector.py::Invite.invite`：回深链键盘 + 建立邀请会话。
@@ -453,16 +518,21 @@ pub async fn start_invite(client: &Client, state: &Arc<AppState>, target: Invite
         lang.get_or("invite_2", "为您创建了一个测试任务，请选择测试的类型:"),
     );
     let bot_msg_id = ops
-        .send_text(
+        .send_text_in_thread(
             target.target_chat_id,
             &body,
             Some(&keyboard),
             Some(target.target_message_id),
+            target.topic_id,
         )
         .await?;
 
+    let (chat_kind, chat_username) = ops
+        .chat_info(target.target_chat_id)
+        .await
+        .unwrap_or_else(|| (crate::telegram::chat_kind_of(target.target_chat_id), None));
     let session = Arc::new(std::sync::Mutex::new(crate::cache_invite::InviteSession::new(
-        target.owner_id.to_string(),
+        target.target_user_id.to_string(),
         invite_key,
     )));
     {
@@ -471,12 +541,20 @@ pub async fn start_invite(client: &Client, state: &Arc<AppState>, target: Invite
             chat_id: target.target_chat_id,
             message_id: target.target_message_id,
         });
+        guard.origin = Some(InviteOrigin::new(
+            target.target_chat_id,
+            target.target_message_id,
+            target.command_message_id,
+            chat_kind,
+            chat_username,
+            target.topic_id,
+        ));
         guard.bot_msg = Some(crate::cache::MessageHandle {
             chat_id: target.target_chat_id,
             message_id: bot_msg_id,
         });
     }
-    put_invite_session(&PROCESS_CACHES, &target.owner_id.to_string(), session);
+    put_invite_session(&PROCESS_CACHES, &target.target_user_id.to_string(), session);
     Ok(())
 }
 
@@ -601,6 +679,79 @@ mod tests {
             InvitePayload::Urls(urls) => assert_eq!(urls, vec!["https://a.b/sub".to_string()]),
             other => panic!("应为 Urls，实际 {other:?}"),
         }
+    }
+
+    /// 文档输入沿用真实文件名，并把 caption 的两个位置参数当过滤器。
+    #[test]
+    fn deliver_document_keeps_name_and_filters() {
+        let state = AppState::new(
+            koipy_core::config::model::KoiConfig::default(),
+            crate::state::builtin_language(),
+        );
+        let uid = 900_123_456_i64;
+        let session = Arc::new(std::sync::Mutex::new(crate::cache_invite::InviteSession::new(
+            uid.to_string(),
+            "k",
+        )));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let mut guard = session.lock().unwrap();
+            guard.state = "waiting".to_string();
+            guard.queue = Some(tx);
+        }
+        put_invite_session(&PROCESS_CACHES, &uid.to_string(), session);
+
+        let delivered = deliver_invite_input(
+            &state,
+            uid,
+            "香港 直连",
+            Some(InviteDocument {
+                name: "my-subscription.yaml".to_string(),
+                bytes: b"proxies: []".to_vec(),
+            }),
+        );
+        assert_eq!(delivered, InviteDelivery::Delivered);
+        let input = rx.try_recv().expect("应投递到等待队列");
+        assert_eq!(input.raw, "my-subscription.yaml");
+        assert_eq!(input.include, "香港");
+        assert_eq!(input.exclude, "直连");
+        assert!(matches!(input.data, InvitePayload::Document(_)));
+
+        let _ = crate::cache_invite::pop_invite_session(&PROCESS_CACHES, &uid.to_string());
+    }
+
+    /// 空文档按原版回 `subget_err`。
+    #[test]
+    fn deliver_empty_document_reports_error() {
+        let state = AppState::new(
+            koipy_core::config::model::KoiConfig::default(),
+            crate::state::builtin_language(),
+        );
+        let uid = 900_123_457_i64;
+        let session = Arc::new(std::sync::Mutex::new(crate::cache_invite::InviteSession::new(
+            uid.to_string(),
+            "k",
+        )));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let mut guard = session.lock().unwrap();
+            guard.state = "waiting".to_string();
+            guard.queue = Some(tx);
+        }
+        put_invite_session(&PROCESS_CACHES, &uid.to_string(), session);
+
+        let delivered = deliver_invite_input(
+            &state,
+            uid,
+            "",
+            Some(InviteDocument {
+                name: "empty.yaml".to_string(),
+                bytes: Vec::new(),
+            }),
+        );
+        assert_eq!(delivered, InviteDelivery::Reply("subget_err"));
+
+        let _ = crate::cache_invite::pop_invite_session(&PROCESS_CACHES, &uid.to_string());
     }
 
     /// 2.1.1：邀请规则展示必须遮蔽 pingURL / speedFiles。

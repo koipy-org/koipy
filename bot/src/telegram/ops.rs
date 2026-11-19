@@ -9,8 +9,9 @@
 //! 缓存未命中时回退到 ambient authority（access_hash=0，bot 对已见过 peer 可用）。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::future::BoxFuture;
 use grammers_client::Client;
@@ -26,6 +27,145 @@ use crate::queue::SystemClock;
 
 /// cron 周期（原版由 pyrogram dispatcher 约每秒触发一次）。
 const CRON_INTERVAL: Duration = Duration::from_secs(1);
+
+/// MTProto 发送用的随机消息 ID（只需进程内唯一）。
+fn next_random_id() -> i64 {
+    static COUNTER: AtomicI64 = AtomicI64::new(1);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    now ^ COUNTER.fetch_add(1, Ordering::SeqCst)
+}
+
+/// 话题消息的 reply 头（同时在 `top_msg_id` 里带话题 ID）。
+fn input_reply_to(reply_to: Option<i32>, topic_id: Option<i32>) -> Option<tl::enums::InputReplyTo> {
+    let topic = topic_id?;
+    Some(tl::enums::InputReplyTo::Message(tl::types::InputReplyToMessage {
+        reply_to_msg_id: reply_to.filter(|id| *id > 0).unwrap_or(topic),
+        top_msg_id: Some(topic),
+        reply_to_peer_id: None,
+        quote_text: None,
+        quote_entities: None,
+        quote_offset: None,
+        monoforum_peer_id: None,
+        todo_item_id: None,
+        poll_option: None,
+        quote_rich: None,
+    }))
+}
+
+/// 从 `messages.sendMessage/sendMedia` 的返回里取出新消息 ID。
+fn sent_message_id(updates: tl::enums::Updates, random_id: i64) -> Option<i32> {
+    use tl::enums::{Update, Updates};
+    match updates {
+        Updates::UpdateShortSentMessage(sent) => Some(sent.id),
+        Updates::UpdateShortMessage(short) => Some(short.id),
+        Updates::UpdateShortChatMessage(short) => Some(short.id),
+        Updates::Updates(payload) => {
+            let mut last = None;
+            for update in payload.updates {
+                match update {
+                    Update::MessageId(message) if message.random_id == random_id => return Some(message.id),
+                    Update::NewMessage(message) => {
+                        if let tl::enums::Message::Message(raw) = message.message {
+                            last = Some(raw.id);
+                        }
+                    }
+                    Update::NewChannelMessage(message) => {
+                        if let tl::enums::Message::Message(raw) = message.message {
+                            last = Some(raw.id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            last
+        }
+        Updates::Combined(payload) => {
+            let mut last = None;
+            for update in payload.updates {
+                match update {
+                    Update::MessageId(message) if message.random_id == random_id => return Some(message.id),
+                    Update::NewMessage(message) => {
+                        if let tl::enums::Message::Message(raw) = message.message {
+                            last = Some(raw.id);
+                        }
+                    }
+                    Update::NewChannelMessage(message) => {
+                        if let tl::enums::Message::Message(raw) = message.message {
+                            last = Some(raw.id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            last
+        }
+        Updates::UpdateShort(payload) => match payload.update {
+            Update::NewMessage(message) => match message.message {
+                tl::enums::Message::Message(raw) => Some(raw.id),
+                _ => None,
+            },
+            Update::NewChannelMessage(message) => match message.message {
+                tl::enums::Message::Message(raw) => Some(raw.id),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn uploaded_photo_media(uploaded: grammers_client::media::Uploaded) -> tl::enums::InputMedia {
+    tl::types::InputMediaUploadedPhoto {
+        spoiler: false,
+        live_photo: false,
+        file: uploaded.raw,
+        stickers: None,
+        ttl_seconds: None,
+        video: None,
+    }
+    .into()
+}
+
+fn uploaded_document_media(
+    uploaded: grammers_client::media::Uploaded,
+    name: &str,
+    force_file: bool,
+) -> tl::enums::InputMedia {
+    tl::types::InputMediaUploadedDocument {
+        nosound_video: false,
+        force_file,
+        spoiler: false,
+        file: uploaded.raw,
+        thumb: None,
+        mime_type: media_mime(name),
+        attributes: vec![
+            tl::types::DocumentAttributeFilename {
+                file_name: name.to_string(),
+            }
+            .into(),
+        ],
+        stickers: None,
+        video_cover: None,
+        video_timestamp: None,
+        ttl_seconds: None,
+    }
+    .into()
+}
+
+/// 按扩展名推断 MIME（与 grammers `InputMessage::document` 一致）。
+fn media_mime(name: &str) -> String {
+    match name.rsplit('.').next().map(str::to_ascii_lowercase).as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("mp4") => "video/mp4",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
 
 /// grammers 消息操作实现。
 #[derive(Clone)]
@@ -62,6 +202,24 @@ impl TelegramOps {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(chat_id, chat);
         }
+    }
+
+    /// 解析会话类型与公开用户名（邀请坐标的返回链接用）。
+    pub async fn chat_info(&self, chat_id: i64) -> Option<(crate::command::ChatKind, Option<String>)> {
+        let peer = self.peer(chat_id).await.ok()?;
+        // grammers 把超级群也归到 `Peer::Group`，类型必须按 `PeerId` 判定。
+        let kind = match peer.id.kind() {
+            PeerKind::User => crate::command::ChatKind::Private,
+            PeerKind::Chat => crate::command::ChatKind::Group,
+            PeerKind::Channel => crate::command::ChatKind::Channel,
+        };
+        let username = self
+            .client
+            .resolve_peer(peer)
+            .await
+            .ok()
+            .and_then(|resolved| resolved.username().map(str::to_string));
+        Some((kind, username))
     }
 
     async fn peer(&self, chat_id: i64) -> Result<PeerRef> {
@@ -114,6 +272,52 @@ impl TelegramOps {
         Ok(sent.id())
     }
 
+    /// 发一条文本到指定话题；无话题时退回普通发送。
+    pub async fn send_text_in_thread(
+        &self,
+        chat_id: i64,
+        text: &str,
+        buttons: Option<&[Vec<crate::query::InlineButton>]>,
+        reply_to: Option<i32>,
+        topic_id: Option<i32>,
+    ) -> Result<i32> {
+        if topic_id.is_none() {
+            return self.send_text(chat_id, text, buttons, reply_to).await;
+        }
+        let peer = self.peer(chat_id).await?;
+        let (body, entities) = super::parse_plain(text, self.parse_mode);
+        let random_id = next_random_id();
+        let updates = self
+            .client
+            .invoke(&tl::functions::messages::SendMessage {
+                no_webpage: true,
+                silent: false,
+                background: false,
+                clear_draft: false,
+                noforwards: false,
+                update_stickersets_order: false,
+                invert_media: false,
+                allow_paid_floodskip: false,
+                peer: peer.into(),
+                reply_to: input_reply_to(reply_to, topic_id),
+                message: body,
+                random_id,
+                reply_markup: buttons.map(markup_from_buttons).map(|markup| markup.raw),
+                entities: if entities.is_empty() { None } else { Some(entities) },
+                schedule_date: None,
+                schedule_repeat_period: None,
+                send_as: None,
+                quick_reply_shortcut: None,
+                effect: None,
+                allow_paid_stars: None,
+                suggested_post: None,
+                rich_message: None,
+            })
+            .await
+            .map_err(Error::from)?;
+        sent_message_id(updates, random_id).ok_or_else(|| Error::SignIn("发送消息后未能取到消息 ID".to_string()))
+    }
+
     /// 退出群组/频道（对应原版 `client.leave_chat(chat_id)`）。
     ///
     /// grammers 的 `Client::delete_dialog` 内部按 peer 类型分派
@@ -137,6 +341,11 @@ impl TelegramOps {
     /// TL 层面就是 `messages.SetTyping`（只影响 UI，不产生消息，失败也无害）；
     /// 与原版一致：**错误只记日志、不向上传播**，绝不能因为这条提示失败就中断发送。
     pub async fn send_chat_action(&self, chat_id: i64, document: bool) -> Result<()> {
+        self.send_chat_action_in_thread(chat_id, document, None).await
+    }
+
+    /// 带话题的 chat action（话题内发送前调用）。
+    pub async fn send_chat_action_in_thread(&self, chat_id: i64, document: bool, topic_id: Option<i32>) -> Result<()> {
         let peer = self.peer(chat_id).await?;
         let action = if document {
             tl::enums::SendMessageAction::SendMessageUploadDocumentAction(tl::types::SendMessageUploadDocumentAction {
@@ -151,7 +360,7 @@ impl TelegramOps {
             .client
             .invoke(&tl::functions::messages::SetTyping {
                 peer: peer.into(),
-                top_msg_id: None,
+                top_msg_id: topic_id,
                 action,
             })
             .await
@@ -193,14 +402,53 @@ impl TelegramOps {
         caption: Option<&str>,
         force_document: bool,
     ) -> Result<(i64, i32)> {
+        self.send_media_in_thread(chat_id, reply_to, data, name, caption, force_document, None)
+            .await
+    }
+
+    /// 带话题的图片/文件发送。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_media_in_thread(
+        &self,
+        chat_id: i64,
+        reply_to: i32,
+        data: &[u8],
+        name: &str,
+        caption: Option<&str>,
+        force_document: bool,
+        topic_id: Option<i32>,
+    ) -> Result<(i64, i32)> {
         let peer = self.peer(chat_id).await?;
-        self.send_chat_action(chat_id, force_document).await?;
+        self.send_chat_action_in_thread(chat_id, force_document, topic_id)
+            .await?;
         let mut cursor = data;
         let uploaded = self
             .client
             .upload_stream(&mut cursor, data.len(), name.to_string())
             .await
             .map_err(|e| Error::SignIn(format!("图片上传失败: {e}")))?;
+        if let Some(topic_id) = topic_id {
+            let media = if force_document {
+                uploaded_document_media(uploaded, name, false)
+            } else {
+                uploaded_photo_media(uploaded)
+            };
+            let (caption_text, caption_entities) = match caption {
+                Some(text) => super::parse_plain(text, self.parse_mode),
+                None => (String::new(), Vec::new()),
+            };
+            return self
+                .send_raw_media(
+                    chat_id,
+                    reply_to,
+                    Some(topic_id),
+                    media,
+                    &caption_text,
+                    caption_entities,
+                    None,
+                )
+                .await;
+        }
         let base = if force_document {
             InputMessage::new().document(uploaded)
         } else {
@@ -212,6 +460,56 @@ impl TelegramOps {
         }
         let sent = self.client.send_message(peer, input).await.map_err(Error::from)?;
         Ok((sent.peer_id().bot_api_dialog_id_unchecked(), sent.id()))
+    }
+
+    /// 原始 TL 发送媒体（用于带 `top_msg_id` 的话题）。
+    #[allow(clippy::too_many_arguments)]
+    async fn send_raw_media(
+        &self,
+        chat_id: i64,
+        reply_to: i32,
+        topic_id: Option<i32>,
+        media: tl::enums::InputMedia,
+        caption: &str,
+        caption_entities: Vec<tl::enums::MessageEntity>,
+        reply_markup: Option<tl::enums::ReplyMarkup>,
+    ) -> Result<(i64, i32)> {
+        let peer = self.peer(chat_id).await?;
+        let random_id = next_random_id();
+        let updates = self
+            .client
+            .invoke(&tl::functions::messages::SendMedia {
+                silent: false,
+                background: false,
+                clear_draft: false,
+                noforwards: false,
+                update_stickersets_order: false,
+                invert_media: false,
+                allow_paid_floodskip: false,
+                peer: peer.into(),
+                reply_to: input_reply_to((reply_to > 0).then_some(reply_to), topic_id),
+                media,
+                message: caption.to_string(),
+                random_id,
+                reply_markup,
+                entities: if caption_entities.is_empty() {
+                    None
+                } else {
+                    Some(caption_entities)
+                },
+                schedule_date: None,
+                schedule_repeat_period: None,
+                send_as: None,
+                quick_reply_shortcut: None,
+                effect: None,
+                allow_paid_stars: None,
+                suggested_post: None,
+            })
+            .await
+            .map_err(Error::from)?;
+        let id = sent_message_id(updates, random_id)
+            .ok_or_else(|| Error::SignIn("发送媒体后未能取到消息 ID".to_string()))?;
+        Ok((chat_id, id))
     }
 
     /// 用 grammers 发送文档（对应原版 `message.reply_document`）。
@@ -321,13 +619,10 @@ impl cron::ImageSender for TelegramOps {
         Box::pin(async move {
             // 原版 `cron_queue.py::cron_image_send`：先按 `force_document` 发 chat action，
             // 再真正上传（上传大图会持续几秒，没有这个提示客户端看起来像卡住）。
-            self.send_chat_action(item.chat_id, item.force_document).await?;
-            let peer = self.peer(item.chat_id).await?;
+            self.send_chat_action_in_thread(item.chat_id, item.force_document, item.message_thread_id)
+                .await?;
             let (caption_text, caption_entities) = super::parse_plain(&item.caption, self.parse_mode);
-            let mut input = InputMessage::new().text(caption_text).fmt_entities(caption_entities);
-            if item.reply_to_msg_id > 0 {
-                input = input.reply_to(Some(item.reply_to_msg_id));
-            }
+            let image_name = item.image_name.clone();
             let uploaded = match &item.image_data {
                 crate::queue::ImageData::Path(path) => self
                     .client
@@ -335,18 +630,48 @@ impl cron::ImageSender for TelegramOps {
                     .await
                     .map_err(|e| Error::SignIn(format!("图片上传失败: {e}")))?,
                 crate::queue::ImageData::Bytes(bytes) => {
-                    let name = item.image_name.clone().unwrap_or_else(|| "image.png".to_string());
+                    let name = image_name.clone().unwrap_or_else(|| "image.png".to_string());
                     self.client
                         .upload_stream(&mut bytes.as_slice(), bytes.len(), name)
                         .await
                         .map_err(|e| Error::SignIn(format!("图片上传失败: {e}")))?
                 }
             };
+            if let Some(topic_id) = item.message_thread_id {
+                let name = image_name.unwrap_or_else(|| {
+                    if item.force_document {
+                        "result.bin".to_string()
+                    } else {
+                        "image.png".to_string()
+                    }
+                });
+                let media = if item.force_document {
+                    uploaded_document_media(uploaded, &name, false)
+                } else {
+                    uploaded_photo_media(uploaded)
+                };
+                self.send_raw_media(
+                    item.chat_id,
+                    item.reply_to_msg_id,
+                    Some(topic_id),
+                    media,
+                    &caption_text,
+                    caption_entities,
+                    None,
+                )
+                .await?;
+                return Ok(());
+            }
+            let mut input = InputMessage::new().text(caption_text).fmt_entities(caption_entities);
+            if item.reply_to_msg_id > 0 {
+                input = input.reply_to(Some(item.reply_to_msg_id));
+            }
             if item.force_document {
                 input = input.document(uploaded);
             } else {
                 input = input.photo(uploaded);
             }
+            let peer = self.peer(item.chat_id).await?;
             self.client.send_message(peer, input).await.map_err(Error::from)?;
             Ok(())
         })

@@ -12,6 +12,99 @@
 use std::sync::{Arc, Mutex};
 
 use crate::cache::{MessageHandle, ProcessCaches};
+use crate::command::ChatKind;
+
+/// 邀请来源会话坐标（源群消息 + 话题 + 公开用户名）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InviteOrigin {
+    pub chat_id: i64,
+    /// 任务目标消息（原版 `target = reply_to_message or message`）。
+    pub message_id: i32,
+    /// 原始指令消息（选择器缓存键）。
+    pub command_message_id: i32,
+    pub chat_kind: ChatKind,
+    pub chat_username: Option<String>,
+    pub topic_id: Option<i32>,
+}
+
+impl InviteOrigin {
+    pub fn new(
+        chat_id: i64,
+        message_id: i32,
+        command_message_id: i32,
+        chat_kind: ChatKind,
+        chat_username: Option<String>,
+        topic_id: Option<i32>,
+    ) -> Self {
+        Self {
+            chat_id,
+            message_id,
+            command_message_id,
+            chat_kind,
+            chat_username,
+            topic_id,
+        }
+    }
+
+    /// 从消息句柄合成坐标（旧会话缺 origin 时的兜底）。
+    pub fn from_handle(handle: MessageHandle) -> Self {
+        Self::new(
+            handle.chat_id,
+            handle.message_id,
+            handle.message_id,
+            crate::telegram::chat_kind_of(handle.chat_id),
+            None,
+            None,
+        )
+    }
+
+    /// 超级群内部 ID（Python `get_channel_id`）。
+    pub fn internal_channel_id(&self) -> Option<i64> {
+        if self.chat_kind != ChatKind::Channel || !(-2_000_000_000_000..=-1_000_000_000_000).contains(&self.chat_id) {
+            return None;
+        }
+        Some(-1_000_000_000_000 - self.chat_id)
+    }
+
+    /// 对应 pyrogram `Message.link`；私聊 / 无用户名的普通群返回 `None`。
+    pub fn message_link(&self) -> Option<String> {
+        if self.chat_kind == ChatKind::Private {
+            return None;
+        }
+        let topic = self.topic_id.map(|id| format!("/{id}")).unwrap_or_default();
+        let suffix = format!("{topic}/{}", self.message_id);
+        if let Some(username) = self
+            .chat_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(format!("https://t.me/{username}{suffix}"));
+        }
+        self.internal_channel_id()
+            .map(|id| format!("https://t.me/c/{id}{suffix}"))
+    }
+
+    /// 「返回原对话」按钮链接（原版：公开群用群用户名，否则用消息链接）。
+    pub fn back_url(&self) -> Option<String> {
+        if self.chat_kind == ChatKind::Private {
+            return None;
+        }
+        // 话题要落到具体消息，避免只打开群组主视图。
+        if self.topic_id.is_some() {
+            return self.message_link();
+        }
+        if let Some(username) = self
+            .chat_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(format!("https://t.me/{username}"));
+        }
+        self.message_link()
+    }
+}
 
 /// 邀请等待队列里传递的输入，对应原版 `asyncio.Queue` 中的
 /// `(data, include_text, exclude_text, raw)` 四元组。
@@ -41,6 +134,7 @@ pub struct InviteSession {
     pub user_id: String,
     pub invite_key: String,
     pub source_msg: Option<MessageHandle>,
+    pub origin: Option<InviteOrigin>,
     pub bot_msg: Option<MessageHandle>,
     pub success_msg: Option<MessageHandle>,
     pub queue: Option<InviteQueueSender>,
@@ -56,6 +150,7 @@ impl InviteSession {
             user_id: user_id.into(),
             invite_key: invite_key.into(),
             source_msg: None,
+            origin: None,
             bot_msg: None,
             success_msg: None,
             queue: None,
@@ -67,6 +162,7 @@ impl InviteSession {
     /// 对应 `cleanup`：清空全部消息句柄与队列，状态置为 `"closed"`。
     pub fn cleanup(&mut self) {
         self.source_msg = None;
+        self.origin = None;
         self.bot_msg = None;
         self.success_msg = None;
         self.queue = None;
@@ -252,5 +348,52 @@ mod tests {
         put_invite_context(&caches, "c", "i", handle(1, 1), handle(2, 2));
         put_invite_session(&caches, "u1", Arc::new(Mutex::new(InviteSession::new("u1", "k1"))));
         assert_eq!(cleanup_invite_caches(&caches), (0, 0, 0));
+    }
+
+    /// 返回链接与 pyrogram `Message.link` 保持一致。
+    #[test]
+    fn invite_origin_links_match_pyrogram() {
+        let private = InviteOrigin::new(42, 7, 8, ChatKind::Private, None, None);
+        assert_eq!(private.message_link(), None);
+        assert_eq!(private.back_url(), None);
+
+        let public = InviteOrigin::new(
+            -1_001_234_567_890,
+            7,
+            8,
+            ChatKind::Channel,
+            Some("demo".to_string()),
+            None,
+        );
+        assert_eq!(public.message_link().as_deref(), Some("https://t.me/demo/7"));
+        assert_eq!(public.back_url().as_deref(), Some("https://t.me/demo"));
+
+        let private_super = InviteOrigin::new(-1_001_724_124_748, 55, 56, ChatKind::Channel, None, None);
+        assert_eq!(
+            private_super.message_link().as_deref(),
+            Some("https://t.me/c/1724124748/55")
+        );
+        assert_eq!(private_super.back_url(), private_super.message_link());
+
+        let topic = InviteOrigin::new(-1_001_724_124_748, 56, 57, ChatKind::Channel, None, Some(42));
+        assert_eq!(topic.message_link().as_deref(), Some("https://t.me/c/1724124748/42/56"));
+
+        let public_topic = InviteOrigin::new(
+            -1_001_234_567_890,
+            7,
+            8,
+            ChatKind::Channel,
+            Some("demo".to_string()),
+            Some(42),
+        );
+        assert_eq!(public_topic.back_url().as_deref(), Some("https://t.me/demo/42/7"));
+
+        let basic = InviteOrigin::new(-1_234_567, 9, 10, ChatKind::Group, None, None);
+        assert_eq!(basic.message_link(), None);
+        assert_eq!(basic.back_url(), None);
+
+        let public_basic = InviteOrigin::new(-1_234_567, 9, 10, ChatKind::Group, Some("basicpub".to_string()), None);
+        assert_eq!(public_basic.message_link().as_deref(), Some("https://t.me/basicpub/9"));
+        assert_eq!(public_basic.back_url().as_deref(), Some("https://t.me/basicpub"));
     }
 }

@@ -164,6 +164,12 @@ pub(crate) async fn publish_result(
             // 会立刻删掉回执，而图片队列是 cron 异步消费的，等真正发送时目标已不存在，
             // Telegram 会回 `MESSAGE_ID_INVALID`。
             let reply_to = request.task.messageID.map(|id| id as i32).unwrap_or(bot_msg_id);
+            let message_thread_id = request
+                .task
+                .addons
+                .get("topic_id")
+                .and_then(Value::as_i64)
+                .map(|id| id as i32);
             state.cron_hub().image_queue.put_image(
                 chat_id,
                 ImageData::Bytes(bytes),
@@ -173,7 +179,7 @@ pub(crate) async fn publish_result(
                 force_document,
                 config.runtime.protectContent.unwrap_or(false),
                 ImageSendPriority::High,
-                None,
+                message_thread_id,
                 now_secs(),
             );
         }
@@ -265,13 +271,13 @@ pub async fn load_cleaner(
     Ok(cleaner_from_raw(&raw))
 }
 
-/// 任务订阅清洗：`tg://` 走回复文档下载，其余保持原订阅链路。
+/// 任务订阅清洗：`tg://` / `invite://` 走内存正文，其余保持原订阅链路。
 pub async fn load_task_cleaner(
     config: &koipy_core::config::model::KoiConfig,
     lang: &koipy_core::localization::LanguagePack,
     request: &crate::miaospeed::task_types::TaskRequest,
 ) -> Result<koipy_core::cleaner::clash::ClashCleaner, String> {
-    if !request.task.url.starts_with("tg://") {
+    if !request.task.url.starts_with("tg://") && !request.task.url.starts_with("invite://") {
         return load_cleaner(config, &request.task.url).await;
     }
     crate::cache::cached_sub_raw_any(&request.task.url)
@@ -398,6 +404,26 @@ mod tests {
         let cleaner = load_task_cleaner(&config, &lang, &request)
             .await
             .expect("tg:// 来源应命中预下载缓存");
+        assert_eq!(cleaner.get_proxies().len(), 1);
+    }
+
+    /// `invite://` 文件正文同样直接读缓存，不再当本地路径。
+    #[tokio::test]
+    async fn load_task_cleaner_reads_invite_document_from_cache() {
+        let config = koipy_core::config::model::KoiConfig::default();
+        let lang = crate::state::builtin_language();
+        let url = "invite://unit-subscription.yaml";
+        crate::cache::store_sub_raw(
+            url,
+            "proxies:\n  - name: HK-01\n    type: ss\n    server: 1.2.3.4\n    port: 8388\n    cipher: aes-256-gcm\n    password: pw\n",
+            0.0,
+        );
+        let mut request = crate::miaospeed::task_types::TaskRequest::default();
+        request.task.url = url.to_string();
+
+        let cleaner = load_task_cleaner(&config, &lang, &request)
+            .await
+            .expect("invite:// 文件应命中内存正文");
         assert_eq!(cleaner.get_proxies().len(), 1);
     }
 

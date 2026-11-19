@@ -184,6 +184,8 @@ pub enum Action {
         /// 深链回复的目标消息（原版 `target = reply_to_message or message`）。
         target_chat_id: i64,
         target_message_id: i32,
+        /// 被邀请方用户 ID（邀请会话按此建键）。
+        target_user_id: i64,
         /// 邀请方（原版 `get_tgid(target)`）。
         owner_id: i64,
         /// 邀请方显示名（原版 `from_user.first_name` / `sender_chat.title`）。

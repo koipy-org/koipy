@@ -862,8 +862,16 @@ async fn invite_after_selector(
     cache: &SelectionCache,
 ) -> Result<()> {
     let chat_id = msg.peer_id().bot_api_dialog_id_unchecked();
-    let target_id = msg.reply_to_message_id().unwrap_or_else(|| msg.id());
+    let command_id = msg.reply_to_message_id().unwrap_or_else(|| msg.id());
+    // 任务目标沿用指令解析结果（回复某条消息时是那条消息）。
+    let target_id = cache
+        .request
+        .as_ref()
+        .and_then(|request| request.task.messageID)
+        .map(|id| id as i32)
+        .unwrap_or(command_id);
     let owner_id = invite_owner_id(cache, chat_id);
+    let target_user_id = cache.invite_target_uid.unwrap_or(owner_id);
     let owner_name = match msg.get_reply().await {
         Ok(Some(reply)) => super::resolve_sender_display(client, &reply, owner_id).await,
         Ok(None) => owner_id.to_string(),
@@ -879,8 +887,11 @@ async fn invite_after_selector(
         crate::telegram::invite::InviteTarget {
             target_chat_id: chat_id,
             target_message_id: target_id,
+            command_message_id: command_id,
+            target_user_id,
             owner_id,
             owner_name,
+            topic_id: super::message_topic_id(msg),
         },
     )
     .await
@@ -1085,14 +1096,16 @@ mod tests {
 
     #[test]
     fn invite_owner_uses_task_creator_instead_of_group_chat() {
-        let mut cache = SelectionCache::default();
-        cache.request = Some(TaskRequest {
-            task: Task {
-                creator: Some(42),
+        let cache = SelectionCache {
+            request: Some(TaskRequest {
+                task: Task {
+                    creator: Some(42),
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
+            }),
             ..Default::default()
-        });
+        };
         assert_eq!(invite_owner_id(&cache, -1_234_567_890), 42);
     }
 
