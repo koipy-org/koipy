@@ -941,7 +941,7 @@ impl TaskSocket {
             TaskSocket::Dialed(ws) => close_dialed(*ws).await,
             TaskSocket::Reverse(mut lease) => {
                 lease
-                    .close(tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal)
+                    .close(tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away)
                     .await;
             }
         }

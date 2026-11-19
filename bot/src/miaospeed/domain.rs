@@ -16,6 +16,8 @@ pub enum BackendError {
     Protocol(String),
     #[error("{0}")]
     Remote(String),
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// 对应 `BackendRunMetadata`：调度元数据，不进 `Task.addons`。

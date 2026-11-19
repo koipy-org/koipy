@@ -128,6 +128,9 @@ impl super::client::LangTexts for PackLangTexts {
     fn error(&self) -> &str {
         self.pack.get_or("error", "❌发生错误:")
     }
+    fn ws_conn_err5(&self) -> &str {
+        self.pack.get_or("ws_conn_err5", "❌测速任务已取消")
+    }
     fn ws_conn_err4(&self) -> &str {
         self.pack.get_or("ws_conn_err4", "连接超时: 主端 --X--> *:")
     }

@@ -116,13 +116,11 @@ pub fn stop_task_for_message(
             };
         }
     }
-    // 全部未命中：按原版对「未注册键」的处理，延迟 10 秒再尝试一次。
-    let status = registry.stop(&keys[0], 10);
-    let status = if status.is_empty() {
-        lang.get_or("ws_conn_err8", "⏳测速任务正在取消......").to_string()
-    } else {
-        status
-    };
+    // 全部未命中：延迟 10 秒后对全部候选键再尝试一次。
+    for key in &keys {
+        registry.stop(key, 10);
+    }
+    let status = lang.get_or("ws_conn_err8", "⏳测速任务正在取消......").to_string();
     StopOutcome {
         status,
         cancelled: false,

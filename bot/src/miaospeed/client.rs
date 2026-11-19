@@ -7,8 +7,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
-
 use koipy_core::config::model::MiaoSpeedSlave;
 use koipy_core::miaospeed::{
     MiaoSpeedTransport, SlaveRequest as ProtocolRequest, SlaveRequestMatrixEntry, SlaveRequestOptions, SlaveResponse,
@@ -37,6 +35,7 @@ pub type SharedObserver = Arc<dyn ProgressObserver>;
 /// 客户端所需的本地化文案访问器（避免 client 直接依赖 AppState）。
 pub trait LangTexts: Send + Sync {
     fn error(&self) -> &str;
+    fn ws_conn_err5(&self) -> &str;
     fn ws_conn_err4(&self) -> &str;
     fn ws_conn_err6(&self) -> &str;
 }
@@ -58,7 +57,6 @@ pub struct MiaoSpeedClient {
     pub realtime_flag: bool,
     pub realtime_flag2: bool,
     transport: MiaoSpeedTransport,
-    is_reverse: bool,
 }
 
 /// Python `data.get(key)` 的真值语义：`null`/空串/空容器/0/False 为假。
@@ -106,7 +104,6 @@ impl MiaoSpeedClient {
                 .collect();
         }
         let transport = create_miaospeed_transport(&slave).map_err(|e| BackendError::Configuration(e.to_string()))?;
-        let is_reverse = transport.is_reverse();
         // SSLType 由 TLS 配置决定（对应 `_resolve_ssl_type`）。
         let (tls, skip_verify) = match &transport {
             MiaoSpeedTransport::Ws(t) => (t.tls_config.tls, t.tls_config.skip_cert_verify),
@@ -143,7 +140,6 @@ impl MiaoSpeedClient {
             realtime_flag: false,
             realtime_flag2: false,
             transport,
-            is_reverse,
         })
     }
 
@@ -226,15 +222,8 @@ impl MiaoSpeedClient {
             .await
             .map_err(|e| BackendError::Connection(e.to_string()))?;
 
-        // 反向连接不进注册表：它由反向池借还，直接关掉会让后端重拨。
-        let mut cancel_rx: Option<mpsc::UnboundedReceiver<()>> = None;
-        let _guard = if self.is_reverse {
-            None
-        } else {
-            let (guard, rx) = ConnectionGuard::new(registry.clone(), task_key);
-            cancel_rx = Some(rx);
-            Some(guard)
-        };
+        let (guard, mut cancel_rx) = ConnectionGuard::new(registry.clone(), task_key);
+        let _guard = guard;
 
         self.sign_request();
         self.last_progress = Instant::now();
@@ -249,7 +238,7 @@ impl MiaoSpeedClient {
             .map_err(|e| BackendError::Connection(format!("send request failed: {e}")))?;
 
         loop {
-            match socket.recv(Some(SESSION_IDLE_TIMEOUT), cancel_rx.as_mut()).await {
+            match socket.recv(Some(SESSION_IDLE_TIMEOUT), Some(&mut cancel_rx)).await {
                 SocketFrame::Text(text) => {
                     if self.handle_text(&text, observer.as_ref(), lang).await? {
                         break;
@@ -260,7 +249,7 @@ impl MiaoSpeedClient {
                 // 让 TCP 半关闭，后端收不到关闭帧就会把任务继续跑完（FIX-010）。
                 SocketFrame::Cancelled => {
                     socket.abort().await;
-                    return Err(BackendError::Connection(lang.ws_conn_err6().to_string()));
+                    return Err(BackendError::Cancelled);
                 }
                 // 对端关闭 / 传输层报错：原版 `_receive_result` 对 CLOSED/ERROR 帧抛
                 // `BackendConnectionError(ws_conn_err6)`，文案是「WebSocket连接已断开」。
@@ -334,6 +323,7 @@ impl MiaoSpeedClient {
     fn error_text(&self, err: &BackendError, lang: &dyn LangTexts) -> String {
         match err {
             BackendError::Remote(text) => text.clone(),
+            BackendError::Cancelled => lang.ws_conn_err5().to_string(),
             BackendError::Protocol(text) | BackendError::Connection(text) => {
                 format!("{} {text}", lang.error())
             }

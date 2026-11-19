@@ -38,6 +38,9 @@ impl LangTexts for FakeLang {
     fn error(&self) -> &str {
         "❌错误:"
     }
+    fn ws_conn_err5(&self) -> &str {
+        "❌已取消:"
+    }
     fn ws_conn_err4(&self) -> &str {
         "❌连接超时:"
     }
@@ -298,9 +301,15 @@ async fn registry_stop_cancels_running_session() {
     let port = spawn_fake_server(vec![Step::Hold]).await;
     let registry = Arc::new(ConnectionRegistry::isolated());
     let registry_for_task = registry.clone();
+    let observer = Arc::new(RecordingObserver::default());
+    let observer_for_task = observer.clone();
 
     let mut client = make_client(port);
-    let task = tokio::spawn(async move { client.start("task-1", &registry_for_task, None, &FakeLang).await });
+    let task = tokio::spawn(async move {
+        client
+            .start("task-1", &registry_for_task, Some(observer_for_task), &FakeLang)
+            .await
+    });
 
     // 等会话注册完成再取消。
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -314,7 +323,8 @@ async fn registry_stop_cancels_running_session() {
         .expect("任务不应 panic");
 
     let error = result.data.get("error").and_then(Value::as_str).unwrap_or("");
-    assert_eq!(error, "❌错误: ❌连接断开:");
+    assert_eq!(error, "❌已取消:");
+    assert_eq!(observer.snapshot(), vec!["error:❌已取消:".to_string()]);
 }
 
 /// FIX-010 回归：用户点「🛑中止测试」时，客户端必须发 **Close(GOING_AWAY=1001)** 帧。

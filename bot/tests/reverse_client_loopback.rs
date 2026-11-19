@@ -34,6 +34,9 @@ impl LangTexts for FakeLang {
     fn error(&self) -> &str {
         "❌错误:"
     }
+    fn ws_conn_err5(&self) -> &str {
+        "❌已取消:"
+    }
     fn ws_conn_err4(&self) -> &str {
         "❌连接超时:"
     }
@@ -212,6 +215,56 @@ async fn a_reverse_task_borrows_the_connection_and_returns_it() {
     .expect("第二个反向任务应在超时前完成");
     assert!(result.data.get("error").is_none(), "不应有错误: {:?}", result.data);
     assert!(!first_session.is_empty());
+
+    endpoint.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverse_task_can_be_stopped_through_the_registry() {
+    let slave_id = "reverse-cancel-backend";
+    let (endpoint, port) = start_endpoint(slave_id).await;
+    dial_in(port, "nonce-cancel-client", 0).await;
+
+    for _ in 0..40 {
+        if global_pool().connected_count(slave_id) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(global_pool().connected_count(slave_id), 1, "握手后连接应进池");
+
+    let registry = Arc::new(ConnectionRegistry::isolated());
+    let registry_for_task = registry.clone();
+    let mut client = MiaoSpeedClient::new(
+        reverse_slave(slave_id),
+        ping_request(),
+        vec![json!({"name": "n1"})],
+        BackendRunMetadata { index: 0, total: 1 },
+    )
+    .unwrap();
+    let task = tokio::spawn(async move {
+        client
+            .start("reverse-cancel-task", &registry_for_task, None, &FakeLang)
+            .await
+    });
+
+    for _ in 0..80 {
+        if registry.contains("reverse-cancel-task") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(registry.contains("reverse-cancel-task"), "反向会话应登记到取消表");
+
+    let stop_text = registry.stop("reverse-cancel-task", 0);
+    assert!(stop_text.is_empty(), "取消不应报错: {stop_text}");
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("反向任务应在取消后结束")
+        .expect("任务不应 panic");
+    let error = result.data.get("error").and_then(Value::as_str).unwrap_or("");
+    assert_eq!(error, "❌已取消:");
+    assert_eq!(global_pool().connected_count(slave_id), 0, "取消的连接不能回池");
 
     endpoint.stop().await;
 }
