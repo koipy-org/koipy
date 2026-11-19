@@ -4,12 +4,12 @@
 //! [`crate::cron::ImageSender`]（图片队列）并提供文档发送（`/log`）。
 //!
 //! peer 解析：grammers 0.10 的 `PeerRef` 是 ocap 引用，无法凭裸 chat_id 构造出
-//! 带 access_hash 的可信引用。这里维护一个「本进程见过的 chat → PeerRef」缓存
-//! （每收到/发出一条消息就登记），cron 的编辑/删除全部命中缓存；
+//! 带 access_hash 的可信引用。这里维护一个进程级共享的「见过的 chat → PeerRef」
+//! 缓存（更新循环登记，所有异步链路共用），cron 的编辑/删除全部命中缓存；
 //! 缓存未命中时回退到 ambient authority（access_hash=0，bot 对已见过 peer 可用）。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -38,11 +38,17 @@ pub struct TelegramOps {
     parse_mode: super::ParseMode,
 }
 
+/// 进程内共享 peer 缓存，避免异步任务新建实例后退化为 `access_hash=0`。
+fn shared_peers() -> &'static Arc<Mutex<HashMap<i64, PeerRef>>> {
+    static PEERS: OnceLock<Arc<Mutex<HashMap<i64, PeerRef>>>> = OnceLock::new();
+    PEERS.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+}
+
 impl TelegramOps {
     pub fn new(client: Client, parse_mode: super::ParseMode) -> Self {
         Self {
             client,
-            peers: Arc::new(Mutex::new(HashMap::new())),
+            peers: Arc::clone(shared_peers()),
             parse_mode,
         }
     }
@@ -379,4 +385,40 @@ pub fn spawn_cron_loop(ops: TelegramOps, state: std::sync::Arc<crate::state::App
             cron::cron_image_send(&mut ops, &hub.image_queue, &clock).await;
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use grammers_client::session::types::PeerAuth;
+
+    #[test]
+    fn peer_cache_is_shared_across_instances() {
+        let first = shared_peers();
+        let second = shared_peers();
+        assert!(Arc::ptr_eq(first, second));
+
+        let chat_id = -1_004_242_424_242_i64;
+        let peer = PeerRef {
+            id: PeerId::from_bot_api_dialog_id(chat_id).unwrap(),
+            auth: PeerAuth::default(),
+        };
+        first
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(chat_id, peer);
+        assert_eq!(
+            second
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&chat_id),
+            Some(&peer)
+        );
+        first
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&chat_id);
+    }
 }

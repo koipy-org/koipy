@@ -166,7 +166,7 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
             state.set_selection_cache(key, cache.clone());
             if cache.invite {
                 // 邀请只有「选后端 + 选排序」两步，排序完直接出深链键盘。
-                return invite_after_selector(client, state, msg).await.map(|()| true);
+                return invite_after_selector(client, state, msg, &cache).await.map(|()| true);
             }
             if !cache.selected.is_empty() {
                 submit_from_cache(client, state, msg, key).await
@@ -859,9 +859,19 @@ async fn invite_after_selector(
     client: &Client,
     state: &Arc<AppState>,
     msg: &grammers_client::message::Message,
+    cache: &SelectionCache,
 ) -> Result<()> {
     let chat_id = msg.peer_id().bot_api_dialog_id_unchecked();
     let target_id = msg.reply_to_message_id().unwrap_or_else(|| msg.id());
+    let owner_id = invite_owner_id(cache, chat_id);
+    let owner_name = match msg.get_reply().await {
+        Ok(Some(reply)) => super::resolve_sender_display(client, &reply, owner_id).await,
+        Ok(None) => owner_id.to_string(),
+        Err(err) => {
+            warn!(error = %err, "邀请：读取原始指令消息失败");
+            owner_id.to_string()
+        }
+    };
     let _ = msg.delete().await;
     crate::telegram::invite::start_invite(
         client,
@@ -869,12 +879,20 @@ async fn invite_after_selector(
         crate::telegram::invite::InviteTarget {
             target_chat_id: chat_id,
             target_message_id: target_id,
-            // 私聊里发起人就是该 chat 的用户；名字取不到（grammers 限制）。
-            owner_id: chat_id,
-            owner_name: chat_id.to_string(),
+            owner_id,
+            owner_name,
         },
     )
     .await
+}
+
+/// 邀请会话必须按任务创建者的用户 UID 建键；群 chat ID 不能替代。
+fn invite_owner_id(cache: &SelectionCache, fallback: i64) -> i64 {
+    cache
+        .request
+        .as_ref()
+        .and_then(|request| request.task.creator)
+        .unwrap_or(fallback)
 }
 
 /// 把选择器缓存落到请求上：排序 → 测项 → 后端。
@@ -920,7 +938,7 @@ async fn advance_after_slave(
         }
         // 原版 `"invite" in msg_cache` → 删选择器消息 + `Invite().invite(target)`。
         if cache.invite {
-            return invite_after_selector(client, state, msg).await;
+            return invite_after_selector(client, state, msg, cache).await;
         }
         show_script_selector(state, msg, cache).await
     } else {
@@ -1058,4 +1076,28 @@ async fn edit_or_reply(
         input = input.reply_markup(markup_from_buttons(&b));
     }
     message.edit(input).await.map_err(crate::Error::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::miaospeed::task_types::{Task, TaskRequest};
+
+    #[test]
+    fn invite_owner_uses_task_creator_instead_of_group_chat() {
+        let mut cache = SelectionCache::default();
+        cache.request = Some(TaskRequest {
+            task: Task {
+                creator: Some(42),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(invite_owner_id(&cache, -1_234_567_890), 42);
+    }
+
+    #[test]
+    fn invite_owner_falls_back_to_chat_id_without_request() {
+        assert_eq!(invite_owner_id(&SelectionCache::default(), 42), 42);
+    }
 }

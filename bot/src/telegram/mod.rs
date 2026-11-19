@@ -671,6 +671,41 @@ async fn cache_reply_subdoc(
     );
 }
 
+/// 发送者展示名：姓名 → `@username` → UID。
+pub(crate) async fn resolve_sender_display(
+    client: &Client,
+    message: &grammers_client::message::Message,
+    fallback_uid: i64,
+) -> String {
+    if let Some(peer) = message.sender() {
+        return peer_display_name(peer, fallback_uid);
+    }
+    if let Ok(Some(peer_ref)) = message.sender_ref().await
+        && let Ok(peer) = client.resolve_peer(peer_ref).await
+    {
+        return peer_display_name(&peer, fallback_uid);
+    }
+    fallback_uid.to_string()
+}
+
+fn peer_display_name(peer: &grammers_client::peer::Peer, fallback_uid: i64) -> String {
+    let name = match peer {
+        grammers_client::peer::Peer::User(user) => Some(user.full_name()),
+        _ => peer.name().map(str::to_string),
+    };
+    format_sender_display(name.as_deref(), peer.username(), fallback_uid)
+}
+
+fn format_sender_display(name: Option<&str>, username: Option<&str>, fallback_uid: i64) -> String {
+    if let Some(name) = name.map(str::trim).filter(|value| !value.is_empty()) {
+        return name.to_string();
+    }
+    if let Some(username) = username.map(str::trim).filter(|value| !value.is_empty()) {
+        return format!("@{username}");
+    }
+    fallback_uid.to_string()
+}
+
 fn context_from_message(message: &grammers_client::message::Message) -> MessageContext {
     let chat_kind = match message.peer_id().kind() {
         PeerKind::User => ChatKind::Private,
@@ -1082,9 +1117,10 @@ async fn send_action(
             target_chat_id,
             target_message_id,
             owner_id,
-            owner_name,
+            owner_name: _,
         } => {
             // 生成深链键盘 + 建邀请会话（原版 `selector.py::Invite.invite`）。
+            let owner_name = resolve_sender_display(client, message, owner_id).await;
             crate::telegram::invite::start_invite(
                 client,
                 state,
@@ -1571,5 +1607,17 @@ mod parse_mode_tests {
         let a = next_random_id();
         let b = next_random_id();
         assert!(b > a, "random_id 必须单调递增，避免 Telegram 去重吞消息");
+    }
+}
+
+#[cfg(test)]
+mod sender_display_tests {
+    use super::format_sender_display;
+
+    #[test]
+    fn prefers_name_then_username_then_uid() {
+        assert_eq!(format_sender_display(Some("Alice"), Some("alice"), 42), "Alice");
+        assert_eq!(format_sender_display(Some("  "), Some("alice"), 42), "@alice");
+        assert_eq!(format_sender_display(None, None, 42), "42");
     }
 }
