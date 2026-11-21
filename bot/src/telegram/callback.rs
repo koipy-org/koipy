@@ -11,6 +11,7 @@ use std::time::Duration;
 use grammers_client::Client;
 use grammers_client::message::{InputMessage, ReplyMarkup};
 use grammers_client::session::types::PeerKind;
+use grammers_client::tl;
 use grammers_client::update::CallbackQuery;
 use tracing::warn;
 
@@ -48,11 +49,17 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
     let route = crate::query::router::route(query.data());
 
     // 按钮所在消息（可能加载失败——消息被删等）。
-    let message = match query.load_message().await {
-        Ok(m) => Some(m),
-        Err(err) => {
-            warn!(error = %err, "callback 消息加载失败");
-            None
+    // 内联按钮回调按设计没有可加载的聊天消息，guest 分支用内联消息 id 定位会话，
+    // 不必尝试 load_message，否则每次点击都会打一条无害的 WARN。
+    let message = if matches!(query.raw, tl::enums::Update::InlineBotCallbackQuery(_)) {
+        None
+    } else {
+        match query.load_message().await {
+            Ok(m) => Some(m),
+            Err(err) => {
+                warn!(error = %err, "callback 消息加载失败");
+                None
+            }
         }
     };
 

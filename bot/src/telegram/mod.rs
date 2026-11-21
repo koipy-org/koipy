@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH, Duration};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use grammers_client::message::InputMessage;
 use grammers_client::sender::{ConnectionParams, UpdatesConfiguration};
@@ -42,13 +42,13 @@ impl Default for RetryConfig {
     fn default() -> Self {
         Self {
             delays: vec![
-                5_000,      // 5s
-                10_000,     // 10s
-                30_000,     // 30s
-                60_000,     // 1min
-                300_000,    // 5min
-                600_000,    // 10min
-                // 之后保持 10min
+                5_000,   // 5s
+                10_000,  // 10s
+                30_000,  // 30s
+                60_000,  // 1min
+                300_000, // 5min
+                600_000, // 10min
+                         // 之后保持 10min
             ],
         }
     }
@@ -336,12 +336,7 @@ pub async fn run(
     let license_gate = PermissiveGate::new();
 
     let mut stream = client
-        .stream_updates(
-            updates,
-            UpdatesConfiguration {
-                catch_up: false,
-            },
-        )
+        .stream_updates(updates, UpdatesConfiguration { catch_up: false })
         .await
         .map_err(|e| Error::UpdateStream(e.to_string()))?;
 
@@ -558,7 +553,7 @@ async fn handle_update(
                         && !invocation.name.starts_with("invite")
                         && let Some(reply) = reply_for_task.as_ref()
                     {
-                        cache_reply_subdoc(client, state, &context, reply).await;
+                        cache_reply_subdoc(client, state, &context, &message, reply).await;
                     }
                     // 回复消息 URL 兜底（原版 `task.py::process` 的 `guess_text(message)`）：
                     // 任务类指令且没有位置参数时，取被回复消息的文本作为订阅地址来源。
@@ -613,13 +608,31 @@ async fn handle_update(
                 }
             }
         }
-        // guest（内联）查询：grammers 的 `Update` 没有专门变体，落在 `Raw` 里。
+        // guest 查询：grammers 0.12 已把 updateBotGuestChatQuery 单独映射为
+        // `Update::GuestChatQuery`；`Raw` 分支只作旧版本兜底。
+        Update::GuestChatQuery(query) => {
+            let job_client = client.clone();
+            let job_state = Arc::clone(state);
+            let input = crate::telegram::guest::GuestQueryInput {
+                query_id: query.query_id(),
+                message: query.message.raw.clone(),
+                reference_messages: query.reference_messages.iter().map(|m| m.raw.clone()).collect(),
+            };
+            tokio::spawn(async move {
+                crate::telegram::guest::handle_guest_query(job_client, job_state, input).await;
+            });
+        }
         Update::Raw(raw) => {
-            if let grammers_client::tl::enums::Update::BotGuestChatQuery(query) = raw.raw {
+            if let tl::enums::Update::BotGuestChatQuery(query) = raw.raw {
                 let job_client = client.clone();
-                let job_state = std::sync::Arc::clone(state);
+                let job_state = Arc::clone(state);
+                let input = crate::telegram::guest::GuestQueryInput {
+                    query_id: query.query_id,
+                    message: query.message,
+                    reference_messages: query.reference_messages.unwrap_or_default(),
+                };
                 tokio::spawn(async move {
-                    crate::telegram::guest::handle_guest_query(job_client, job_state, query).await;
+                    crate::telegram::guest::handle_guest_query(job_client, job_state, input).await;
                 });
             }
         }
@@ -673,45 +686,67 @@ fn is_plain_document(media: &grammers_client::media::Document) -> bool {
     })
 }
 
+/// 回复文档缓存键用的消息 id：始终以指令消息的 reply_to 为准。
+fn reply_doc_message_id(context_reply_id: Option<i32>, fetched_reply_id: i32) -> i32 {
+    context_reply_id.unwrap_or(fetched_reply_id)
+}
+
 /// 缓存任务回复里的订阅文档，供请求构造与执行期复用。
+///
+/// 文档 id 必须按**指令消息里的 `reply_to_message_id`** 登记：`get_reply()`
+/// 取回的 `reply.id()` 在引用/topic 场景下不一定等于该字段，而构造请求时
+/// 用的是后者。缓存正文也只在下载成功后写入，避免留下 None 的 `tg://` 来源。
 async fn cache_reply_subdoc(
     client: &Client,
     state: &Arc<AppState>,
     context: &MessageContext,
+    command_message: &grammers_client::message::Message,
     reply: &grammers_client::message::Message,
 ) {
     let Some(grammers_client::media::Media::Document(media)) = reply.media() else {
+        debug!(reply_id = reply.id(), "回复消息没有文档媒体，跳过订阅缓存");
         return;
     };
     let Some(tl::enums::Document::Document(document)) = &media.raw.document else {
+        debug!(reply_id = reply.id(), "回复消息的文档为空，跳过订阅缓存");
         return;
     };
-    crate::cache::store_reply_document(context.chat_id, reply.id(), document.id);
-
+    let document_id = document.id;
     let lang = state.language();
+
     if document.size > SUB_SIZE_LIMIT {
+        warn!(reply_id = reply.id(), document_id, "回复文档超过 10MB");
         let text = lang
             .get_or("file_too_large", "❌ 文件过大，请上传小于10MB的文件")
             .to_string();
-        let _ = reply.reply(InputMessage::new().text(text)).await;
+        let _ = command_message.reply(InputMessage::new().text(text)).await;
         return;
     }
 
     let subget_err = || lang.get_or("subget_err", "❌获取订阅失败，出错域名:").to_string();
     let Some(bytes) = download_message_bytes(client, reply, "subdoc").await else {
-        let _ = reply.reply(InputMessage::new().text(subget_err())).await;
+        warn!(reply_id = reply.id(), document_id, "回复文档下载失败");
+        let _ = command_message.reply(InputMessage::new().text(subget_err())).await;
         return;
     };
     if bytes.is_empty() {
-        let _ = reply.reply(InputMessage::new().text(subget_err())).await;
+        warn!(reply_id = reply.id(), document_id, "回复文档下载为空");
+        let _ = command_message.reply(InputMessage::new().text(subget_err())).await;
         return;
     }
+
     let raw = String::from_utf8_lossy(&bytes).to_string();
+    crate::cache::store_reply_document(
+        context.chat_id,
+        reply_doc_message_id(context.reply_to_message_id, reply.id()),
+        document_id,
+    );
     crate::cache::store_sub_raw(
-        &format!("tg://{}", document.id),
+        &format!("tg://{document_id}"),
         &raw,
         crate::miaospeed::task_types::now_secs(),
     );
+    debug!(reply_id = reply.id(), document_id, "回复文档订阅已缓存");
 }
 
 /// 发送者展示名：姓名 → `@username` → UID。
@@ -1723,5 +1758,17 @@ mod sender_display_tests {
         assert_eq!(format_sender_display(Some("Alice"), Some("alice"), 42), "Alice");
         assert_eq!(format_sender_display(Some("  "), Some("alice"), 42), "@alice");
         assert_eq!(format_sender_display(None, None, 42), "42");
+    }
+}
+
+#[cfg(test)]
+mod reply_doc_tests {
+    use super::reply_doc_message_id;
+
+    /// 回复文档 id 必须按指令消息的 reply_to 登记，不能用取回消息的 id。
+    #[test]
+    fn reply_doc_key_uses_context_reply_id() {
+        assert_eq!(reply_doc_message_id(Some(41), 99), 41);
+        assert_eq!(reply_doc_message_id(None, 99), 99);
     }
 }

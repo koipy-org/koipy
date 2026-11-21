@@ -282,7 +282,10 @@ pub async fn load_task_cleaner(
     }
     crate::cache::cached_sub_raw_any(&request.task.url)
         .map(|raw| cleaner_from_raw(&raw))
-        .ok_or_else(|| lang.get_or("subget_err", "❌获取订阅失败，出错域名:").to_string())
+        .ok_or_else(|| {
+            tracing::warn!(url = %request.task.url, "内存订阅正文缓存未命中");
+            lang.get_or("subget_err", "❌获取订阅失败，出错域名:").to_string()
+        })
 }
 
 /// 订阅原文 → 清洗器（[`load_cleaner`] 的后半段）。

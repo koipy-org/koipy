@@ -20,6 +20,7 @@ pub mod miaospeed;
 pub mod pkg;
 pub mod release;
 pub mod substore;
+pub mod upx;
 pub mod util;
 pub mod version;
 
@@ -83,6 +84,8 @@ pub enum Command {
         #[command(subcommand)]
         action: manifest::ManifestAction,
     },
+    /// 构建 release，并在检测到 UPX 时生成压缩副本。
+    ReleaseUpx,
 }
 
 /// 入口：解析命令行并分发。
@@ -97,5 +100,6 @@ pub fn run() -> anyhow::Result<()> {
         Command::Release { action } => release::run(action),
         Command::ClaudeRegion { action } => claude_region::run(action),
         Command::Manifest { action } => manifest::run(action),
+        Command::ReleaseUpx => upx::run(),
     }
 }

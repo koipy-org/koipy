@@ -85,9 +85,11 @@ pub struct GuestTask {
     pub request: TaskRequest,
     /// 是否已经在跑（防止重复执行）。
     pub started: bool,
-    /// 用户消息引用回复的消息 id（执行期下载回复文档订阅用；
-    /// 原版直接从 `context.source_message.reply_to_message` 现取）。
-    pub reply_message_id: Option<i32>,
+    /// 用户消息引用回复的消息（执行期下载回复文档订阅用）。
+    /// 原版直接从 `context.source_message.reply_to_message` 现取；grammers
+    /// 的 guest 更新自带 `reference_messages`，必须在构造期留存，执行期
+    /// 再发 `getMessages` 在 guest 会话里取不到。
+    pub reply_message: Option<tl::types::Message>,
 }
 
 /// 进程级 guest 会话表（内联消息 id 的键 → 会话）。
@@ -226,11 +228,20 @@ async fn answer_guest_query(
     InlineId::from_tl(&answered).ok_or_else(|| "guest 应答返回了不支持的消息 id 类型".to_string())
 }
 
+/// guest 查询的输入（与 grammers 版本解耦，便于同时接 `Update::GuestChatQuery`
+/// 与旧版 `Update::Raw` 的兜底分支）。
+#[derive(Debug)]
+pub struct GuestQueryInput {
+    pub query_id: i64,
+    pub message: tl::enums::Message,
+    pub reference_messages: Vec<tl::enums::Message>,
+}
+
 /// 处理一条 guest 查询（由更新循环调用）。
-pub async fn handle_guest_query(client: Client, state: Arc<AppState>, query: tl::types::UpdateBotGuestChatQuery) {
+pub async fn handle_guest_query(client: Client, state: Arc<AppState>, input: GuestQueryInput) {
     // `qts` 与原版（pyrogram）保持一致：不主动 `messages.receivedQueue`，
     // 由客户端库的 update 状态机自行维护。
-    let Some(ctx) = context_from_tl_message(&query.message) else {
+    let Some(ctx) = context_from_tl_message(&input.message) else {
         tracing::warn!("guest 更新里没有可解析的消息");
         return;
     };
@@ -240,13 +251,25 @@ pub async fn handle_guest_query(client: Client, state: Arc<AppState>, query: tl:
 
     // 原版 `_invocation_from_message`：把回复消息的 text / document 一并交给
     // parse_invocation —— guest 引用回复即可指定订阅（文本 URL 或文档）。
-    let (reply_text, reply_doc_id) = match ctx.reply_to_message_id {
-        Some(reply_id) => match fetch_guest_reply_message(&client, reply_id).await {
-            Some(message) => reply_text_and_document_id(&message),
-            None => (None, None),
-        },
-        None => (None, None),
+    // grammers 0.12 把被回复消息放进 `reference_messages`，先在这里找；
+    // 找不到再走一次 getMessages（老版本/服务端未附带引用消息时的兜底）。
+    let reply_message = match ctx.reply_to_message_id {
+        Some(reply_id) => {
+            let from_refs = input.reference_messages.iter().find_map(|raw| match raw {
+                tl::enums::Message::Message(m) if m.id == reply_id => Some(m.clone()),
+                _ => None,
+            });
+            match from_refs {
+                Some(found) => Some(found),
+                None => fetch_guest_reply_message(&client, reply_id).await,
+            }
+        }
+        None => None,
     };
+    let (reply_text, reply_doc_id) = reply_message
+        .as_ref()
+        .map(reply_text_and_document_id)
+        .unwrap_or((None, None));
     let document = reply_doc_id.map(|id| TaskDocument {
         file_id: Some(id.to_string()),
         file_unique_id: None,
@@ -267,7 +290,7 @@ pub async fn handle_guest_query(client: Client, state: Arc<AppState>, query: tl:
         Ok(request) => request,
         Err(err) => {
             let text = err.to_string();
-            let _ = answer_guest_query(&client, &state, query.query_id, &text, None, "koipy").await;
+            let _ = answer_guest_query(&client, &state, input.query_id, &text, None, "koipy").await;
             return;
         }
     };
@@ -275,18 +298,18 @@ pub async fn handle_guest_query(client: Client, state: Arc<AppState>, query: tl:
     // 原版：guest 不支持实时渲染，请求了就回 `realtime_guest`。
     if crate::command::impls::guest::realtime_requested(&invocation.options, &request) {
         let text = lang.get_or("realtime_guest", "❌内联模式不支持实时渲染").to_string();
-        let _ = answer_guest_query(&client, &state, query.query_id, &text, None, "koipy").await;
+        let _ = answer_guest_query(&client, &state, input.query_id, &text, None, "koipy").await;
         return;
     }
 
-    request.task.taskID = format!("guest-{}", query.query_id);
+    request.task.taskID = format!("guest-{}", input.query_id);
     let mut selection = SelectionCache::default();
     let (stage, view) = initial_view(&request, &mut selection, &config, &lang);
     let title = lang.get_or("test", "测试").to_string();
     let inline_id = match answer_guest_query(
         &client,
         &state,
-        query.query_id,
+        input.query_id,
         &view.text,
         view.buttons.as_deref(),
         &title,
@@ -316,7 +339,7 @@ pub async fn handle_guest_query(client: Client, state: Arc<AppState>, query: tl:
         session,
         request,
         started: stage == GuestStage::Ready,
-        reply_message_id: ctx.reply_to_message_id,
+        reply_message,
     });
 
     if stage == GuestStage::Ready {
@@ -434,9 +457,9 @@ fn inline_id_of(query: &grammers_client::update::CallbackQuery) -> Option<Inline
 
 /// 真正执行 guest 任务：解析订阅 → 提交 → 进度/结果都编辑内联消息。
 async fn spawn_execution(client: Client, state: Arc<AppState>, handle: Arc<Mutex<GuestTask>>) {
-    let (inline_id, mut request, reply_message_id) = {
+    let (inline_id, mut request, reply_message) = {
         let task = handle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        (task.inline_id, task.request.clone(), task.reply_message_id)
+        (task.inline_id, task.request.clone(), task.reply_message.clone())
     };
     let Some(executor) = state.task_executor() else {
         let _ = edit_inline(&client, &state, inline_id, "❌任务执行链路尚未接入", None).await;
@@ -449,7 +472,7 @@ async fn spawn_execution(client: Client, state: Arc<AppState>, handle: Arc<Mutex
         // 1) 解析订阅：`tg://` 回复文档订阅在本函数内下载（原版 `load_sub` 的
         //    tg:// 分支），其余交 `load_cleaner`（对应 `req_builder.fetch_sub`）。
         let sub_result = if request.task.url.starts_with("tg://") {
-            download_guest_subdoc(&client, reply_message_id, &lang)
+            download_guest_subdoc(&client, reply_message, &lang)
                 .await
                 .map(|raw| crate::miaospeed::job::cleaner_from_raw(&raw))
         } else {
@@ -533,11 +556,13 @@ fn reply_text_and_document_id(message: &tl::types::Message) -> (Option<String>, 
 
 /// 回复文档订阅 → 内存文本（原版 `load_sub` 的 tg:// 分支 + `download_subdoc`）。
 ///
+/// 必须使用构造期从 `reference_messages` 留存的回复消息：guest 会话里执行期
+/// 再发 `messages.getMessages` 取不到，会误报 `parse_url_err`。
 /// 校验与原版一致：回复里没有文档 → `parse_url_err`；文档超过 10MB →
 /// `file_too_large`；下载失败/空文件 → `subget_err` 前缀。
 async fn download_guest_subdoc(
     client: &Client,
-    reply_message_id: Option<i32>,
+    reply_message: Option<tl::types::Message>,
     lang: &koipy_core::localization::LanguagePack,
 ) -> Result<String, String> {
     /// 原版 `bot/config.py::SUB_SIZE_LIMIT`。
@@ -548,12 +573,10 @@ async fn download_guest_subdoc(
             .to_string()
     };
 
-    let Some(reply_id) = reply_message_id else {
+    let Some(message) = reply_message else {
         return Err(parse_url_err());
     };
-    let Some(message) = fetch_guest_reply_message(client, reply_id).await else {
-        return Err(parse_url_err());
-    };
+    let reply_id = message.id;
     // `load_sub`：`document = reply.document; if document is None → parse_url_err`。
     let Some(tl::enums::MessageMedia::Document(media)) = message.media else {
         return Err(parse_url_err());
