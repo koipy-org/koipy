@@ -41,26 +41,44 @@ use crate::query::router::GuestRoute;
 use crate::query::selector::{GuestStage, SelectionCache};
 use crate::state::AppState;
 
-/// 内联消息 id（对应 `InputBotInlineMessageID` 的三元组）。
+/// 内联消息 id（`inputBotInlineMessageID` / `inputBotInlineMessageID64`）。
+///
+/// guest 更新的应答可能返回任一种：普通会话是 `Id`，频道/部分 guest 会话
+/// 返回 `Id64`（多一个 `owner_id`，且 `id` 是 i32）。两者都要能原样回填
+/// `EditInlineBotMessage` 与 callback 会话查找，否则表现为「有的账号能翻页、
+/// 有的账号点按钮没反应」。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InlineId {
     pub dc_id: i32,
     pub id: i64,
     pub access_hash: i64,
+    /// `Some` 表示 TL 变体是 `inputBotInlineMessageID64`。
+    pub owner_id: Option<i64>,
 }
 
 impl InlineId {
     /// 会话表的键（原版 `TASK_SESSION_REPO.inline_key(inline_message_id)`）。
     pub fn key(&self) -> String {
-        format!("inline:{}:{}:{}", self.dc_id, self.id, self.access_hash)
+        match self.owner_id {
+            Some(owner_id) => format!("inline64:{}:{}:{}:{}", self.dc_id, owner_id, self.id, self.access_hash),
+            None => format!("inline:{}:{}:{}", self.dc_id, self.id, self.access_hash),
+        }
     }
 
     fn to_tl(self) -> tl::enums::InputBotInlineMessageId {
-        tl::enums::InputBotInlineMessageId::Id(tl::types::InputBotInlineMessageId {
-            dc_id: self.dc_id,
-            id: self.id,
-            access_hash: self.access_hash,
-        })
+        match self.owner_id {
+            Some(owner_id) => tl::enums::InputBotInlineMessageId::Id64(tl::types::InputBotInlineMessageId64 {
+                dc_id: self.dc_id,
+                owner_id,
+                id: self.id as i32,
+                access_hash: self.access_hash,
+            }),
+            None => tl::enums::InputBotInlineMessageId::Id(tl::types::InputBotInlineMessageId {
+                dc_id: self.dc_id,
+                id: self.id,
+                access_hash: self.access_hash,
+            }),
+        }
     }
 
     fn from_tl(raw: &tl::enums::InputBotInlineMessageId) -> Option<Self> {
@@ -69,9 +87,14 @@ impl InlineId {
                 dc_id: v.dc_id,
                 id: v.id,
                 access_hash: v.access_hash,
+                owner_id: None,
             }),
-            // `InputBotInlineMessageId64` 是频道场景，guest 用不到。
-            _ => None,
+            tl::enums::InputBotInlineMessageId::Id64(v) => Some(Self {
+                dc_id: v.dc_id,
+                owner_id: Some(v.owner_id),
+                id: v.id as i64,
+                access_hash: v.access_hash,
+            }),
         }
     }
 }
@@ -808,10 +831,26 @@ mod tests {
             dc_id: 2,
             id: 42,
             access_hash: -7,
+            owner_id: None,
         };
         assert_eq!(id.key(), "inline:2:42:-7");
         let back = InlineId::from_tl(&id.to_tl()).expect("应能往返");
         assert_eq!(back, id);
+    }
+
+    /// `inputBotInlineMessageID64` 也要能原样往返（频道/部分 guest 会话）。
+    #[test]
+    fn inline_id64_key_and_tl_roundtrip() {
+        let id = InlineId {
+            dc_id: 4,
+            id: 123,
+            access_hash: -9,
+            owner_id: Some(777),
+        };
+        assert_eq!(id.key(), "inline64:4:777:123:-9");
+        let back = InlineId::from_tl(&id.to_tl()).expect("Id64 应能往返");
+        assert_eq!(back, id);
+        assert_ne!(id.key(), InlineId { owner_id: None, ..id }.key());
     }
 
     /// 阶段字符串 ↔ `GuestStage`（会话表里存的是 `selecting_*`）。
