@@ -1005,15 +1005,18 @@ async fn http_connect_tunnel(
 
     request.push_str("\r\n");
 
-    stream.write_all(request.as_bytes())
+    stream
+        .write_all(request.as_bytes())
         .await
         .map_err(|e| Error::Transport(format!("send CONNECT failed: {}", e)))?;
-    stream.flush()
+    stream
+        .flush()
         .await
         .map_err(|e| Error::Transport(format!("flush failed: {}", e)))?;
 
     let mut buf = vec![0u8; 1024];
-    let n = stream.read(&mut buf)
+    let n = stream
+        .read(&mut buf)
         .await
         .map_err(|e| Error::Transport(format!("read response failed: {}", e)))?;
 
@@ -1031,7 +1034,8 @@ async fn http_connect_tunnel(
     if !response.contains("\r\n\r\n") {
         let mut temp_buf = [0u8; 512];
         loop {
-            let n = stream.read(&mut temp_buf)
+            let n = stream
+                .read(&mut temp_buf)
                 .await
                 .map_err(|e| Error::Transport(format!("read headers failed: {}", e)))?;
             if n == 0 {
@@ -1092,18 +1096,21 @@ async fn dial_ws(
     // 如果需要通过代理连接，先建立隧道
     if let Some(proxy) = proxy_url {
         // 解析 URL 获取目标主机和端口
-        let parsed = url::Url::parse(url)
-            .map_err(|e| Error::Transport(format!("invalid ws url: {}", e)))?;
-        let target_host = parsed.host_str()
+        let parsed = url::Url::parse(url).map_err(|e| Error::Transport(format!("invalid ws url: {}", e)))?;
+        let target_host = parsed
+            .host_str()
             .ok_or_else(|| Error::Transport("missing host in ws url".to_string()))?;
-        let target_port = parsed.port().unwrap_or(if url.starts_with("wss://") { 443 } else { 80 });
+        let target_port = parsed
+            .port()
+            .unwrap_or(if url.starts_with("wss://") { 443 } else { 80 });
 
         // 解析代理 URL 获取代理地址和认证信息
-        let proxy_parsed = url::Url::parse(proxy)
-            .map_err(|e| Error::Transport(format!("invalid proxy url: {}", e)))?;
-        let proxy_host = proxy_parsed.host_str()
+        let proxy_parsed = url::Url::parse(proxy).map_err(|e| Error::Transport(format!("invalid proxy url: {}", e)))?;
+        let proxy_host = proxy_parsed
+            .host_str()
             .ok_or_else(|| Error::Transport("missing host in proxy url".to_string()))?;
-        let proxy_port = proxy_parsed.port()
+        let proxy_port = proxy_parsed
+            .port()
             .ok_or_else(|| Error::Transport("missing port in proxy url".to_string()))?;
         let proxy_addr = format!("{}:{}", proxy_host, proxy_port);
 
