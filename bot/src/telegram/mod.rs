@@ -1531,9 +1531,13 @@ pub(crate) async fn run_selected_task_job(
             .on_result(&mut tg, &state, &hook_ctx, &request, &mut result, chat_id, bot_msg_id)
             .await;
     }
-    crate::miaospeed::job::publish_result(&mut tg, &state, &request, &result, chat_id, bot_msg_id).await;
-    // 原版 `send_photo_queued`：产物入队后立即删回执；群组里连用户那条指令一起删。
-    delete_task_messages(&mut tg, chat_id, bot_msg_id, request.task.messageID).await;
+    let outcome = crate::miaospeed::job::publish_result(&mut tg, &state, &request, &result, chat_id, bot_msg_id).await;
+    if outcome.should_delete_task_messages() {
+        // 原版 `send_photo_queued`：产物入队后立即删回执；群组里连用户那条指令一起删。
+        delete_task_messages(&mut tg, chat_id, bot_msg_id, request.task.messageID).await;
+    } else {
+        crate::query::clear_realtime_state(chat_id, i64::from(bot_msg_id));
+    }
 }
 
 /// 对应原版 `check.send_photo_queued` 的收尾：

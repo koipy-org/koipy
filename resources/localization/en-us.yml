@@ -326,6 +326,11 @@ reload5: '‣ Option 2 '
 reload5-button: "{c:primary}‣ Option 2 {}"
 reload6: '⏳Receiving config update...'
 reload-ok2: '✅Config from Webapp applied successfully~'
+result-completed: ✅Task completed in %1
+result-invalid: ❌No valid test result was returned. Check that the backend is running and reachable.
+result-render-fallback: |-
+  ⚠️Failed to generate result image; showing text instead.
+  Reason: %1
 rule-invalid-url: ❌Invalid URL
 rule1: 'Rule hit: '
 rule10: '✅Removed rules: '

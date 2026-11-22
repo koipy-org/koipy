@@ -96,10 +96,27 @@ pub async fn run_task_job(
     }
 
     // 3) 按 `?output=` 的实际形态发布；渲染不可用时退化为文本。
-    publish_result(&mut ops, &state, &plan.request, &result, chat_id, bot_msg_id).await;
-    // 原版 `send_photo_queued`：产物入队后**立即删除回执**，
-    // 群组里连用户那条指令消息一起删（私聊保留）。
-    crate::telegram::delete_task_messages(&mut ops, chat_id, bot_msg_id, plan.request.task.messageID).await;
+    let outcome = publish_result(&mut ops, &state, &plan.request, &result, chat_id, bot_msg_id).await;
+    if outcome.should_delete_task_messages() {
+        // 原版 `send_photo_queued`：产物入队后**立即删除回执**，
+        // 群组里连用户那条指令消息一起删（私聊保留）。
+        crate::telegram::delete_task_messages(&mut ops, chat_id, bot_msg_id, plan.request.task.messageID).await;
+    } else {
+        crate::query::clear_realtime_state(chat_id, i64::from(bot_msg_id));
+    }
+}
+
+/// 结果发布后的消息清理方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublishOutcome {
+    MediaQueued,
+    TextFallback,
+}
+
+impl PublishOutcome {
+    pub(crate) fn should_delete_task_messages(self) -> bool {
+        matches!(self, Self::MediaQueued)
+    }
 }
 
 /// 按 `?output=` 的实际形态发布结果（原版 `ResultPublisher.publish` 的分派）。
@@ -113,7 +130,7 @@ pub(crate) async fn publish_result(
     result: &crate::miaospeed::task_types::TaskResult,
     chat_id: i64,
     bot_msg_id: i32,
-) {
+) -> PublishOutcome {
     let config = state.config();
     let lang = state.language();
     let resources = state
@@ -122,6 +139,13 @@ pub(crate) async fn publish_result(
     let output = publishing::effective_output(request);
     let media_caption = publishing::result_delivery_caption(&lang, &config, request, result, true);
     let json_caption = publishing::result_delivery_caption(&lang, &config, request, result, false);
+
+    if output != crate::miaospeed::task_types::OUTPUT_JSON
+        && let Some(text) = pre_render_fallback_text(&lang, request, result)
+    {
+        submit_fallback(ops, chat_id, bot_msg_id, &text).await;
+        return PublishOutcome::TextFallback;
+    }
 
     let rendered = match output.as_str() {
         crate::miaospeed::task_types::OUTPUT_JSON => {
@@ -182,12 +206,38 @@ pub(crate) async fn publish_result(
                 message_thread_id,
                 now_secs(),
             );
+            PublishOutcome::MediaQueued
         }
         Err(err) => {
             tracing::warn!(error = %err, "结果渲染失败，退化为文本");
-            let text = publishing::render_result_text(&lang, result);
-            edit(ops, chat_id, bot_msg_id, &text).await;
+            let text = publishing::render_result_fallback_text(&lang, &err, result);
+            submit_fallback(ops, chat_id, bot_msg_id, &text).await;
+            PublishOutcome::TextFallback
         }
+    }
+}
+
+fn pre_render_fallback_text(
+    lang: &koipy_core::localization::LanguagePack,
+    request: &crate::miaospeed::task_types::TaskRequest,
+    result: &crate::miaospeed::task_types::TaskResult,
+) -> Option<String> {
+    if let Some(error) = publishing::result_error_text(lang, result) {
+        return Some(error);
+    }
+    if !publishing::has_required_result_columns(request, lang, result) {
+        return Some(publishing::invalid_result_text(lang));
+    }
+    None
+}
+
+async fn submit_fallback(ops: &mut TelegramOps, chat_id: i64, msg_id: i32, text: &str) {
+    if ops.edit_message_text(chat_id, msg_id, text, None).await.is_ok() {
+        return;
+    }
+    tracing::warn!(chat_id, msg_id, "编辑任务消息失败，改为补发结果文本");
+    if let Err(err) = ops.send_text(chat_id, text, None, None).await {
+        tracing::warn!(error = %err, "补发任务结果文本失败");
     }
 }
 
@@ -332,6 +382,45 @@ mod tests {
     #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn text_fallback_keeps_task_messages() {
+        assert!(PublishOutcome::MediaQueued.should_delete_task_messages());
+        assert!(!PublishOutcome::TextFallback.should_delete_task_messages());
+    }
+
+    #[test]
+    fn backend_error_skips_image_rendering() {
+        let lang = crate::state::builtin_language();
+        let request = crate::miaospeed::task_types::TaskRequest::default();
+        let mut result = crate::miaospeed::task_types::TaskResult::default();
+        result.data.insert("error".to_string(), json!("后端连接失败"));
+
+        let text = pre_render_fallback_text(&lang, &request, &result).expect("应直接显示任务错误");
+        assert_eq!(text, "❌发生错误: 后端连接失败");
+    }
+
+    #[test]
+    fn metadata_only_result_reports_invalid_data() {
+        let lang = crate::state::builtin_language();
+        let request = crate::miaospeed::task_types::TaskRequest::default();
+        let mut result = crate::miaospeed::task_types::TaskResult::default();
+        result.data.insert("thread".to_string(), json!([4]));
+
+        let text = pre_render_fallback_text(&lang, &request, &result).expect("应提示结果无效");
+        assert_eq!(text, "❌任务未返回有效的测速结果，请确认测速后端已启动且连接正常");
+    }
+
+    #[test]
+    fn valid_result_continues_to_render() {
+        let lang = crate::state::builtin_language();
+        let request = crate::miaospeed::task_types::TaskRequest::default();
+        let mut result = crate::miaospeed::task_types::TaskResult::default();
+        result.data.insert("节点名称".to_string(), json!(["HK-01"]));
+
+        assert!(pre_render_fallback_text(&lang, &request, &result).is_none());
+    }
 
     /// 本地 Clash 配置文件 → 清洗出可测节点（覆盖节点来源链路，不联网）。
     #[tokio::test]

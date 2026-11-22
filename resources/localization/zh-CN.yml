@@ -317,6 +317,11 @@ regex-err: 正则匹配错误，请检查正则表达式
 reload-err: ❌配置重载失败
 reload-ok: ✅配置重载成功~
 reload-ok2: ✅来自Webapp的配置已成功应用~
+result-completed: ✅任务完成，耗时 %1
+result-invalid: ❌任务未返回有效的测速结果，请确认测速后端已启动且连接正常
+result-render-fallback: |-
+  ⚠️结果图生成失败，已改为文本结果。
+  原因：%1
 reload1: '❓您希望如何重载配置文件
 
 

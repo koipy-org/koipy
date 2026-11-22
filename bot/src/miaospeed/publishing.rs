@@ -407,33 +407,77 @@ pub fn render_result_json(result: &TaskResult) -> String {
     serde_json::to_string_pretty(&result.data).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// 提取结果中的任务错误，避免重复添加错误前缀。
+#[must_use]
+pub fn result_error_text(lang: &LanguagePack, result: &TaskResult) -> Option<String> {
+    let error = result
+        .data
+        .get("error")
+        .and_then(Value::as_str)
+        .or(result.error.as_deref())?
+        .trim();
+    if error.is_empty() {
+        return None;
+    }
+    if error.starts_with('❌') {
+        Some(error.to_string())
+    } else {
+        Some(format!("{} {error}", lang.get_or("error", "❌发生错误:")))
+    }
+}
+
+/// 结果缺少可渲染表格时展示的提示。
+#[must_use]
+pub fn invalid_result_text(lang: &LanguagePack) -> String {
+    lang.get_or(
+        "result_invalid",
+        "❌任务未返回有效的测速结果，请确认测速后端已启动且连接正常",
+    )
+    .to_string()
+}
+
+/// 当前渲染器是否拿到了必需的主键列。
+#[must_use]
+pub fn has_required_result_columns(request: &TaskRequest, lang: &LanguagePack, result: &TaskResult) -> bool {
+    match select_render_kind(request, &result.data) {
+        RenderKind::Koi | RenderKind::KoiPro => result
+            .data
+            .get(&ResultKeys::from_pack(lang).node_name)
+            .and_then(Value::as_array)
+            .is_some_and(|nodes| !nodes.is_empty()),
+        RenderKind::Topo | RenderKind::TopoPro => true,
+    }
+}
+
 /// 结果 → 文本（图片渲染不可用时的退化输出，对应原版 text 输出形态）。
 #[must_use]
 pub fn render_result_text(lang: &LanguagePack, result: &TaskResult) -> String {
-    if let Some(error) = result.data.get("error").and_then(Value::as_str) {
-        return format!("❌{error}");
+    if let Some(error) = result_error_text(lang, result) {
+        return error;
     }
-    let keys = ResultKeys::from_pack(lang);
-    let mut lines = vec![format!(
-        "✅任务完成，耗时 {}",
-        koipy_core::export::config::format_duration(result.timeUsed as i64)
-    )];
-    for (name, info) in &result.data {
-        let Some(info) = info.as_object() else {
-            continue;
-        };
-        let get = |key: &str| info.get(key).and_then(Value::as_str).unwrap_or("-");
-        lines.push(format!(
-            "▸ {name} | 延迟 {} | 速度 {} | 丢包 {}",
-            get(&keys.http_s_delay),
-            get(&keys.avg_speed),
-            get(&keys.packet_loss)
-        ));
+    let (node_count, node_lines) = compact_node_lines(lang, result);
+    if node_count == 0 {
+        return invalid_result_text(lang);
     }
-    lines.join(
-        "
-",
-    )
+    let duration = koipy_core::export::config::format_duration(result.timeUsed as i64);
+    let completed = lang
+        .get_or("result_completed", "✅任务完成，耗时 %1")
+        .replace("%1", &duration);
+    let mut lines = Vec::with_capacity(node_lines.len() + 1);
+    lines.push(completed);
+    lines.extend(node_lines);
+    truncate_compact_text(lines.join("\n"))
+}
+
+/// 渲染失败后的用户提示，保留具体原因和文本结果。
+#[must_use]
+pub fn render_result_fallback_text(lang: &LanguagePack, reason: &str, result: &TaskResult) -> String {
+    let reason = reason.trim();
+    let reason = if reason.is_empty() { "-" } else { reason };
+    let header = lang
+        .get_or("result_render_fallback", "⚠️结果图生成失败，已改为文本结果。\n原因：%1")
+        .replace("%1", reason);
+    format!("{header}\n\n{}", render_result_text(lang, result))
 }
 
 /// guest 紧凑文本结果的常量（对应原版 `GuestResultPublisher` 的类属性）。
@@ -441,12 +485,8 @@ pub const GUEST_COMPACT_MAX_NODES: usize = 12;
 pub const GUEST_COMPACT_MAX_METRICS: usize = 4;
 pub const GUEST_COMPACT_MAX_TEXT_LENGTH: usize = 3900;
 
-/// guest 内联消息的紧凑文本结果（对应原版 `GuestResultPublisher._compact_text`）。
-///
-/// 与普通聊天路径的退化文本 [`render_result_text`] 不同：guest 只列节点名 +
-/// 前 4 个指标列（按 `result.data` 的列序），上限 12 节点 / 3900 字符。
-#[must_use]
-pub fn guest_compact_text(lang: &LanguagePack, request: &TaskRequest, result: &TaskResult) -> String {
+/// 节点 + 指标列的紧凑文本行。
+fn compact_node_lines(lang: &LanguagePack, result: &TaskResult) -> (usize, Vec<String>) {
     let node_key = ResultKeys::from_pack(lang).node_name;
     let node_names: Vec<&Value> = result
         .data
@@ -455,32 +495,18 @@ pub fn guest_compact_text(lang: &LanguagePack, request: &TaskRequest, result: &T
         .map(|names| names.iter().collect())
         .unwrap_or_default();
     let node_count = node_names.len();
-    // 原版 `request.task.name or lang.test`：空任务名用「连通性测试」兜底。
-    let task_name = if request.task.name.is_empty() {
-        lang.get_or("test", "连通性测试")
-    } else {
-        request.task.name.as_str()
-    };
-    let mut lines = vec![
-        format!("{}: {}", task_name, lang.get_or("success", "成功")),
-        format!("{}{}", lang.get_or("task_name", "'"), request.task.site),
-        format!("{}{}", node_count, lang.get_or("ws_info16", "个节点")),
-        format!(
-            "{} {:.1}s",
-            lang.get_or("time_used", "⏱️测试耗时="),
-            result.timeUsed.max(0.0)
-        ),
-    ];
-    // 前 4 个「值为列表且长度覆盖节点数」的指标列（保持 `result.data` 的列序）。
     let metric_columns: Vec<(&String, &Vec<Value>)> = result
         .data
         .iter()
         .filter(|(name, values)| {
-            name.as_str() != node_key && values.as_array().is_some_and(|values| values.len() >= node_count)
+            name.as_str() != node_key
+                && !name.starts_with('_')
+                && values.as_array().is_some_and(|values| values.len() >= node_count)
         })
         .filter_map(|(name, values)| values.as_array().map(|values| (name, values)))
         .take(GUEST_COMPACT_MAX_METRICS)
         .collect();
+    let mut lines = Vec::new();
     for (index, node_name) in node_names.iter().enumerate().take(GUEST_COMPACT_MAX_NODES) {
         let mut metrics = Vec::new();
         for (metric_name, values) in &metric_columns {
@@ -503,11 +529,42 @@ pub fn guest_compact_text(lang: &LanguagePack, request: &TaskRequest, result: &T
             lang.get_or("ws_info16", "个节点")
         ));
     }
-    let mut text = lines.join("\n");
+    (node_count, lines)
+}
+
+fn truncate_compact_text(text: String) -> String {
     if text.chars().count() > GUEST_COMPACT_MAX_TEXT_LENGTH {
-        text = text.chars().take(GUEST_COMPACT_MAX_TEXT_LENGTH - 3).collect::<String>() + "...";
+        text.chars().take(GUEST_COMPACT_MAX_TEXT_LENGTH - 3).collect::<String>() + "..."
+    } else {
+        text
     }
-    text
+}
+
+/// guest 内联消息的紧凑文本结果（对应原版 `GuestResultPublisher._compact_text`）。
+///
+/// 与普通聊天路径的退化文本 [`render_result_text`] 不同：guest 只列节点名 +
+/// 前 4 个指标列（按 `result.data` 的列序），上限 12 节点 / 3900 字符。
+#[must_use]
+pub fn guest_compact_text(lang: &LanguagePack, request: &TaskRequest, result: &TaskResult) -> String {
+    let (node_count, node_lines) = compact_node_lines(lang, result);
+    // 原版 `request.task.name or lang.test`：空任务名用「连通性测试」兜底。
+    let task_name = if request.task.name.is_empty() {
+        lang.get_or("test", "连通性测试")
+    } else {
+        request.task.name.as_str()
+    };
+    let mut lines = vec![
+        format!("{}: {}", task_name, lang.get_or("success", "成功")),
+        format!("{}{}", lang.get_or("task_name", "'"), request.task.site),
+        format!("{}{}", node_count, lang.get_or("ws_info16", "个节点")),
+        format!(
+            "{} {:.1}s",
+            lang.get_or("time_used", "⏱️测试耗时="),
+            result.timeUsed.max(0.0)
+        ),
+    ];
+    lines.extend(node_lines);
+    truncate_compact_text(lines.join("\n"))
 }
 
 /// JSON 值 → Python `str()` 形态（compact 文本沿用原版的字面量渲染，
@@ -648,6 +705,90 @@ mod tests {
         let err =
             render_result_image(&request, &result, &KoiConfig::default(), &pack(), &resources_dir(), "x").unwrap_err();
         assert!(err.contains("无效的测试结果数据"), "err={err}");
+    }
+
+    #[test]
+    fn text_fallback_renders_columns() {
+        let result = TaskResult {
+            data: data_koi(),
+            error: None,
+            timeUsed: 3.5,
+            startTime: 0.0,
+            endTime: 3.5,
+        };
+        let text = render_result_text(&pack(), &result);
+        assert!(text.starts_with("✅任务完成，耗时 3s"), "{text}");
+        assert!(text.contains("1. 香港01"), "{text}");
+        assert!(text.contains("HTTP(S)延迟: 12.3ms"), "{text}");
+        assert!(text.contains("2. 日本02"), "{text}");
+    }
+
+    #[test]
+    fn text_fallback_surfaces_backend_error() {
+        let mut result = TaskResult::default();
+        result.data.insert("error".to_string(), json!("后端连接失败"));
+        assert_eq!(render_result_text(&pack(), &result), "❌发生错误: 后端连接失败");
+
+        result.data.insert("error".to_string(), json!("❌后端连接失败"));
+        assert_eq!(render_result_text(&pack(), &result), "❌后端连接失败");
+    }
+
+    #[test]
+    fn text_fallback_reports_missing_primary_key() {
+        let mut result = TaskResult::default();
+        result.data.insert("thread".to_string(), json!([4]));
+        assert_eq!(render_result_text(&pack(), &result), invalid_result_text(&pack()));
+    }
+
+    #[test]
+    fn render_failure_text_keeps_reason_and_result() {
+        let result = TaskResult {
+            data: data_koi(),
+            timeUsed: 2.0,
+            ..TaskResult::default()
+        };
+        let text = render_result_fallback_text(&pack(), "allinfo 缺少主键列 节点名称", &result);
+        assert!(
+            text.starts_with("⚠️结果图生成失败，已改为文本结果。\n原因：allinfo 缺少主键列 节点名称"),
+            "{text}"
+        );
+        assert!(text.contains("1. 香港01"), "{text}");
+    }
+
+    #[test]
+    fn required_columns_follow_render_kind() {
+        let lang = pack();
+        let request = TaskRequest::default();
+        let valid = TaskResult {
+            data: data_koi(),
+            ..TaskResult::default()
+        };
+        assert!(has_required_result_columns(&request, &lang, &valid));
+
+        let mut missing = TaskResult::default();
+        missing.data.insert("thread".to_string(), json!([4]));
+        assert!(!has_required_result_columns(&request, &lang, &missing));
+
+        let mut empty = TaskResult::default();
+        empty.data.insert("节点名称".to_string(), json!([]));
+        assert!(!has_required_result_columns(&request, &lang, &empty));
+    }
+
+    #[test]
+    fn text_fallback_uses_english_pack() {
+        let lang = LanguagePack::from_yaml_str(include_str!("../../../resources/localization/en-us.yml")).unwrap();
+        let keys = ResultKeys::from_pack(&lang);
+        let mut data = Map::new();
+        data.insert(keys.node_name.clone(), json!(["HK-01"]));
+        data.insert(keys.http_s_delay.clone(), json!(["12ms"]));
+        let result = TaskResult {
+            data,
+            timeUsed: 3.0,
+            ..TaskResult::default()
+        };
+        let text = render_result_text(&lang, &result);
+        assert!(text.starts_with("✅Task completed in 3s"), "{text}");
+        assert!(text.contains("1. HK-01"), "{text}");
     }
 }
 

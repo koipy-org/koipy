@@ -697,8 +697,7 @@ async fn publish_guest_result(
     let config = state.config();
     let lang = state.language();
 
-    if let Some(error) = result.data.get("error").and_then(serde_json::Value::as_str) {
-        let text = format!("{} {error}", lang.get_or("error", "❌发生错误:"));
+    if let Some(text) = crate::miaospeed::publishing::result_error_text(&lang, result) {
         let _ = edit_inline(client, state, inline_id, &text, None).await;
         return;
     }
