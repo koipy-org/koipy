@@ -6,16 +6,15 @@
 
 | 项目 | 值 |
 | --- | --- |
-| 原项目 | `E:\koipy` |
+| 原项目 | `E:\Project\koipy`（本地只读对照） |
 | Rust 项目 | `E:\Project\koipy-rust` |
-| 审计日期 | 2026-07-21（初版）；**2026-11-12 重锚到 2.1.1** |
-| 原项目分支 | `dev`（初版）；`build`（2.1.1） |
-| 原项目基线提交 | `dbb7160`（2.1.1 正式版，2026-10-21） |
-| 原项目运行版本 | `utils/config.py` 中的 `2.1.1` |
+| 审计日期 | 2026-07-21 初版；2026-11-12 重锚 2.1.1；2026-12-13 增量核对（§8.1） |
+| 本轮源码对照 | Python `dev` `abcbfe2`（`utils/config.py`：`2.1.2-dev`）与 Rust `rust` `2d0f208`（workspace：`3.0.0`） |
+| 原项目差分基线 | `build` `dbb7160`（2.1.1 正式版）；API v4 和订阅注释的基线例外见 §8 |
 | 历史基线 | `65dd63f` / `2.0.2-dev`（2026-07-21 初版审计，仅用于对照历史结论） |
 | 包元数据版本 | `pyproject.toml` 中的 `2.0.1` |
 | `version.txt` | `1.12.1`（与运行版本不一致，迁移时必须统一版本来源） |
-| 原项目规模 | Git 跟踪的生产 Python 文件 120 个，约 19,252 行；跟踪测试 3 个，约 257 行 |
+| 初版审计规模 | Git 跟踪的生产 Python 文件 120 个，约 19,252 行；跟踪测试 3 个，约 257 行 |
 | 目标 Rust 工具链 | Rust stable，基线机器为 `rustc/cargo 1.93.1`；在 `rust-toolchain.toml` 固定已验证版本 |
 
 ### 0.1 基线与范围来源
@@ -450,11 +449,9 @@ Rust 版不得在关键路径比 Python p95 慢 10% 以上，峰值 RSS 不得�
 
 状态仅允许：`TODO`、`DOING`、`BLOCKED`、`DONE`、`N/A(approved)`。
 
-> **矩阵现状（2026-11-12，重锚 2.1.1）**：全部历史项均 `DONE`；`SEC-02` 为 `BLOCKED`
-> （许可证读取需要把原版内嵌私钥搬进 Rust，属负责人拍板项）。本轮新增的 `V211-01` ~
-> `V211-05` 已 `DONE`。
-> **差分基线已统一到 2.1.1**：`tests/oracle/regen_2_1_1.py` 从原版 `dbb7160` 离线导出源码并
-> 重跑全部 oracle；`tests/fixtures/*.json` 现为该提交的基线（2026-11-12 重生成）。
+> **历史迁移矩阵**：下表的 `DONE` 限于当时的契约与证据，不代表与 Python `dev` 完全一致。
+> 当前差异和质量门以 [§8.1](#81-python-dev-增量核对) 为准。`SEC-02` 仍为 `BLOCKED`。
+> **差分样本**：`tests/oracle/regen_2_1_1.py` 于 2026-11-12 从 `dbb7160` 离线导出源码并重跑 oracle。
 > **API v4 例外**：`miaospeed_frames_baseline.json` 与 `miaospeed_extra_baseline.json`
 > 由 `tests/oracle/regen_api_v4.py` 单独重锚到原版 `1c75462`（2026-11-15），因为该提交
 > 改变了请求帧的字段集合；其余基线仍锚在 `dbb7160`。
@@ -464,9 +461,8 @@ Rust 版不得在关键路径比 Python p95 慢 10% 以上，峰值 RSS 不得�
 > 改变了订阅转换输出（前置 `#!` 注释）。
 > `BASE-01` 已于 2026-10-31 收口：`xtask/src/manifest.rs`（gen/verify，离线可重放，带单测）
 > + 仓库根 `manifest.sha256`。工作区代码变动后需 `cargo run -p xtask -- manifest gen`。
-> `DONE` 只代表「功能已移植且有差分/契约测试」，**不代表链路已在真机跑通** ——
-> 真机验证状态、已实现但未接线的功能、以及性能基准结论，统一以 `HANDOFF.md`
-> （第 3/4 节）与 `docs/compat/known-issues.md` 为准。
+> `HANDOFF.md`、`docs/`、`tests/` 和 `utils/tests/miaospeed_extra_differential.rs` 由本地维护，
+> 不随 Git 检出。补充证据可查本地交接记录，关键结论应同步到本文件。
 
 | ID | 功能 | 优先级 | Python 来源 | 最低证据 | 状态 |
 | --- | --- | --- | --- | --- | --- |
@@ -509,6 +505,43 @@ Rust 版不得在关键路径比 Python p95 慢 10% 以上，峰值 RSS 不得�
 | V211-05 | 2.1.1 尾批行为（列宽/IPv6 掩码/订阅代理/CA） | P0 | `080f0b3`/`c522e9d`/`0b00bc8`/`57b7638`/`b2c990c` | draw/backend/collector 差分 + 资源 hash | DONE |
 | V300-01 | API v4 protocol extras（ninja / pass-info / Extra 载荷） | P0 | `1c75462`, `cleaner.py`/`types/miaospeed.py`/`types/task.py`/`request.py`/`submit.py` | `miaospeed_extra_differential` 5 组差分 + cleaner/request/submit 单测 | DONE |
 | V300-02 | 订阅转换保留 `#!` 注释 | P0 | `61caf27`, `subconvet/{converter,parsers,producers}.py` | `subconvet_differential` 6 组差分（含转换输出逐字节） | DONE |
+
+### 8.1 Python dev 增量核对
+
+**2026-12-13，Rust `2d0f208` 对照 Python `abcbfe2`。** 本轮按本地 Git 提交核对 `61caf27..abcbfe2`
+的行为变更和 Rust 调用链，未将历史 fixture 重锚到 `dev`，也未对所有旧功能重新双跑。Python 工作区另有
+`PingResult`、`ping_result()` 和反向连接等未提交改动，未计入下表。比较后续版本时先固定新的提交。
+
+#### 已有实现与证据
+
+| 范围 | 可确认的行为 | 代码与复测入口 |
+| --- | --- | --- |
+| 指令别名（`c646f6f`） | 登录时收集主用户名和激活别名。普通命令匹配完整目标，Guest 匹配独立提及，均忽略 ASCII 大小写。 | `bot/src/telegram/mod.rs`；`group_commands_accept_bot_aliases`、`guest_commands_accept_only_complete_mentions_from_the_profile` |
+| 停滞判定（`9d78d03`、`b7e6381`） | 默认 180 秒；测速按启用方向取 `max(180, 2 × 时长之和 + 30)`。仅新增已确认节点续期；同名节点需 `Grouping` 唯一匹配请求节点。Rust 在读帧和等待观察者时检查截止时间，Python 使用独立协程。 | `bot/src/miaospeed/client.rs`、`results.rs`；`watchdog_only_renews_when_completion_count_increases` |
+| 结果恢复（`a43ef62`） | 仅停滞、非 Geo、节点全部确认且结果列完整时按订阅顺序恢复。取消、普通断线、显式错误不走恢复；Rust 还重排样式列并关闭超时连接。 | `bot/src/miaospeed/results.rs` 的 `recovery_tests`；`client.rs::run_session`。现有单测不等于真实后端丢失终帧的联调。 |
+| 编辑终态（`d7f2c7b`） | 普通和选择器任务先 `finish_message`，清理待发进度并等在途编辑结束。终态文本可保留重试期限，慢速模式按聊天隔离。Guest 内联更新由独立 worker 处理。 | `bot/src/queue/message.rs` 的终态与慢速模式测试；`bot/src/miaospeed/job.rs`、`bot/src/telegram/{mod,guest}.rs` |
+| 反向缓冲与运行指标（`e4b7e0e`） | 每条反向连接入站队列限制 32 帧、8 MiB，溢出断开。Python 统计文本和二进制内容，Rust 仅保留二进制帧标记。Rust 记录进程用量、活跃任务及队列指标。 | `utils/src/miaospeed/reverse_pool.rs::reverse_connection_stops_when_receive_buffer_fills`、`bot/src/ops.rs`、`bot/src/command/impls/info.rs` |
+
+#### 待对齐与验收
+
+| ID | 优先级 / 状态 | Python 与 Rust 的差异 | 复测要求 |
+| --- | --- | --- | --- |
+| DEV-RULE | P0 / TODO | `45dd5d6`、`abcbfe2` 统一 `/rule`、`/new` 的空列表提示与关闭按钮，限制成员且必须是菜单发起者，创建或改 URL 一律转私聊，等待后重新检查权限。Rust 已有所有者检查和群内详情隐藏，但 `rule.rs`、`telegram/callback.rs` 仍按原会话提示和接收，未见专用 `/api/rule/close`。 | 复测有无规则、发起者与其他成员、管理员、私聊不可达、并发输入、取消与超时；群内不收集订阅链接。 |
+| DEV-INPUT | P0 / TODO | `telegram/mod.rs` 的更新循环逐条等待 `handle_update`。规则回调内的 `listen_for_text` 等待下一条消息，而 `deliver_pending_input` 也依赖同一循环；按代码路径推断存在等到 60 秒超时的风险。`state.rs` 只按聊天登记等待者。 | 用连续两条更新验证等待期间仍能分发消息、接收本人回复、取消后清理；该项尚未实机复现。 |
+| DEV-GEO | P0 / TODO | `de49b31` 后 Python `utils/resolve.py` 直接读 UTF-8；Rust `utils/src/resolve.rs` 仍对 `resources/scripts/geo/geoip.js` 做 XOR 处理。两边资源不可直接互换。 | 脚本与读取逻辑一起迁移，比较最终脚本文本和 Geo 请求；覆盖文件缺失及旧资源升级。 |
+| DEV-QUEUE | P1 / DOING | Python `bot/queue/message.py` 用单调时钟选取到期项，编辑和删除遇限流均可延后。Rust `bot/src/cron.rs` 仍按消息日期判断延迟，删除失败没有重试；`submit_fallback` 等待限流时才把终态文本入队。 | 用假时钟比较到期边界、重复删除合并、限流后重试及积压时的终态优先级。 |
+| DEV-SUB | P1 / DOING | `2a81b7a` 后 Python 缓存有效的解析结果并按任务复制，使用单调时钟，年龄达到 TTL 即失效。Rust `cache.rs`、`miaospeed/job.rs` 缓存原文并重新解析，使用墙钟，等于 TTL 仍命中。文档缓存独立保留 1,800 秒。 | 对照禁用缓存、TTL 临界点、无效订阅和不同过滤器并发；任务间不得共享可变节点。 |
+| DEV-DRAW | P1 / TODO | `203fb3d`、`c671d11` 调整表格文字及 emoji 的垂直居中，新增 `image.fontOffsetY`（默认 0，正值向下）。Rust `ImageCfg` 没有该字段。`image.memoryMonitor` 是另一项 Rust 扩展，默认关闭并省略序列化。 | 比较配置读取和导出，补中英混排、emoji 与正负偏移图样；更新配置基线后再验收。 |
+| DEV-NAME | P1 / DOING | `c27d582` 的 `safe_filename` 用 `_`、空名 `image`、按字符截断。Rust `utils/src/export/mod.rs` 用 `-`、空名 `unnamed`、按 UTF-8 字节限长，JSON 的站点和任务名分别清洗。 | 比较标点、保留名、长中文及空名，再决定统一或保留平台差异。 |
+| DEV-JOIN | P1 / TODO | Python `bot/init/loader.py` 调用 `join_chat_notify`，`d7053ff` 调整欢迎文案。Rust 有 `/leave`、防拉群开关及 `anti_group_should_leave` 单测，未见入群事件调用该判定或发送欢迎消息。 | 覆盖管理员与普通邀请人、开关两种状态以及中英文欢迎文本。 |
+| DEV-ASSET | P2 / TODO | Python `01e9358` 更新 `koipy.ico`，Rust 仓库同名文件仍有差异。Python 独立包的 Nuitka 元数据修复不属于 Rust 运行时。 | 确认图标选用和 Windows 产物；不直接移植 Python 打包脚本。 |
+
+#### 验证边界
+
+- `cargo test --workspace --locked --offline --no-fail-fast -j 2 --target-dir target`：本机含本地 fixture，**1,001 通过，0 失败**。未重跑 Python 全套测试。
+- `cargo fmt --all -- --check` 通过。`cargo clippy --workspace --all-targets --locked --offline -j 2 -- -D warnings` 在 `bot/src/miaospeed/client.rs:43` 的 `FrameAction` 报 `large_enum_variant`，严格质量门未通过。
+- `bot.proxy` 已传给带 HTTP 代理支持的 grammers 分支；后端主动拨号在 `utils/src/miaospeed/transport.rs` 单独读 `KOIPY_HTTP_PROXY`。两者不是同一个配置入口。
+- 本轮未联调真实 Telegram、代理、后端反向池与 TLS、ffmpeg。旧版登录及回环证据不能替代当前版本的完整消息往返。许可证仍由 `PermissiveGate` 占位；`TG_E` 解析不代表自定义 emoji 实体已发送。
 
 任何 agent 新发现功能必须先新增矩阵项，再实现；不得只在 PR 描述中口头提及。
 
