@@ -44,7 +44,7 @@ pub fn allowed_guest_commands(config: &KoiConfig) -> BTreeSet<String> {
 /// 对应 `GuestTestController.parse_invocation`：把一条消息文本解析成任务调用。
 ///
 /// 关键行为（与原版逐字一致）：
-/// - 先用 [`ArgCleaner::remove_standalone_mention`] 剥掉独立 `@username`；
+/// - 先用 [`ArgCleaner::remove_standalone_mentions`] 剥掉独立 `@username`；
 ///   **没有任何独立 mention 时返回 `None`**（这是 guest 模式的触发前提）；
 /// - 首个 token 必须以 `/` 开头，取 `?` 之前的部分为指令名；
 /// - 指令名里含 `@`（如 `/test@otherbot`）→ `None`；
@@ -52,13 +52,13 @@ pub fn allowed_guest_commands(config: &KoiConfig) -> BTreeSet<String> {
 /// - `options` 用**完整首 token**（含 `/` 与 `?`）交给 `parse_command_option`。
 pub fn parse_invocation(
     text: Option<&str>,
-    username: Option<&str>,
+    usernames: &[impl AsRef<str>],
     actor_id: Option<i64>,
     reply_text: Option<&str>,
     document: Option<TaskDocument>,
     allowed_commands: &BTreeSet<String>,
 ) -> Option<TaskInvocation> {
-    let mut tokens = koipy_core::cleaner::ArgCleaner::remove_standalone_mention(text, username)?;
+    let mut tokens = koipy_core::cleaner::ArgCleaner::remove_standalone_mentions(text, usernames)?;
     // 原版 `if not tokens: return None`：空列表同样视为「没命中」。
     if tokens.is_empty() {
         return None;
@@ -182,12 +182,19 @@ impl<'a> GuestTestController<'a> {
     pub fn parse_invocation(
         &self,
         text: Option<&str>,
-        username: Option<&str>,
+        usernames: &[impl AsRef<str>],
         actor_id: Option<i64>,
         reply_text: Option<&str>,
         document: Option<TaskDocument>,
     ) -> Option<TaskInvocation> {
-        parse_invocation(text, username, actor_id, reply_text, document, &self.allowed_commands())
+        parse_invocation(
+            text,
+            usernames,
+            actor_id,
+            reply_text,
+            document,
+            &self.allowed_commands(),
+        )
     }
 
     /// 对应 `self.req_builder.build_guest(invocation)`。
@@ -511,8 +518,18 @@ mod tests {
 
     // ---- parse_invocation ----
 
+    #[test]
+    fn guest_commands_accept_only_complete_mentions_from_the_profile() {
+        let usernames = ["primary_bot", "alias_bot"];
+        let parse = |text| parse_invocation(Some(text), &usernames, Some(1), None, None, &allowed());
+        let invocation = parse("@Alias_Bot /test @primary_bot https://example.invalid/sub").unwrap();
+        assert_eq!(invocation.arguments, ["https://example.invalid/sub"]);
+        assert!(parse("/test @alias_bot_other").is_none());
+        assert!(parse("/test @inactive_bot").is_none());
+    }
+
     fn inv(text: &str, username: &str) -> Option<TaskInvocation> {
-        parse_invocation(Some(text), Some(username), Some(1), None, None, &allowed())
+        parse_invocation(Some(text), &[username], Some(1), None, None, &allowed())
     }
 
     #[test]
@@ -563,7 +580,7 @@ mod tests {
         };
         let parsed = parse_invocation(
             Some("@bot /test"),
-            Some("bot"),
+            &["bot"],
             Some(7),
             Some("https://r.b/sub"),
             Some(doc.clone()),
@@ -585,7 +602,7 @@ mod tests {
             ..Command::default()
         }];
         let set = allowed_guest_commands(&config);
-        let parsed = parse_invocation(Some("@bot /maxhttp"), Some("bot"), Some(1), None, None, &set);
+        let parsed = parse_invocation(Some("@bot /maxhttp"), &["bot"], Some(1), None, None, &set);
         assert_eq!(parsed.unwrap().command, "maxhttp");
     }
 
@@ -676,7 +693,7 @@ mod tests {
         assert!(controller.allowed_commands().contains("test"));
 
         let invocation = controller
-            .parse_invocation(Some("@bot /test https://a.b/sub"), Some("bot"), Some(1), None, None)
+            .parse_invocation(Some("@bot /test https://a.b/sub"), &["bot"], Some(1), None, None)
             .expect("应解析成功");
         assert_eq!(invocation.command, "test");
         // build_guest 复用 task_builder 的 build_guest（此处因缺少后端而返回错误亦可，

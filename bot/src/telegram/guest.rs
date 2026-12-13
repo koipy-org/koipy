@@ -300,7 +300,7 @@ pub async fn handle_guest_query(client: Client, state: Arc<AppState>, input: Gue
 
     let Some(invocation) = controller.parse_invocation(
         Some(&ctx.text),
-        Some(state.bot_username().as_str()),
+        &state.bot_usernames(),
         ctx.sender_id,
         reply_text.as_deref(),
         document,
@@ -492,6 +492,8 @@ async fn spawn_execution(client: Client, state: Arc<AppState>, handle: Arc<Mutex
     let lang = state.language();
 
     tokio::spawn(async move {
+        let _session = ActiveGuestSession(inline_id);
+        let _active = crate::ops::ActiveWork::Guest.track();
         // 1) 解析订阅：`tg://` 回复文档订阅在本函数内下载（原版 `load_sub` 的
         //    tg:// 分支），其余交 `load_cleaner`（对应 `req_builder.fetch_sub`）。
         let sub_result = if request.task.url.starts_with("tg://") {
@@ -516,13 +518,13 @@ async fn spawn_execution(client: Client, state: Arc<AppState>, handle: Arc<Mutex
         }
         // 3) 执行：进度经 `InlineProgressSink` 编辑内联消息
         //    （原版 `responder=context.progress_sink`，单/多后端一致）。
-        let sink: Arc<dyn ProgressSink> =
-            Arc::new(InlineProgressSink::new(client.clone(), Arc::clone(&state), inline_id));
+        let (sink, progress_worker) = InlineProgressSink::new(client.clone(), Arc::clone(&state), inline_id);
         let invoker = request.task.creator.map(|id| id.to_string()).unwrap_or_default();
-        let result = match executor
-            .execute_with_sink(&mut request, koipy_core::VERSION, &invoker, Some(sink))
-            .await
-        {
+        let execution = executor
+            .execute_with_sink(&mut request, koipy_core::VERSION, &invoker, Some(Arc::new(sink)))
+            .await;
+        progress_worker.stop().await;
+        let result = match execution {
             Ok(result) => result,
             // 原版 `f"{lang.error} {error}"`。
             Err(err) => {
@@ -533,7 +535,6 @@ async fn spawn_execution(client: Client, state: Arc<AppState>, handle: Arc<Mutex
         };
         // 4) 结果发布（原版 `GuestResultPublisher.publish`）。
         publish_guest_result(&client, &state, inline_id, &request, &result).await;
-        drop_session(inline_id);
     });
 }
 
@@ -615,40 +616,66 @@ async fn download_guest_subdoc(
     }
     let media =
         grammers_client::media::Media::from_raw(tl::enums::MessageMedia::Document(media)).ok_or_else(subget_err)?;
-    let path = std::env::temp_dir().join(format!("koipy-guest-subdoc-{reply_id}.bin"));
-    client
-        .download_media(&media, &path)
+    let bytes = super::download_media_bytes(client, &media, "guest-subdoc", reply_id)
         .await
-        .map_err(|e| format!("{} {e}", subget_err()))?;
-    let read = std::fs::read(&path).map_err(|e| format!("{} {e}", subget_err()));
-    let _ = std::fs::remove_file(&path);
-    let bytes = read?;
+        .ok_or_else(subget_err)?;
     if bytes.is_empty() {
         return Err(subget_err());
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// guest 进度出口（原版 `InlineProgressSink`）：把进度文本编辑进内联消息。
-///
-/// 原版跳过空文本与重复文本，并把 `MessageNotModified` 视为已送达。
-struct InlineProgressSink {
-    client: Client,
-    /// 解析 parse_mode 用（原版进度文本经 pyrogram 自动套 `parse_mode`，
-    /// 进度条 `` [`====`] `` 依赖 code entity 才能渲染成等宽）。
-    state: Arc<AppState>,
-    inline_id: InlineId,
-    last_text: std::sync::Mutex<Option<String>>,
+struct ActiveGuestSession(InlineId);
+
+impl Drop for ActiveGuestSession {
+    fn drop(&mut self) {
+        drop_session(self.0);
+    }
 }
 
+struct InlineProgressWorker(tokio::task::JoinHandle<()>);
+
+impl InlineProgressWorker {
+    async fn stop(mut self) {
+        self.0.abort();
+        let _ = (&mut self.0).await;
+    }
+}
+
+impl Drop for InlineProgressWorker {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(PartialEq)]
+struct InlineProgress {
+    text: String,
+    markup: Option<Vec<Vec<crate::query::InlineButton>>>,
+}
+
+struct InlineProgressSink(tokio::sync::watch::Sender<Option<Arc<InlineProgress>>>);
+
 impl InlineProgressSink {
-    fn new(client: Client, state: Arc<AppState>, inline_id: InlineId) -> Self {
-        Self {
-            client,
-            state,
-            inline_id,
-            last_text: std::sync::Mutex::new(None),
-        }
+    fn new(client: Client, state: Arc<AppState>, inline_id: InlineId) -> (Self, InlineProgressWorker) {
+        let (sender, mut receiver) = tokio::sync::watch::channel::<Option<Arc<InlineProgress>>>(None);
+        let worker = tokio::spawn(async move {
+            let mut last = None;
+            while receiver.changed().await.is_ok() {
+                let Some(progress) = receiver.borrow_and_update().clone() else {
+                    continue;
+                };
+                if last.as_ref() == Some(&progress) {
+                    continue;
+                }
+                match edit_inline(&client, &state, inline_id, &progress.text, progress.markup.as_deref()).await {
+                    Ok(()) => last = Some(progress),
+                    Err(error) if error.contains("MESSAGE_NOT_MODIFIED") => last = Some(progress),
+                    Err(error) => tracing::warn!(%error, "Guest progress edit failed"),
+                }
+            }
+        });
+        (Self(sender), InlineProgressWorker(worker))
     }
 }
 
@@ -659,24 +686,12 @@ impl ProgressSink for InlineProgressSink {
         reply_markup: Option<Vec<Vec<crate::query::InlineButton>>>,
     ) -> futures_util::future::BoxFuture<'a, Result<(), crate::miaospeed::domain::BackendError>> {
         Box::pin(async move {
-            // 原版：空文本或与上次相同 → 跳过。（锁不跨 await：BoxFuture 要求 Send。）
-            {
-                let last = self.last_text.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if text.is_empty() || last.as_deref() == Some(text) {
-                    return Ok(());
-                }
+            if !text.is_empty() {
+                self.0.send_replace(Some(Arc::new(InlineProgress {
+                    text: text.to_owned(),
+                    markup: reply_markup,
+                })));
             }
-            match edit_inline(&self.client, &self.state, self.inline_id, text, reply_markup.as_deref()).await {
-                Ok(()) => {}
-                Err(err) => {
-                    // 原版 MessageNotModified：编辑出去的文本没变化，视为已送达。
-                    if !err.contains("MESSAGE_NOT_MODIFIED") {
-                        tracing::warn!(error = %err, "guest 进度编辑失败");
-                        return Err(crate::miaospeed::domain::BackendError::Connection(err));
-                    }
-                }
-            }
-            *self.last_text.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(text.to_string());
             Ok(())
         })
     }
@@ -707,13 +722,14 @@ async fn publish_guest_result(
         let resources = state
             .resources_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("resources"));
-        match crate::miaospeed::publishing::render_result_image(
+        match crate::miaospeed::publishing::render_result_image_with_perf(
             request,
             result,
             &config,
             &lang,
             &resources,
             koipy_core::VERSION,
+            crate::perf::RenderSource::Guest,
         ) {
             Ok(image) => {
                 let caption = guest_image_caption(&config, &lang, request, result);

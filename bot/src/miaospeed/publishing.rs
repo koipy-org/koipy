@@ -18,6 +18,7 @@ use koipy_core::localization::LanguagePack;
 
 use crate::miaospeed::results::ResultKeys;
 use crate::miaospeed::task_types::{OUTPUT_IMAGE, OUTPUT_VIDEO, TaskRequest, TaskResult};
+use crate::perf::{RenderSource, RenderTimer};
 
 /// 渲染产物。
 #[derive(Debug, Clone)]
@@ -259,6 +260,40 @@ pub fn render_result_image(
     finish(canvas, size, &config.image.pixelThreshold)
 }
 
+/// Render a result image and emit render performance metrics.
+pub fn render_result_image_with_perf(
+    request: &TaskRequest,
+    result: &TaskResult,
+    config: &KoiConfig,
+    lang: &LanguagePack,
+    resources_dir: &Path,
+    app_version: &str,
+    source: RenderSource,
+) -> Result<RenderedImage, String> {
+    let timer = RenderTimer::start(source, config.image.memoryMonitor);
+    let image = render_result_image(request, result, config, lang, resources_dir, app_version)?;
+    timer.finish(image.size, result_node_count(lang, result), image.bytes.len());
+    Ok(image)
+}
+
+/// Count rendered nodes from the primary result column.
+#[must_use]
+pub fn result_node_count(lang: &LanguagePack, result: &TaskResult) -> usize {
+    let node_key = ResultKeys::from_pack(lang).node_name;
+    if let Some(nodes) = result.data.get(&node_key).and_then(Value::as_array) {
+        return nodes.len();
+    }
+    if let Some(nodes) = result.data.get("_slave_names").and_then(Value::as_array) {
+        return nodes.len();
+    }
+    result
+        .data
+        .get("inbound")
+        .and_then(Value::as_object)
+        .and_then(|table| table.values().find_map(Value::as_array))
+        .map_or(0, Vec::len)
+}
+
 fn table_of(data: &Map<String, Value>, key: &str) -> InfoTable {
     match data.get(key).and_then(Value::as_object) {
         Some(map) => info_table_from_data(map),
@@ -311,7 +346,9 @@ pub fn effective_output(request: &TaskRequest) -> String {
 #[must_use]
 pub fn result_json_filename(request: &TaskRequest) -> String {
     let now = chrono::Local::now().format("%Y%m%d%H%M%S");
-    format!("{now}-{}-{}.json", request.task.site, request.task.name)
+    let site = koipy_core::export::sanitize_file_stem(&request.task.site);
+    let name = koipy_core::export::sanitize_file_stem(&request.task.name);
+    format!("{now}-{site}-{name}.json")
 }
 
 /// 结果图片/视频文件名（原版渲染器：`{export_time}-{site.lstrip('*.')}.{ext}`）。
@@ -381,6 +418,7 @@ fn render_result_video_blocking(
     resources_dir: &Path,
     app_version: &str,
 ) -> Result<RenderedImage, String> {
+    let timer = RenderTimer::start(RenderSource::Video, config.image.memoryMonitor);
     let cfg = build_draw_config(request, result, config, lang, resources_dir, app_version);
     let export_lang = ExportLang::from_pack(lang);
     let keys = ResultKeys::from_pack(lang);
@@ -393,6 +431,7 @@ fn render_result_video_blocking(
     let (path, size) = anime.draw_video_blocking(&out_dir, 60, 30).map_err(|e| e.to_string())?;
     let bytes = std::fs::read(&path).map_err(|e| format!("读取视频失败: {e}"))?;
     let _ = std::fs::remove_file(&path);
+    timer.finish(size, result_node_count(lang, result), bytes.len());
     Ok(RenderedImage {
         bytes,
         size,

@@ -289,7 +289,21 @@ pub async fn run(
     let username = me.username().map(str::to_string).unwrap_or_else(|| me.full_name());
     info!(bot_id, username = %username, "登录成功");
     // 邀请深链需要 bot 自己的用户名（原版 `app.me.username`）。
-    state.set_bot_username(username.clone());
+    let mut bot_usernames: Vec<String> = me.username().map(str::to_owned).into_iter().collect();
+    if let tl::enums::User::User(user) = &me.raw {
+        for tl::enums::Username::Username(alias) in user.usernames.iter().flatten() {
+            if alias.active
+                && !bot_usernames
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&alias.username))
+            {
+                bot_usernames.push(alias.username.clone());
+            }
+        }
+    }
+    state.set_bot_username(bot_usernames.first().cloned().unwrap_or_default());
+    let bot_usernames: Arc<[String]> = bot_usernames.into();
+    state.set_bot_usernames(Arc::clone(&bot_usernames));
     // 「群组里回复 bot 的消息」需要 bot 自己的 id。
     state.set_bot_id(bot_id);
 
@@ -326,10 +340,40 @@ pub async fn run(
         });
     }
 
+    {
+        let state = Arc::clone(&state);
+        background.create(Some("runtime-maintenance"), async move {
+            let mut cleanup = tokio::time::interval(std::time::Duration::from_secs(30));
+            let mut report = tokio::time::interval(std::time::Duration::from_secs(60));
+            cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = cleanup.tick() => {
+                        crate::cache::cleanup_subscription_cache(state.config().bot.cacheTime,
+                            crate::miaospeed::task_types::now_secs());
+                    }
+                    _ = report.tick() => {
+                        let usage = crate::ops::ProcessUsage::sample();
+                        let hub = state.cron_hub();
+                        let (edit_pending, edit_dropped) = hub.edit_queue.stats();
+                        let (delete_pending, delete_dropped) = hub.delete_queue.stats();
+                        tracing::info!(active_tests = usage.chat + usage.guest, chat = usage.chat,
+                            guest = usage.guest, backend_runs = usage.backend, rss_bytes = usage.rss,
+                            peak_rss_bytes = usage.peak_rss, cpu_time_seconds = usage.cpu_time.map(|cpu| cpu.as_secs_f64()),
+                            edit_pending, edit_dropped, delete_pending, delete_dropped,
+                            reverse_buffered_bytes = koipy_core::miaospeed::reverse_pool::buffered_bytes(),
+                            "Bot runtime usage");
+                    }
+                }
+            }
+        });
+    }
+
     // cron 循环（TG-05 消息生命周期：自动删除/编辑/实时进度）。
     // ops 实例同时被更新循环用来登记 chat → PeerRef（缓存共享）。
     let tg_ops = ops::TelegramOps::new(client.clone(), resolve_parse_mode(&state.config()));
-    ops::spawn_cron_loop(tg_ops.clone(), Arc::clone(&state));
+    let cron_task = ops::spawn_cron_loop(tg_ops.clone(), Arc::clone(&state));
 
     // 过滤器链状态：私聊限流（原版 LAST_MSG_TIME）+ 可插拔 license gate。
     let mut flood_limiter = FloodLimiter::new();
@@ -355,7 +399,7 @@ pub async fn run(
                             &tg_ops,
                             &state,
                             &registry,
-                            &username,
+                            &bot_usernames,
                             &mut flood_limiter,
                             &license_gate,
                             update,
@@ -380,6 +424,7 @@ pub async fn run(
         }
     };
 
+    cron_task.abort();
     runner_task.abort();
     background.cancel_all().await;
     result
@@ -392,7 +437,7 @@ async fn handle_update(
     tg_ops: &ops::TelegramOps,
     state: &Arc<AppState>,
     registry: &Registry,
-    bot_username: &str,
+    bot_usernames: &[String],
     flood_limiter: &mut FloodLimiter,
     license_gate: &PermissiveGate,
     update: Update,
@@ -536,7 +581,7 @@ async fn handle_update(
 
             let language = state.language();
             let env = DispatchEnv {
-                bot_username,
+                bot_usernames,
                 config: &config,
                 language: &language,
                 license_gate,
@@ -655,18 +700,30 @@ async fn download_message_bytes(
     tag: &str,
 ) -> Option<Vec<u8>> {
     let media = message.media()?;
-    let path = std::env::temp_dir().join(format!("koipy-{tag}-{}.bin", message.id()));
-    match client.download_media(&media, &path).await {
-        Ok(()) => {
-            let bytes = std::fs::read(&path).ok();
-            let _ = std::fs::remove_file(&path);
-            bytes
-        }
-        Err(error) => {
-            warn!(error = %error, "媒体下载失败");
+    download_media_bytes(client, &media, tag, message.id()).await
+}
+
+async fn download_media_bytes(
+    client: &Client,
+    media: &grammers_client::media::Media,
+    tag: &str,
+    message_id: i32,
+) -> Option<Vec<u8>> {
+    let path = std::env::temp_dir().join(format!("koipy-{tag}-{message_id}-{}.bin", next_random_id()));
+    let download = tokio::time::timeout(std::time::Duration::from_secs(60), client.download_media(media, &path)).await;
+    let result = match download {
+        Ok(Ok(())) => std::fs::read(&path).ok(),
+        Ok(Err(error)) => {
+            warn!(%error, "Telegram media download failed");
             None
         }
-    }
+        Err(error) => {
+            warn!(%error, "Telegram media download timed out");
+            None
+        }
+    };
+    let _ = std::fs::remove_file(&path);
+    result
 }
 
 /// 仅接受普通文档（pyrogram `message.document` 不含音视频/贴纸）。
@@ -1451,6 +1508,7 @@ pub(crate) async fn run_selected_task_job(
     bot_msg_id: i32,
     mut request: crate::miaospeed::task_types::TaskRequest,
 ) {
+    let _active = crate::ops::ActiveWork::Chat.track();
     let mut tg = ops::TelegramOps::new(client, resolve_parse_mode(&state.config()));
     let Some(executor) = state.task_executor() else {
         edit_task_message(&mut tg, chat_id, bot_msg_id, "❌任务执行链路尚未接入").await;
@@ -1517,11 +1575,20 @@ pub(crate) async fn run_selected_task_job(
     if let Some(creator) = request.task.creator {
         crate::cache::store_slave_request(creator, &request);
     }
-    let mut result = match executor.execute(&mut request, koipy_core::VERSION, &invoker).await {
+    let execution = executor.execute(&mut request, koipy_core::VERSION, &invoker).await;
+    state.cron_hub().edit_queue.finish_message(chat_id, bot_msg_id).await;
+    let mut result = match execution {
         Ok(result) => result,
         Err(err) => {
             tracing::warn!(error = %err, "任务执行失败");
-            edit_task_message(&mut tg, chat_id, bot_msg_id, &format!("❌任务执行失败：{err}")).await;
+            crate::miaospeed::job::submit_fallback(
+                &mut tg,
+                &state,
+                chat_id,
+                bot_msg_id,
+                &format!("❌任务执行失败：{err}"),
+            )
+            .await;
             return;
         }
     };

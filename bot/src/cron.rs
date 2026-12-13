@@ -27,7 +27,7 @@ pub async fn cron_edit_message(
     counters: &CronCounters,
 ) {
     let now = clock.now_secs();
-    for edit in queue.drain() {
+    for edit in queue.take_batch() {
         // 原版：chat_id / msg_id 缺失（0）时跳过 get_messages，直接判空丢弃
         if edit.chat_id == 0 || edit.msg_id == 0 {
             continue;
@@ -35,27 +35,57 @@ pub async fn cron_edit_message(
         let Some(date) = ops.message_date(edit.chat_id, edit.msg_id).await else {
             continue;
         };
-        // 消息未到处理时间（delay 机制）：放回
-        if date + edit.seconds as i64 >= now {
-            queue.put(edit.chat_id, edit.msg_id, edit.text, edit.seconds, edit.reply_markup);
+        if queue.must_wait(edit.chat_id, edit.msg_id) {
+            queue.defer(edit);
             continue;
         }
-        // 群组频率限制：放回
-        if !group_rate_limit_ok(counters, edit.chat_id, now) {
-            queue.put(edit.chat_id, edit.msg_id, edit.text, edit.seconds, edit.reply_markup);
+        // 消息未到处理时间（delay 机制）：放回
+        if date + edit.seconds as i64 >= now {
+            queue.defer(edit);
+            continue;
+        }
+        let cooldown_key = format!("{}:{}", edit.chat_id, edit.msg_id);
+        let on_cooldown = counters
+            .message_edit_cooldown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cooldown_key)
+            .is_some_and(|last| now - *last < MIN_EDIT_INTERVAL);
+        if on_cooldown || !group_rate_limit_ok(counters, edit.chat_id, now) {
+            queue.defer(edit);
             continue;
         }
         // 执行编辑；MessageNotModified 等错误按原版吞掉
-        let _ = ops
+        let Some(_in_flight) = queue.begin_edit(&edit) else {
+            continue;
+        };
+        match ops
             .edit_message_text(edit.chat_id, edit.msg_id, &edit.text, edit.reply_markup.as_deref())
-            .await;
+            .await
+        {
+            Ok(()) => {
+                counters
+                    .message_edit_cooldown
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cooldown_key, clock.now_secs());
+            }
+            Err(crate::error::Error::TelegramWait { kind, seconds }) => {
+                queue.retry_at(edit.chat_id, edit.msg_id, kind, seconds);
+                queue.defer(edit);
+            }
+            Err(error) if edit.terminal => {
+                tracing::warn!(%error, chat_id = edit.chat_id, msg_id = edit.msg_id, "Terminal edit failed");
+            }
+            Err(_) => {}
+        }
     }
 }
 
 /// 处理消息删除队列的一个周期（原版 `cron_delete_message`）。
 pub async fn cron_delete_message(queue: &MessageDeleteQueue, ops: &mut dyn MessageOps, clock: &dyn Clock) {
     let now = clock.now_secs();
-    for request in queue.drain() {
+    for request in queue.take_batch() {
         let Some(date) = ops.message_date(request.chat_id, request.msg_id).await else {
             continue;
         };

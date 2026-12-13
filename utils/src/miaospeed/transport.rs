@@ -793,9 +793,14 @@ impl MiaoSpeedTransport {
             MiaoSpeedTransport::Ws(t) => {
                 // 从配置获取 HTTP 代理
                 let proxy = std::env::var("KOIPY_HTTP_PROXY").ok();
-                Ok(TaskSocket::Dialed(Box::new(
-                    dial_ws(&t.url(), &t.ssl_param, headers, proxy.as_deref()).await?,
-                )))
+                let url = t.url();
+                let socket = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    dial_ws(&url, &t.ssl_param, headers, proxy.as_deref()),
+                )
+                .await
+                .map_err(|_| Error::Transport("WebSocket connection timed out after 30 seconds".into()))??;
+                Ok(TaskSocket::Dialed(Box::new(socket)))
             }
             MiaoSpeedTransport::Reverse(t) => {
                 let lease = crate::miaospeed::reverse_pool::global_pool()
@@ -928,7 +933,9 @@ impl TaskSocket {
     /// 正常收尾：拨出连接发 1001 关闭帧，反向连接归还给池。
     pub async fn finish_clean(self) {
         match self {
-            TaskSocket::Dialed(ws) => close_dialed(*ws).await,
+            TaskSocket::Dialed(ws) => {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), close_dialed(*ws)).await;
+            }
             TaskSocket::Reverse(mut lease) => lease.release(),
         }
     }
@@ -938,7 +945,9 @@ impl TaskSocket {
     /// 任务的应答。
     pub async fn abort(self) {
         match self {
-            TaskSocket::Dialed(ws) => close_dialed(*ws).await,
+            TaskSocket::Dialed(ws) => {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), close_dialed(*ws)).await;
+            }
             TaskSocket::Reverse(mut lease) => {
                 lease
                     .close(tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away)

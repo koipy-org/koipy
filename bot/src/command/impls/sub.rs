@@ -7,6 +7,7 @@ use koipy_core::config::{ParsedSlave, SlaveConfig};
 use super::{getargs, lang_text, parse_url_simple};
 use crate::command::{Action, MessageContext};
 use crate::miaospeed::executor::MiaoSpeedBackendPinger;
+use crate::perf::{RenderSource, RenderTimer};
 use crate::state::AppState;
 
 /// `/subinfo` `/traffic` `/流量查询` —— 查询订阅流量（原版 `get_subinfo`）。
@@ -280,6 +281,7 @@ fn render_metrics_png(
     use koipy_core::export::metrics_draw::NetworkMetricsDraw;
 
     let config = state.config();
+    let timer = RenderTimer::start(RenderSource::Checkslaves, config.image.memoryMonitor);
     let resources = state.resources_dir()?;
     let font_bytes = std::fs::read(resources.join(&config.image.font)).ok()?;
     let mut cfg = DrawConfig {
@@ -297,7 +299,9 @@ fn render_metrics_png(
     let pack = state.language();
     let mut draw = NetworkMetricsDraw::new(result, cfg, &pack, font).ok()?;
     // 连尺寸一起返回：调用方要按 `image.pixelThreshold` 选照片/文件。
-    draw.draw_with_size().ok()
+    let (png, size) = draw.draw_with_size().ok()?;
+    timer.finish(size, result.metrics.len(), png.len());
+    Some((png, size))
 }
 
 /// `/checkslave` `/checkslaves` —— 后端连通性体检（原版 `checkslaves.py::check`）。

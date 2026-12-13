@@ -32,6 +32,7 @@ pub async fn run_task_job(
         return;
     };
 
+    let _active = crate::ops::ActiveWork::Chat.track();
     let mut plan = plan;
 
     // 任务会话登记（对应原版 `submit.py::_create_chat_context` + `track`）：
@@ -80,11 +81,13 @@ pub async fn run_task_job(
     if let Some(creator) = plan.request.task.creator {
         crate::cache::store_slave_request(creator, &plan.request);
     }
-    let mut result = match executor.execute(&mut plan.request, koipy_core::VERSION, &invoker).await {
+    let execution = executor.execute(&mut plan.request, koipy_core::VERSION, &invoker).await;
+    state.cron_hub().edit_queue.finish_message(chat_id, bot_msg_id).await;
+    let mut result = match execution {
         Ok(result) => result,
         Err(err) => {
             tracing::warn!(error = %err, "任务执行失败");
-            edit(&mut ops, chat_id, bot_msg_id, &format!("❌任务执行失败：{err}")).await;
+            submit_fallback(&mut ops, &state, chat_id, bot_msg_id, &format!("❌任务执行失败：{err}")).await;
             return;
         }
     };
@@ -143,7 +146,7 @@ pub(crate) async fn publish_result(
     if output != crate::miaospeed::task_types::OUTPUT_JSON
         && let Some(text) = pre_render_fallback_text(&lang, request, result)
     {
-        submit_fallback(ops, chat_id, bot_msg_id, &text).await;
+        submit_fallback(ops, state, chat_id, bot_msg_id, &text).await;
         return PublishOutcome::TextFallback;
     }
 
@@ -166,7 +169,15 @@ pub(crate) async fn publish_result(
                 Err(err) => Err(err),
             }
         }
-        _ => match publishing::render_result_image(request, result, &config, &lang, &resources, koipy_core::VERSION) {
+        _ => match publishing::render_result_image_with_perf(
+            request,
+            result,
+            &config,
+            &lang,
+            &resources,
+            koipy_core::VERSION,
+            crate::perf::RenderSource::Task,
+        ) {
             Ok(image) => Ok((
                 image.bytes,
                 publishing::result_media_filename(request, "png"),
@@ -211,7 +222,7 @@ pub(crate) async fn publish_result(
         Err(err) => {
             tracing::warn!(error = %err, "结果渲染失败，退化为文本");
             let text = publishing::render_result_fallback_text(&lang, &err, result);
-            submit_fallback(ops, chat_id, bot_msg_id, &text).await;
+            submit_fallback(ops, state, chat_id, bot_msg_id, &text).await;
             PublishOutcome::TextFallback
         }
     }
@@ -231,9 +242,24 @@ fn pre_render_fallback_text(
     None
 }
 
-async fn submit_fallback(ops: &mut TelegramOps, chat_id: i64, msg_id: i32, text: &str) {
-    if ops.edit_message_text(chat_id, msg_id, text, None).await.is_ok() {
-        return;
+pub(crate) async fn submit_fallback(ops: &mut TelegramOps, state: &AppState, chat_id: i64, msg_id: i32, text: &str) {
+    let hub = state.cron_hub();
+    let queue = &hub.edit_queue;
+    if queue.must_wait(chat_id, msg_id) {
+        if queue.put_terminal(chat_id, msg_id, text) {
+            return;
+        }
+    } else {
+        match ops.edit_message_text(chat_id, msg_id, text, None).await {
+            Ok(()) => return,
+            Err(crate::error::Error::TelegramWait { kind, seconds }) => {
+                queue.retry_at(chat_id, msg_id, kind, seconds);
+                if queue.put_terminal(chat_id, msg_id, text) {
+                    return;
+                }
+            }
+            Err(error) => tracing::warn!(%error, chat_id, msg_id, "Task result edit failed"),
+        }
     }
     tracing::warn!(chat_id, msg_id, "编辑任务消息失败，改为补发结果文本");
     if let Err(err) = ops.send_text(chat_id, text, None, None).await {
@@ -310,7 +336,9 @@ pub async fn load_cleaner(
                     Ok(_) => return Err("订阅获取失败".to_string()),
                     Err(err) => return Err(err.to_string()),
                 };
-                crate::cache::store_sub_raw(url, &text, now);
+                if config.bot.cacheTime > 0 {
+                    crate::cache::store_sub_raw(url, &text, super::task_types::now_secs());
+                }
                 text
             }
         }
@@ -330,7 +358,7 @@ pub async fn load_task_cleaner(
     if !request.task.url.starts_with("tg://") && !request.task.url.starts_with("invite://") {
         return load_cleaner(config, &request.task.url).await;
     }
-    crate::cache::cached_sub_raw_any(&request.task.url)
+    crate::cache::cached_document_subscription(&request.task.url)
         .map(|raw| cleaner_from_raw(&raw))
         .ok_or_else(|| {
             tracing::warn!(url = %request.task.url, "内存订阅正文缓存未命中");
@@ -488,7 +516,7 @@ mod tests {
         crate::cache::store_sub_raw(
             url,
             "proxies:\n  - name: HK-01\n    type: ss\n    server: 1.2.3.4\n    port: 8388\n    cipher: aes-256-gcm\n    password: pw\n",
-            0.0,
+            crate::miaospeed::task_types::now_secs(),
         );
         let mut request = crate::miaospeed::task_types::TaskRequest::default();
         request.task.url = url.to_string();
@@ -508,7 +536,7 @@ mod tests {
         crate::cache::store_sub_raw(
             url,
             "proxies:\n  - name: HK-01\n    type: ss\n    server: 1.2.3.4\n    port: 8388\n    cipher: aes-256-gcm\n    password: pw\n",
-            0.0,
+            crate::miaospeed::task_types::now_secs(),
         );
         let mut request = crate::miaospeed::task_types::TaskRequest::default();
         request.task.url = url.to_string();

@@ -289,6 +289,15 @@ page4: '{c:primary}后退{}'
 page5: '{c:primary}➡️{}'
 page6: '{c:primary}⬅️{}'
 panel: 🧰 koipy控制面板
+panel_process_memory: 进程内存
+panel_process_peak: 进程内存峰值
+panel_process_sampled_peak: 进程内存采样峰值
+panel_process_cpu: 进程 CPU 时间
+panel_active_tests: 活跃测试
+panel_active_chat: 普通
+panel_active_guest: 访客
+panel_active_backends: 活跃后端执行
+backend_no_progress: 后端长时间未返回新节点结果
 panel-section1: '{c:primary}⚙️ 配置管理{}'
 panel-section2: 🪟 打开Mini-app
 parse-task-name: ❌无法获得任务ID，重新发起测试吧~

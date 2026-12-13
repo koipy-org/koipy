@@ -71,6 +71,7 @@ pub struct ProcessCaches {
     pub slave_req: Mutex<SlaveReqCache>,
     /// 订阅缓存（原版 `SUB_CACHE`，容量 100，满即整表清空）。
     pub sub: Mutex<SubCache>,
+    document_sub: Mutex<SubCache>,
     /// 回复文档 id（原版直接从 `reply_to_message.document` 读取，容量 100）。
     pub reply_doc: Mutex<BoundedOrderedMap<String, i64>>,
     /// 被邀请人原消息（原版 `INVITE_CACHE`）。
@@ -90,6 +91,7 @@ impl ProcessCaches {
             accept: Mutex::new(LastUpdatedOrderedMap::new(100)),
             slave_req: Mutex::new(LastUpdatedOrderedMap::new(100)),
             sub: Mutex::new(BoundedOrderedMap::new(100)),
+            document_sub: Mutex::new(BoundedOrderedMap::new(100)),
             reply_doc: Mutex::new(BoundedOrderedMap::new(100)),
             invite: Mutex::new(TimedBoundedCache::new(TASK_CACHE_MAX_SIZE, TASK_CACHE_TTL_SECONDS)),
             bot_message: Mutex::new(TimedBoundedCache::new(TASK_CACHE_MAX_SIZE, TASK_CACHE_TTL_SECONDS)),
@@ -264,38 +266,70 @@ pub fn store_check_slave(result: &koipy_core::types::ipcheck::NetworkMetricResul
 /// ```
 /// 注意比较用的是**配置原值**（可能是负数），所以负数等价于「永不命中」。
 pub fn cached_sub_raw(url: &str, cache_time: i64, now: f64) -> Option<String> {
-    let effective = if cache_time >= 0 { cache_time } else { 60 };
-    if effective == 0 {
+    if cache_time <= 0 {
         return None;
     }
-    let cache = PROCESS_CACHES
-        .sub
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (raw, stored_at) = cache.get(&url.to_string())?;
-    if now - *stored_at <= cache_time as f64 {
-        Some(raw.clone())
+    let mut cache = PROCESS_CACHES.sub.lock().unwrap_or_else(|error| error.into_inner());
+    let (raw, stored_at) = cache.get(&url.to_owned())?;
+    if subscription_is_fresh(cache_time, now, *stored_at) {
+        return Some(raw.clone());
+    }
+    cache.retain(|key, _| key != url);
+    None
+}
+
+fn subscription_is_fresh(ttl: i64, now: f64, stored_at: f64) -> bool {
+    ttl > 0 && now - stored_at <= ttl as f64
+}
+
+fn document_subscription(url: &str) -> bool {
+    url.starts_with("tg://") || url.starts_with("invite://")
+}
+
+pub fn cleanup_subscription_cache(cache_time: i64, now: f64) -> usize {
+    let clean = |cache: &Mutex<SubCache>, ttl| {
+        let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = cache.len();
+        remove_expired_subscriptions(&mut cache, ttl, now);
+        previous - cache.len()
+    };
+    clean(&PROCESS_CACHES.sub, cache_time) + clean(&PROCESS_CACHES.document_sub, TASK_CACHE_TTL_SECONDS as i64)
+}
+
+fn remove_expired_subscriptions(cache: &mut SubCache, ttl: i64, now: f64) {
+    cache.retain(|_, (_, stored_at)| subscription_is_fresh(ttl, now, *stored_at));
+}
+
+fn subscription_cache(url: &str) -> &Mutex<SubCache> {
+    if document_subscription(url) {
+        &PROCESS_CACHES.document_sub
     } else {
-        None
+        &PROCESS_CACHES.sub
     }
 }
 
-/// 写入订阅正文缓存（对应原版 `SUB_CACHE[url_hash] = (clashcleaner, time.time())`）。
 pub fn store_sub_raw(url: &str, raw: &str, now: f64) {
-    let mut cache = PROCESS_CACHES
-        .sub
+    let mut cache = subscription_cache(url)
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.insert(url.to_string(), (raw.to_string(), now));
+        .unwrap_or_else(|error| error.into_inner());
+    cache.insert(url.to_owned(), (raw.to_owned(), now));
 }
 
-/// 取订阅正文缓存（忽略 TTL，`tg://` 文档来源用）。
-pub fn cached_sub_raw_any(url: &str) -> Option<String> {
-    let cache = PROCESS_CACHES
-        .sub
+pub fn cached_document_subscription(url: &str) -> Option<String> {
+    if !document_subscription(url) {
+        return None;
+    }
+    let now = crate::miaospeed::task_types::now_secs();
+    let mut cache = PROCESS_CACHES
+        .document_sub
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.get(&url.to_string()).map(|(raw, _)| raw.clone())
+        .unwrap_or_else(|error| error.into_inner());
+    let (raw, stored_at) = cache.get(&url.to_owned())?;
+    if subscription_is_fresh(TASK_CACHE_TTL_SECONDS as i64, now, *stored_at) {
+        return Some(raw.clone());
+    }
+    cache.retain(|key, _| key != url);
+    None
 }
 
 /// 记录某条回复消息里的文档 id。
@@ -433,9 +467,24 @@ mod tests {
     }
 
     #[test]
-    fn cached_sub_raw_any_ignores_ttl() {
-        let url = "tg://cache-any";
-        store_sub_raw(url, "proxies: []", 1000.0);
-        assert_eq!(cached_sub_raw_any(url).as_deref(), Some("proxies: []"));
+    fn subscription_sweep_evicts_expired_entries_without_a_lookup() {
+        let mut cache = SubCache::new(100);
+        cache.insert("expired".into(), ("old".into(), 100.0));
+        cache.insert("fresh".into(), ("new".into(), 200.0));
+        remove_expired_subscriptions(&mut cache, 60, 210.0);
+        assert!(!cache.contains(&"expired".into()));
+        assert!(cache.contains(&"fresh".into()));
+        remove_expired_subscriptions(&mut cache, 0, 210.0);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn document_subscription_expires_with_its_task_session() {
+        let now = crate::miaospeed::task_types::now_secs();
+        let url = "tg://cache-duration-test";
+        store_sub_raw(url, "proxies: []", now - 1.0);
+        assert_eq!(cached_document_subscription(url).as_deref(), Some("proxies: []"));
+        store_sub_raw(url, "expired", now - TASK_CACHE_TTL_SECONDS as f64 - 1.0);
+        assert!(cached_document_subscription(url).is_none());
     }
 }

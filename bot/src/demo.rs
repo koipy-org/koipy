@@ -15,6 +15,8 @@ use koipy_core::export::data::{CellValue, InfoTable};
 use koipy_core::export::font::KoiFont;
 use koipy_core::export::koi_draw::{DEFAULT_DELAY_COLOR, DEFAULT_SPEED_COLOR, KoiDraw, KoiVariant};
 
+use crate::perf::{RenderSource, RenderTimer};
+
 /// 对应 `get_protocols()`。
 pub fn protocols() -> Vec<&'static str> {
     vec![
@@ -59,6 +61,7 @@ impl Lcg {
 
 /// 渲染示例图（对应 `demo_callback` 的数据构造 + `KoiDraw.draw`）。
 pub fn render_demo_png(config: &KoiConfig, resources_dir: &Path) -> Result<Vec<u8>, String> {
+    let timer = RenderTimer::start(RenderSource::Demo, config.image.memoryMonitor);
     let mut image = config.image.clone();
     image.title = "配色绘图示例".to_string();
     let mut colors = image.color.clone().unwrap_or_default();
@@ -212,10 +215,11 @@ pub fn render_demo_png(config: &KoiConfig, resources_dir: &Path) -> Result<Vec<u
     let font = KoiFont::from_bytes(font_bytes, cfg.frontsize).map_err(|e| e.to_string())?;
     let draw = KoiDraw::new(KoiVariant::Koi, "节点名称", table, cfg, ExportLang::default(), font)
         .map_err(|e| e.to_string())?;
-    draw.render()
-        .map_err(|e| e.to_string())?
-        .to_png()
-        .map_err(|e| e.to_string())
+    let canvas = draw.render().map_err(|e| e.to_string())?;
+    let size = canvas.size();
+    let png = canvas.to_png().map_err(|e| e.to_string())?;
+    timer.finish(size, nodenum, png.len());
+    Ok(png)
 }
 
 #[cfg(test)]

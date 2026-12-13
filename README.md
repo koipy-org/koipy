@@ -107,6 +107,8 @@ Markdown 未解析（含编辑/caption）、删除队列 `revoke` 未透传、�
 
 ### 相对原版的设计改进
 
+渲染默认不启动内存采样线程。排查内存问题时，可在 Rust 配置的 `image` 下添加 `memoryMonitor: true`，日志会记录渲染期间的进程 RSS 采样值。
+
 1. **命令是纯函数**。签名 `fn(&MessageContext, &AppState) -> Vec<Action>`，
    内部不做 I/O，只产出「要发什么」。网络发送由 telegram 层统一执行。
    → 每条命令都能在无网络、无账号的情况下单测（原版 handler 直接持有全局 `app` 并做 I/O）。

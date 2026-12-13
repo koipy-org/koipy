@@ -36,6 +36,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
+# --- runtime performance metrics ---
+cpu-time = "1"
+memory-stats = { version = "1", features = ["always_use_statm"] }
+
 # --- cli ---
 clap = { version = "4", features = ["derive", "env"] }
 

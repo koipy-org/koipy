@@ -429,6 +429,9 @@ cfg_struct! {
         compress: bool = false,
         invert: bool = false,
         save: bool = true,
+        /// Enable Rust render memory sampling and peak tracking.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        memoryMonitor: bool = false,
         showUnsafeTips: bool = true,
         color: Option<ColorCfg> = Some(ColorCfg::default()),
         watermark: WmCfg = WmCfg::default(),

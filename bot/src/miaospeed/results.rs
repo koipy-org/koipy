@@ -3,6 +3,8 @@
 //!
 //! 多后端合并（`BackendResultMerger`）在 [`crate::backend::merge`]。
 
+use std::collections::HashMap;
+
 use serde_json::{Map, Value, json};
 
 use koipy_core::localization::LanguagePack;
@@ -155,6 +157,9 @@ pub struct ResultAccumulator {
     keys: ResultKeys,
     /// 对应 `progress_data`：进度帧逐条累积。
     pub progress_data: Map<String, Value>,
+    positions: HashMap<String, Vec<usize>>,
+    progress_rows: Vec<Option<usize>>,
+    completed_nodes: usize,
     final_data: Option<Map<String, Value>>,
     invalid_matrix_count: usize,
     /// geo 任务标志与 runtime（`convert_geo_result` 需要）。
@@ -165,11 +170,20 @@ pub struct ResultAccumulator {
 impl ResultAccumulator {
     pub fn new(request: &ProtocolRequest, nodes: &[Value]) -> Self {
         let keys = ResultKeys::from_pack(&crate::state::builtin_language());
+        let mut positions = HashMap::<_, Vec<_>>::new();
+        for (index, node) in nodes.iter().enumerate() {
+            if let Some(name) = node.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) {
+                positions.entry(name.to_owned()).or_default().push(index);
+            }
+        }
         Self {
             request: request.clone(),
             nodes: nodes.to_vec(),
             keys,
             progress_data: Map::new(),
+            positions,
+            progress_rows: vec![None; nodes.len()],
+            completed_nodes: 0,
             final_data: None,
             invalid_matrix_count: 0,
             geo: false,
@@ -242,7 +256,15 @@ impl ResultAccumulator {
 
     /// 对应 `convert_progress`。
     pub fn convert_progress(&mut self, response: &SlaveResponse) -> &Map<String, Value> {
-        let record = response.Progress.Record.clone();
+        let record = &response.Progress.Record;
+        let Some(position) = self.progress_position(record) else {
+            return &self.progress_data;
+        };
+        if self.progress_rows[position].is_some() {
+            return &self.progress_data;
+        }
+        self.progress_rows[position] = Some(self.completed_nodes);
+        self.completed_nodes += 1;
         let mut info = std::mem::take(&mut self.progress_data);
         append(
             &mut info,
@@ -254,13 +276,63 @@ impl ResultAccumulator {
             &self.keys.r#type,
             Value::String(record.ProxyInfo.Type.clone().unwrap_or_default()),
         );
-        let matrices = record.Matrices.clone();
-        self.apply_matrices(&mut info, &matrices);
+        self.apply_matrices(&mut info, &record.Matrices);
         let threading = self.request.Configs.DownloadThreading;
         let version = response.MiaoSpeedVersion.clone();
         self.append_metadata(&mut info, &version, threading);
         self.progress_data = info;
         &self.progress_data
+    }
+
+    fn progress_position(&self, record: &SlaveEntrySlot) -> Option<usize> {
+        let candidates = self.positions.get(record.ProxyInfo.Name.as_deref()?)?;
+        if let [position] = candidates.as_slice() {
+            return Some(*position);
+        }
+        if record.Grouping.is_empty() {
+            return None;
+        }
+        let mut matches = candidates.iter().copied().filter(|&index| {
+            self.request
+                .Nodes
+                .get(index)
+                .is_some_and(|node| node.Name == record.Grouping)
+        });
+        let position = matches.next()?;
+        matches.next().is_none().then_some(position)
+    }
+
+    pub(super) fn completed_nodes(&self) -> usize {
+        self.completed_nodes
+    }
+
+    pub(super) fn try_recover_progress(&mut self) -> bool {
+        let total = self.nodes.len();
+        if self.geo || total == 0 || self.completed_nodes != total {
+            return false;
+        }
+        let Some(rows) = self.progress_rows.iter().copied().collect::<Option<Vec<_>>>() else {
+            return false;
+        };
+        let mut data = self.progress_data.clone();
+        for (key, value) in &mut data {
+            if let Value::Array(values) = value
+                && !reorder_rows(values, &rows)
+            {
+                return false;
+            }
+            if key == STYLE_KEY
+                && let Value::Object(styles) = value
+            {
+                for values in styles.values_mut().filter_map(Value::as_array_mut) {
+                    if !reorder_rows(values, &rows) {
+                        return false;
+                    }
+                }
+            }
+        }
+        self.final_data = Some(data);
+        true
     }
 
     /// 对应 `convert_geo_result`：委托给 `backend::geo::cleaning_geo`。
@@ -463,6 +535,14 @@ impl ResultAccumulator {
     }
 }
 
+fn reorder_rows(values: &mut Vec<Value>, rows: &[usize]) -> bool {
+    if values.len() != rows.len() {
+        return false;
+    }
+    *values = rows.iter().map(|&row| std::mem::take(&mut values[row])).collect();
+    true
+}
+
 fn append(info: &mut Map<String, Value>, key: &str, value: Value) {
     info.entry(key.to_string())
         .and_modify(|v| {
@@ -471,6 +551,66 @@ fn append(info: &mut Map<String, Value>, key: &str, value: Value) {
             }
         })
         .or_insert_with(|| Value::Array(vec![value]));
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use koipy_core::miaospeed::SlaveRequestNode;
+
+    fn report(name: &str, grouping: &str, ping: Option<u32>) -> SlaveResponse {
+        let matrices = ping.map_or_else(Vec::new, |value| {
+            vec![json!({"Type": "TEST_PING_CONN", "Payload": json!({"Value": value}).to_string()})]
+        });
+        SlaveResponse::from_obj(&json!({"Progress": {"Index": 0, "Record": {
+            "Grouping": grouping, "ProxyInfo": {"Name": name, "Type": "ss"}, "Matrices": matrices,
+        }}}))
+    }
+
+    #[test]
+    fn recovery_verifies_node_identity_and_restores_subscription_order() {
+        let request = ProtocolRequest {
+            Nodes: ["0", "1", "2"]
+                .map(|name| SlaveRequestNode {
+                    Name: name.to_owned(),
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..Default::default()
+        };
+        let nodes = [
+            json!({"name": "same"}),
+            json!({"name": "other"}),
+            json!({"name": "same"}),
+        ];
+        let mut acc = ResultAccumulator::new(&request, &nodes);
+        acc.convert_progress(&report("unknown", "0", Some(99)));
+        acc.convert_progress(&report("same", "", Some(99)));
+        acc.convert_progress(&report("same", "2", Some(30)));
+        acc.convert_progress(&report("same", "2", Some(99)));
+        acc.convert_progress(&report("other", "", Some(20)));
+        assert_eq!(acc.completed_nodes(), 2);
+        assert!(!acc.try_recover_progress());
+        acc.convert_progress(&report("same", "0", Some(10)));
+        assert!(acc.try_recover_progress());
+        let data = acc.take_final_result();
+        assert_eq!(data.get(&acc.keys.node_name), Some(&json!(["same", "other", "same"])));
+        assert_eq!(data.get(&acc.http_delay_key()), Some(&json!([10, 20, 30])));
+    }
+
+    #[test]
+    fn recovery_rejects_incomplete_columns_and_geo_tasks() {
+        let nodes = [json!({"name": "a"}), json!({"name": "b"})];
+        let mut acc = ResultAccumulator::new(&ProtocolRequest::default(), &nodes);
+        acc.convert_progress(&report("a", "", Some(10)));
+        acc.convert_progress(&report("b", "", None));
+        assert!(!acc.try_recover_progress());
+
+        let mut acc = ResultAccumulator::new(&ProtocolRequest::default(), &nodes[..1]);
+        acc.set_geo(SlaveRuntimeOption::default());
+        acc.convert_progress(&report("a", "", Some(10)));
+        assert!(!acc.try_recover_progress());
+    }
 }
 
 fn payload_value(payload: &Map<String, Value>, key: &str, default: Value) -> Value {

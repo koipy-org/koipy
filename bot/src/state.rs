@@ -27,6 +27,7 @@ pub struct AppState {
     /// bot 自己的用户名（对应原版 `app.me.username`）。邀请深链
     /// `https://t.me/<username>?start=...` 需要它；登录成功后由 telegram 层写入。
     bot_username: RwLock<String>,
+    bot_usernames: RwLock<Arc<[String]>>,
     /// bot 自己的 user id（判断「群组里回复 bot 的消息」）。
     bot_id: RwLock<Option<i64>>,
     /// cron 队列与计数器（TG-05 消息生命周期）。
@@ -60,6 +61,7 @@ impl AppState {
             data_dir: RwLock::new(None),
             resources_dir: RwLock::new(None),
             bot_username: RwLock::new(String::new()),
+            bot_usernames: RwLock::new(Arc::from([])),
             bot_id: RwLock::new(None),
             cron_hub: Arc::new(CronHub::default()),
             task_executor: RwLock::new(None),
@@ -125,6 +127,14 @@ impl AppState {
 
     pub fn set_bot_id(&self, id: i64) {
         *self.bot_id.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id);
+    }
+
+    pub fn bot_usernames(&self) -> Arc<[String]> {
+        self.bot_usernames.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_bot_usernames(&self, usernames: Arc<[String]>) {
+        *self.bot_usernames.write().unwrap_or_else(|e| e.into_inner()) = usernames;
     }
 
     pub fn set_bot_username(&self, username: impl Into<String>) {

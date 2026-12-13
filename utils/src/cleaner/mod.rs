@@ -63,23 +63,30 @@ impl ArgCleaner {
 
     /// 对应 `ArgCleaner.remove_standalone_mention`。
     pub fn remove_standalone_mention(text: Option<&str>, username: Option<&str>) -> Option<Vec<String>> {
-        let username = username.unwrap_or("").trim_start_matches('@');
-        if username.is_empty() {
-            return None;
-        }
+        Self::remove_standalone_mentions(text, username.as_slice())
+    }
 
-        let mention = format!("@{username}").to_lowercase();
-        let tokens: Vec<String> = text.unwrap_or("").split_whitespace().map(str::to_string).collect();
-        let remaining: Vec<String> = tokens
+    pub fn remove_standalone_mentions(text: Option<&str>, usernames: &[impl AsRef<str>]) -> Option<Vec<String>> {
+        let usernames: Vec<_> = usernames
             .iter()
-            .filter(|token| token.to_lowercase() != mention)
-            .cloned()
+            .map(|name| name.as_ref().trim_start_matches('@'))
+            .filter(|name| !name.is_empty())
             .collect();
-        if remaining.len() != tokens.len() {
-            Some(remaining)
-        } else {
-            None
-        }
+        let mut matched = false;
+        let remaining = text
+            .unwrap_or("")
+            .split_whitespace()
+            .filter_map(|token| {
+                if let Some(target) = token.strip_prefix('@')
+                    && usernames.iter().any(|name| name.eq_ignore_ascii_case(target))
+                {
+                    matched = true;
+                    return None;
+                }
+                Some(token.to_owned())
+            })
+            .collect();
+        matched.then_some(remaining)
     }
 }
 

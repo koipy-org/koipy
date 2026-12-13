@@ -13,6 +13,8 @@ pub enum BackendError {
     #[error("{0}")]
     Connection(String),
     #[error("{0}")]
+    Stalled(String),
+    #[error("{0}")]
     Protocol(String),
     #[error("{0}")]
     Remote(String),

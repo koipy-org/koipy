@@ -1,13 +1,13 @@
 //! 对应 Python `bot/miaospeed/client.py`：单后端 WebSocket 协议客户端。
 //!
 //! 生命周期：拨号 → 签名 → 下发请求 JSON → 流式接收（Result/Error/Progress）。
-//! 取消通过 [`ConnectionRegistry`] 的取消令牌实现；整体 300 秒超时对应
-//! aiohttp `ClientTimeout(total=300)` 的默认会话上限。
+//! A session ends when it finishes, is cancelled, or stops producing node results.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use koipy_core::config::model::MiaoSpeedSlave;
+use koipy_core::miaospeed::transport::TaskSocket;
 use koipy_core::miaospeed::{
     MiaoSpeedTransport, SlaveRequest as ProtocolRequest, SlaveRequestMatrixEntry, SlaveRequestOptions, SlaveResponse,
     SocketFrame, SslParam, SslType, create_miaospeed_transport,
@@ -23,11 +23,8 @@ use super::task_types::{SlaveRuntimeOption, TaskResult};
 /// ping 等结果帧的读超时上限（原版 `_PING_READ_TIMEOUT`）。
 pub const PING_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 会话空闲上限：连续这么久一帧都收不到才判定异常。
-///
-/// 原版没有整体时限（aiohttp 的 WS 读循环不受 `ClientTimeout.total` 约束），
-/// 节点多时一次任务可以跑十几分钟；这里只在**完全静默**时兜底。
-pub const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Minimum time allowed between node results.
+pub const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// 对应 `ProgressObserver` 的共享句柄。
 pub type SharedObserver = Arc<dyn ProgressObserver>;
@@ -38,6 +35,15 @@ pub trait LangTexts: Send + Sync {
     fn ws_conn_err5(&self) -> &str;
     fn ws_conn_err4(&self) -> &str;
     fn ws_conn_err6(&self) -> &str;
+    fn no_backend_progress(&self) -> &str {
+        "Backend produced no new node results"
+    }
+}
+
+enum FrameAction {
+    Continue,
+    Progress(SlaveResponse),
+    Complete,
 }
 
 /// 对应 `MiaoSpeedClient`。
@@ -175,14 +181,13 @@ impl MiaoSpeedClient {
         observer: Option<SharedObserver>,
         lang: &dyn LangTexts,
     ) -> TaskResult {
+        let _active = crate::ops::ActiveWork::Backend.track();
         let mut result = TaskResult {
             startTime: super::task_types::now_secs(),
             ..Default::default()
         };
         let mut error_text = String::new();
 
-        // 原版是 aiohttp 的 WS 读循环，**没有整体时限**（43 个节点顺序测速远超 300s）。
-        // 这里只保留「长时间完全收不到帧」的空闲保护，避免后端静默挂死时永久卡住。
         match self.run_session(task_key, registry, &observer, lang).await {
             Ok(()) => {
                 result.data = self.accumulator.take_final_result();
@@ -198,16 +203,18 @@ impl MiaoSpeedClient {
             result
                 .data
                 .insert("error".to_string(), serde_json::Value::String(error_text.clone()));
-            if let Some(observer) = &observer
-                && let Err(observer_error) = observer.on_error(self, &error_text).await
-            {
-                tracing::error!("MiaoSpeed error observer failed: {observer_error:?}");
+            if let Some(observer) = &observer {
+                match tokio::time::timeout(Duration::from_secs(5), observer.on_error(self, &error_text)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::warn!(?error, "Backend error presentation failed"),
+                    Err(_) => tracing::warn!("Backend error presentation timed out"),
+                }
             }
         }
         result
     }
 
-    /// 单次会话：连接、握手、收发。连接成功后注册取消令牌；结果到达即返回。
+    /// Run a cancellable backend session.
     async fn run_session(
         &mut self,
         task_key: &str,
@@ -216,14 +223,11 @@ impl MiaoSpeedClient {
         lang: &dyn LangTexts,
     ) -> Result<(), BackendError> {
         let headers = vec![("User-Agent".to_string(), koipy_core::miaospeed::default_user_agent())];
-        let mut socket = self
-            .transport
-            .open(&headers)
-            .await
-            .map_err(|e| BackendError::Connection(e.to_string()))?;
-
-        let (guard, mut cancel_rx) = ConnectionGuard::new(registry.clone(), task_key);
-        let _guard = guard;
+        let (_guard, mut cancel_rx) = ConnectionGuard::new(registry.clone(), task_key);
+        let mut socket = tokio::select! {
+            _ = cancel_rx.recv() => return Err(BackendError::Cancelled),
+            opened = self.transport.open(&headers) => opened.map_err(|error| BackendError::Connection(error.to_string()))?,
+        };
 
         self.sign_request();
         self.last_progress = Instant::now();
@@ -232,54 +236,104 @@ impl MiaoSpeedClient {
             let head: String = json.chars().take(600).collect();
             eprintln!("[wire→] len={} head={head}", json.len());
         }
-        socket
-            .send_text(self.request.to_json())
-            .await
-            .map_err(|e| BackendError::Connection(format!("send request failed: {e}")))?;
+        let sent = async {
+            tokio::select! {
+                _ = cancel_rx.recv() => return Err(BackendError::Cancelled),
+                sent = tokio::time::timeout(Duration::from_secs(30), socket.send_text(self.request.to_json())) => {
+                    sent.map_err(|_| BackendError::Connection("Request send timed out after 30 seconds".into()))?
+                        .map_err(|error| BackendError::Connection(format!("send request failed: {error}")))?;
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = sent {
+            socket.abort().await;
+            return Err(error);
+        }
 
-        loop {
-            match socket.recv(Some(SESSION_IDLE_TIMEOUT), Some(&mut cancel_rx)).await {
-                SocketFrame::Text(text) => {
-                    if self.handle_text(&text, observer.as_ref(), lang).await? {
-                        break;
-                    }
+        let window = self.progress_timeout();
+        let mut watchdog = ProgressWatchdog::new(window);
+        match self
+            .read_frames(&mut socket, &mut cancel_rx, observer.as_deref(), lang, &mut watchdog)
+            .await
+        {
+            Ok(()) => {
+                socket.finish_clean().await;
+                Ok(())
+            }
+            Err(error) => {
+                socket.abort().await;
+                if matches!(error, BackendError::Stalled(_)) && self.accumulator.try_recover_progress() {
+                    tracing::warn!(task_key, "Recovered a complete result from backend progress");
+                    Ok(())
+                } else {
+                    Err(error)
                 }
-                // 用户点了「🛑中止测试」：必须**主动发 Close(GOING_AWAY)** 再收尾。
-                // 原版是 `ws.close(code=WSCloseCode.GOING_AWAY)`；直接 drop socket 只会
-                // 让 TCP 半关闭，后端收不到关闭帧就会把任务继续跑完（FIX-010）。
-                SocketFrame::Cancelled => {
-                    socket.abort().await;
-                    return Err(BackendError::Cancelled);
-                }
-                // 对端关闭 / 传输层报错：原版 `_receive_result` 对 CLOSED/ERROR 帧抛
-                // `BackendConnectionError(ws_conn_err6)`，文案是「WebSocket连接已断开」。
-                SocketFrame::Closed => {
-                    socket.abort().await;
-                    return Err(BackendError::Connection(lang.ws_conn_err6().to_string()));
-                }
-                // 空闲保护超时：原版是 `asyncio.TimeoutError` → `ws_conn_err4 + port`。
-                SocketFrame::Timeout => {
-                    socket.abort().await;
-                    return Err(BackendError::Connection(format!(
-                        "{}{}",
-                        lang.ws_conn_err4(),
-                        self.transport.port()
-                    )));
-                }
-                SocketFrame::Binary => continue,
             }
         }
-        socket.finish_clean().await;
-        Ok(())
     }
 
-    /// 对应 `_receive_result` 的单帧处理；返回 `true` 表示结果帧已到达。
-    async fn handle_text(
+    async fn read_frames(
         &mut self,
-        text: &str,
-        observer: Option<&SharedObserver>,
+        socket: &mut TaskSocket,
+        cancel_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+        observer: Option<&dyn ProgressObserver>,
         lang: &dyn LangTexts,
-    ) -> Result<bool, BackendError> {
+        watchdog: &mut ProgressWatchdog,
+    ) -> Result<(), BackendError> {
+        loop {
+            let remaining = watchdog.remaining().ok_or_else(|| watchdog.error(lang))?;
+            match socket.recv(Some(remaining), Some(cancel_rx)).await {
+                SocketFrame::Text(text) => match self.handle_text(&text, lang)? {
+                    FrameAction::Complete => return Ok(()),
+                    FrameAction::Continue => {}
+                    FrameAction::Progress(response) => {
+                        watchdog.record(self.accumulator.completed_nodes());
+                        if let Some(observer) = observer {
+                            tokio::select! {
+                                _ = cancel_rx.recv() => return Err(BackendError::Cancelled),
+                                () = tokio::time::sleep_until(watchdog.deadline) => return Err(watchdog.error(lang)),
+                                result = observer.on_progress(self, &response) => {
+                                    if let Err(error) = result {
+                                        tracing::warn!(?error, "Progress presentation failed");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                SocketFrame::Cancelled => return Err(BackendError::Cancelled),
+                SocketFrame::Closed => return Err(BackendError::Connection(lang.ws_conn_err6().to_owned())),
+                SocketFrame::Timeout => return Err(watchdog.error(lang)),
+                SocketFrame::Binary => {}
+            }
+        }
+    }
+
+    fn progress_timeout(&self) -> Duration {
+        let has_direction = |direction| {
+            self.request
+                .Options
+                .Matrices
+                .iter()
+                .any(|matrix| matrix.Type.as_str().split('_').next() == Some(direction))
+        };
+        let download = if has_direction("SPEED") {
+            self.request.Configs.DownloadDuration.max(0)
+        } else {
+            0
+        };
+        let upload = if has_direction("USPEED") {
+            self.request.Configs.UploadDuration.max(0)
+        } else {
+            0
+        };
+        let seconds = download.saturating_add(upload).saturating_mul(2).saturating_add(30);
+        SESSION_IDLE_TIMEOUT.max(Duration::from_secs(seconds as u64))
+    }
+
+    fn handle_text(&mut self, text: &str, lang: &dyn LangTexts) -> Result<FrameAction, BackendError> {
         if std::env::var("KOIPY_DEBUG_WIRE").is_ok() {
             let head: String = text.chars().take(600).collect();
             eprintln!("[wire←] len={} head={head}", text.len());
@@ -287,44 +341,33 @@ impl MiaoSpeedClient {
         let data: serde_json::Value =
             serde_json::from_str(text).map_err(|e| BackendError::Protocol(format!("invalid websocket JSON: {e}")))?;
         let Some(obj) = data.as_object() else {
-            return Ok(false);
+            return Ok(FrameAction::Continue);
         };
-        if obj.is_empty() {
-            return Ok(false);
-        }
         if truthy_field(obj, "Result") {
             if self.accumulator.wants_geo() {
                 self.accumulator.convert_geo_result(&data);
             } else {
-                let response = SlaveResponse::from_obj(&data);
-                self.accumulator.convert_result(&response);
+                self.accumulator.convert_result(&SlaveResponse::from_obj(&data));
             }
-            return Ok(true);
+            return Ok(FrameAction::Complete);
         }
         if truthy_field(obj, "Error") {
             let err = obj.get("Error").and_then(serde_json::Value::as_str).unwrap_or_default();
             return Err(BackendError::Remote(format!("{} {err}", lang.error())));
         }
-        if truthy_field(obj, "Progress") {
+        if obj.get("Progress").is_some_and(serde_json::Value::is_object) && truthy_field(obj, "Progress") {
             let response = SlaveResponse::from_obj(&data);
-            if response.Result.Results.is_empty() {
-                self.accumulator.convert_progress(&response);
-            }
-            if let Some(observer) = observer {
-                observer
-                    .on_progress(self, &response)
-                    .await
-                    .map_err(|e| BackendError::Connection(format!("progress observer failed: {e:?}")))?;
-            }
+            self.accumulator.convert_progress(&response);
+            return Ok(FrameAction::Progress(response));
         }
-        Ok(false)
+        Ok(FrameAction::Continue)
     }
 
     fn error_text(&self, err: &BackendError, lang: &dyn LangTexts) -> String {
         match err {
             BackendError::Remote(text) => text.clone(),
             BackendError::Cancelled => lang.ws_conn_err5().to_string(),
-            BackendError::Protocol(text) | BackendError::Connection(text) => {
+            BackendError::Protocol(text) | BackendError::Connection(text) | BackendError::Stalled(text) => {
                 format!("{} {text}", lang.error())
             }
             BackendError::Configuration(text) => format!("{} {text}", lang.error()),
@@ -406,11 +449,61 @@ impl MiaoSpeedClient {
     }
 }
 
+struct ProgressWatchdog {
+    window: Duration,
+    deadline: tokio::time::Instant,
+    completed: usize,
+}
+
+impl ProgressWatchdog {
+    fn new(window: Duration) -> Self {
+        Self {
+            window,
+            deadline: tokio::time::Instant::now() + window,
+            completed: 0,
+        }
+    }
+
+    fn record(&mut self, completed: usize) {
+        if completed > self.completed {
+            self.completed = completed;
+            self.deadline = tokio::time::Instant::now() + self.window;
+        }
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        self.deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+    }
+
+    fn error(&self, lang: &dyn LangTexts) -> BackendError {
+        BackendError::Stalled(format!("{} ({} s)", lang.no_backend_progress(), self.window.as_secs()))
+    }
+}
+
 #[cfg(test)]
 mod dispatch_tests {
     #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn watchdog_only_renews_when_completion_count_increases() {
+        let window = Duration::from_secs(30);
+        let mut watchdog = ProgressWatchdog::new(window);
+        let expired = tokio::time::Instant::now() - window;
+        watchdog.deadline = expired;
+        watchdog.record(0);
+        assert_eq!(watchdog.deadline, expired);
+        assert!(watchdog.remaining().is_none());
+        watchdog.record(1);
+        let renewed = watchdog.deadline;
+        assert!(renewed > expired);
+        watchdog.record(1);
+        watchdog.record(0);
+        assert_eq!(watchdog.deadline, renewed);
+    }
 
     fn obj(text: &str) -> serde_json::Map<String, serde_json::Value> {
         serde_json::from_str::<serde_json::Value>(text)

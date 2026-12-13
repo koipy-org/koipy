@@ -550,7 +550,7 @@ pub enum DenyReason {
 
 /// 分发环境：一次更新循环内不变的部分。
 pub struct DispatchEnv<'a> {
-    pub bot_username: &'a str,
+    pub bot_usernames: &'a [String],
     pub config: &'a KoiConfig,
     pub language: &'a LanguagePack,
     pub license_gate: &'a dyn LicenseGate,
@@ -559,7 +559,7 @@ pub struct DispatchEnv<'a> {
 impl std::fmt::Debug for DispatchEnv<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DispatchEnv")
-            .field("bot_username", &self.bot_username)
+            .field("bot_usernames", &self.bot_usernames)
             .field("license_gate", &std::any::type_name_of_val(self.license_gate))
             .finish_non_exhaustive()
     }
@@ -584,7 +584,7 @@ pub fn decide(ctx: &MessageContext, env: &DispatchEnv<'_>, registry: &Registry, 
     };
 
     if let Some(target) = &invocation.target
-        && target != &env.bot_username.to_ascii_lowercase()
+        && (target.is_empty() || !env.bot_usernames.iter().any(|name| name.eq_ignore_ascii_case(target)))
     {
         return Decision::Ignore(IgnoreReason::AddressedToOther(target.clone()));
     }
@@ -730,15 +730,13 @@ mod tests {
         }
     }
 
+    static TEST_USERNAMES: std::sync::LazyLock<[String; 2]> =
+        std::sync::LazyLock::new(|| ["mybot".into(), "alias_bot".into()]);
+
     /// 测试环境：admin=[1]，user=[2]。
-    fn mk_env<'a>(
-        username: &'a str,
-        config: &'a KoiConfig,
-        language: &'a LanguagePack,
-        gate: &'a PermissiveGate,
-    ) -> DispatchEnv<'a> {
+    fn mk_env<'a>(config: &'a KoiConfig, language: &'a LanguagePack, gate: &'a PermissiveGate) -> DispatchEnv<'a> {
         DispatchEnv {
-            bot_username: username,
+            bot_usernames: &TEST_USERNAMES[..],
             config,
             language,
             license_gate: gate,
@@ -810,11 +808,28 @@ mod tests {
         let mut flood = FloodLimiter::new();
         let decision = decide(
             &ctx("/help", ChatKind::Private),
-            &mk_env("mybot", &config, &language, &gate),
+            &mk_env(&config, &language, &gate),
             &registry,
             &mut flood,
         );
         assert!(matches!(decision, Decision::Handle { .. }));
+    }
+
+    #[test]
+    fn group_commands_accept_bot_aliases() {
+        let config = test_config();
+        let language = builtin_language();
+        let gate = PermissiveGate::new();
+        let env = mk_env(&config, &language, &gate);
+        let registry = Registry::with_builtins();
+        for (text, accepted) in [
+            ("/help@Alias_Bot", true),
+            ("/help@alias_bot_other", false),
+            ("/help@", false),
+        ] {
+            let decision = decide(&ctx(text, ChatKind::Group), &env, &registry, &mut FloodLimiter::new());
+            assert_eq!(matches!(decision, Decision::Handle { .. }), accepted, "{text}");
+        }
     }
 
     #[test]
@@ -823,7 +838,7 @@ mod tests {
         let config = test_config();
         let language = builtin_language();
         let gate = PermissiveGate::new();
-        let env = mk_env("mybot", &config, &language, &gate);
+        let env = mk_env(&config, &language, &gate);
 
         let mut flood = FloodLimiter::new();
         assert!(matches!(
@@ -852,7 +867,7 @@ mod tests {
         let config = test_config();
         let language = builtin_language();
         let gate = PermissiveGate::new();
-        let env = mk_env("mybot", &config, &language, &gate);
+        let env = mk_env(&config, &language, &gate);
         let mut flood = FloodLimiter::new();
         assert!(matches!(
             decide(&ctx("/help@other", ChatKind::Group), &env, &registry, &mut flood),
@@ -866,7 +881,7 @@ mod tests {
         let config = test_config();
         let language = builtin_language();
         let gate = PermissiveGate::new();
-        let env = mk_env("mybot", &config, &language, &gate);
+        let env = mk_env(&config, &language, &gate);
         let mut flood = FloodLimiter::new();
         assert!(matches!(
             decide(&ctx("/nosuch", ChatKind::Private), &env, &registry, &mut flood),
@@ -897,7 +912,7 @@ mod tests {
         }];
         let language = builtin_language();
         let gate = PermissiveGate::new();
-        let env = mk_env("mybot", &config, &language, &gate);
+        let env = mk_env(&config, &language, &gate);
         let registry = Registry::with_all();
         let state = AppState::new(config.clone(), builtin_language());
 
@@ -928,7 +943,7 @@ mod tests {
         let config = test_config();
         let language = builtin_language();
         let gate = PermissiveGate::new();
-        let env = mk_env("mybot", &config, &language, &gate);
+        let env = mk_env(&config, &language, &gate);
         let mut flood = FloodLimiter::new();
 
         // 第一条（非指令）也计入限流窗口 —— 原版 flood 过滤器对所有消息生效
@@ -948,7 +963,7 @@ mod tests {
         let config = test_config();
         let language = builtin_language();
         let gate = PermissiveGate::new();
-        let env = mk_env("mybot", &config, &language, &gate);
+        let env = mk_env(&config, &language, &gate);
         let mut flood = FloodLimiter::new();
 
         let mut mention = ctx("/help@mybot", ChatKind::Group);
@@ -970,7 +985,7 @@ mod tests {
         let config = test_config();
         let language = builtin_language();
         let gate = PermissiveGate::new();
-        let env = mk_env("mybot", &config, &language, &gate);
+        let env = mk_env(&config, &language, &gate);
 
         let mut flood = FloodLimiter::new();
         assert!(matches!(
@@ -997,7 +1012,7 @@ mod tests {
         let config = test_config();
         let language = builtin_language();
         let gate = PermissiveGate::new();
-        let env = mk_env("mybot", &config, &language, &gate);
+        let env = mk_env(&config, &language, &gate);
         let mut flood = FloodLimiter::new();
 
         // user=[2]，用户 2 不是管理员
@@ -1030,7 +1045,7 @@ mod tests {
         let config = test_config();
         let language = builtin_language();
         let gate = PermissiveGate::new();
-        let env = mk_env("mybot", &config, &language, &gate);
+        let env = mk_env(&config, &language, &gate);
 
         let mut flood = FloodLimiter::new();
         let mut user_ctx = ctx("/test", ChatKind::Private);
@@ -1075,7 +1090,7 @@ mod tests {
         let env = DispatchEnv {
             config: &config,
             language: &language,
-            bot_username: "koipy_bot",
+            bot_usernames: &["koipy_bot".into()],
             license_gate: &gate,
         };
 
@@ -1129,7 +1144,7 @@ mod tests {
         }];
         let language = builtin_language();
         let gate = PermissiveGate::new();
-        let env = mk_env("mybot", &config, &language, &gate);
+        let env = mk_env(&config, &language, &gate);
         let mut flood = FloodLimiter::new();
 
         assert!(matches!(
@@ -1145,7 +1160,7 @@ mod tests {
         ));
         // 禁用的自定义指令同样被 bypass 拦截
         config.bot.commands[0].enable = false;
-        let env = mk_env("mybot", &config, &language, &gate);
+        let env = mk_env(&config, &language, &gate);
         let mut flood = FloodLimiter::new();
         assert!(matches!(
             decide(&ctx("/mycmd", ChatKind::Private), &env, &registry, &mut flood),
@@ -1171,7 +1186,7 @@ mod tests {
         }];
         let language = builtin_language();
         let gate = PermissiveGate::new();
-        let env = mk_env("mybot", &config, &language, &gate);
+        let env = mk_env(&config, &language, &gate);
 
         // 作者用户（user=[2]）在私聊里发 /ping → Handle，且 handler 是 task_stub。
         let mut flood = FloodLimiter::new();
@@ -1225,7 +1240,7 @@ mod tests {
 
         // 未启用（enable=false）→ 既不在动态清单里，也不在注册表里 → UnknownCommand。
         config.bot.commands[0].enable = false;
-        let env = mk_env("mybot", &config, &language, &gate);
+        let env = mk_env(&config, &language, &gate);
         let mut flood = FloodLimiter::new();
         assert!(matches!(
             decide(&ctx("/ping", ChatKind::Private), &env, &registry, &mut flood),
@@ -1235,7 +1250,7 @@ mod tests {
         // 启用但没有 rule → 原版 `elif command.rule` 不成立 → 不加入清单。
         config.bot.commands[0].enable = true;
         config.bot.commands[0].rule = None;
-        let env = mk_env("mybot", &config, &language, &gate);
+        let env = mk_env(&config, &language, &gate);
         let mut flood = FloodLimiter::new();
         assert!(matches!(
             decide(&ctx("/ping", ChatKind::Private), &env, &registry, &mut flood),
@@ -1255,7 +1270,7 @@ mod tests {
         }];
         let language = builtin_language();
         let gate = PermissiveGate::new();
-        let env = mk_env("mybot", &config, &language, &gate);
+        let env = mk_env(&config, &language, &gate);
 
         // 陌生人（不在 admin/user 里）→ NotUser
         let mut stranger = ctx("/ping", ChatKind::Private);
@@ -1278,7 +1293,7 @@ mod tests {
         }
         let deny_gate = DenyGate;
         let env = DispatchEnv {
-            bot_username: "mybot",
+            bot_usernames: &["mybot".into()],
             config: &config,
             language: &language,
             license_gate: &deny_gate,
@@ -1305,7 +1320,7 @@ mod tests {
         }];
         let language = builtin_language();
         let gate = PermissiveGate::new();
-        let env = mk_env("mybot", &config, &language, &gate);
+        let env = mk_env(&config, &language, &gate);
 
         // /analyze 与 /topo 都不再走 dispatch（注册表里仍然有，但动态清单里没了）。
         for cmd in ["/analyze", "/topo"] {
@@ -1341,7 +1356,7 @@ mod tests {
         let config = test_config();
         let language = builtin_language();
         let env = DispatchEnv {
-            bot_username: "mybot",
+            bot_usernames: &["mybot".into()],
             config: &config,
             language: &language,
             license_gate: &DenyGate,

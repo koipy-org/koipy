@@ -230,7 +230,39 @@ pub fn panel(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
 
 /// `info.py::info()`：sysinfo + botinfo。
 fn info_text(state: &AppState) -> String {
-    format!("{}\n{}", sysinfo(state), botinfo(state))
+    let usage = crate::ops::ProcessUsage::sample();
+    let format_memory = |value: Option<u64>| {
+        value.map_or_else(
+            || "—".to_owned(),
+            |bytes| format!("{:.1} MiB", bytes as f64 / 1_048_576.0),
+        )
+    };
+    let cpu = usage
+        .cpu_time
+        .map_or_else(|| "—".to_owned(), |cpu| format!("{:.2} s", cpu.as_secs_f64()));
+    let memory_key = lang_text_or(state, "panel_process_memory", "Process memory");
+    let peak_key = if cfg!(target_os = "linux") {
+        "panel_process_peak"
+    } else {
+        "panel_process_sampled_peak"
+    };
+    let peak_label = lang_text_or(state, peak_key, "Peak process memory");
+    let cpu_key = lang_text_or(state, "panel_process_cpu", "Process CPU time");
+    let tests_key = lang_text_or(state, "panel_active_tests", "Active tests");
+    let chat_key = lang_text_or(state, "panel_active_chat", "Chat");
+    let guest_key = lang_text_or(state, "panel_active_guest", "Guest");
+    let backend_key = lang_text_or(state, "panel_active_backends", "Active backend runs");
+    format!(
+        "{}\n{memory_key}: `{}`\n{peak_label}: `{}`\n{cpu_key}: `{cpu}`\n{tests_key}: `{}` ({chat_key}: `{}`, {guest_key}: `{}`)\n{backend_key}: `{}`\n\n{}",
+        sysinfo(state),
+        format_memory(usage.rss),
+        format_memory(usage.peak_rss),
+        usage.chat + usage.guest,
+        usage.chat,
+        usage.guest,
+        usage.backend,
+        botinfo(state),
+    )
 }
 
 /// `info.py::botinfo()`：版本、提交哈希、编译时间。

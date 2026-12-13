@@ -37,6 +37,9 @@ subtle.workspace = true
 # OPS-01 文件日志。
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+# Render performance metrics.
+cpu-time.workspace = true
+memory-stats.workspace = true
 
 # 传递依赖约束（上游缺陷 workaround）：
 # glass_pumpkin 2.0.0-rc1 起改用 num-bigint 0.5，而 grammers-crypto 0.10 仍用

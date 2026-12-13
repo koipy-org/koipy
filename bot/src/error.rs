@@ -12,6 +12,9 @@ pub enum Error {
     #[error("Telegram API 调用失败: {0}")]
     Invoke(String),
 
+    #[error("Telegram requested a {kind:?} wait of {seconds} seconds")]
+    TelegramWait { kind: TelegramWaitKind, seconds: u32 },
+
     #[error("更新流异常: {0}")]
     UpdateStream(String),
 
@@ -21,8 +24,28 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelegramWaitKind {
+    Flood,
+    SlowMode,
+}
+
 impl From<grammers_client::InvocationError> for Error {
     fn from(value: grammers_client::InvocationError) -> Self {
+        use grammers_client::InvocationError;
+
+        if let InvocationError::Rpc(rpc) = &value
+            && let Some(seconds) = rpc.value
+        {
+            let kind = match rpc.name.as_str() {
+                "FLOOD_WAIT" => Some(TelegramWaitKind::Flood),
+                "SLOWMODE_WAIT" => Some(TelegramWaitKind::SlowMode),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                return Self::TelegramWait { kind, seconds };
+            }
+        }
         Self::Invoke(value.to_string())
     }
 }

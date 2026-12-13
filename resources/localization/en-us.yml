@@ -289,6 +289,15 @@ page4: "{c:primary}Backward{}"
 page5: "{c:primary}➡️{}"
 page6: "{c:primary}⬅️{}"
 panel: 🧰 koipy Panel
+panel_process_memory: Process memory
+panel_process_peak: Peak process memory
+panel_process_sampled_peak: Peak sampled process memory
+panel_process_cpu: Process CPU time
+panel_active_tests: Active tests
+panel_active_chat: Chat
+panel_active_guest: Guest
+panel_active_backends: Active backend runs
+backend_no_progress: Backend produced no new node results
 panel-section1: "{c:primary}⚙️ Configs{}"
 panel-section2: 🪟 Open Mini-app
 parse-task-name: ❌No task ID, restart test

@@ -114,3 +114,13 @@ fn no_extra_rust_field_paths() {
         extra.iter().map(|s| format!("  {s}")).collect::<Vec<_>>().join("\n")
     );
 }
+
+#[test]
+fn render_memory_monitor_is_an_opt_in_rust_extension() {
+    let config: KoiConfig =
+        serde_yaml::from_str("image: {memoryMonitor: true}").unwrap_or_else(|error| panic!("{error}"));
+    assert!(config.image.memoryMonitor);
+    let exported = serde_yaml::to_value(config).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(exported["image"]["memoryMonitor"].as_bool(), Some(true));
+    assert!(!KoiConfig::default().image.memoryMonitor);
+}

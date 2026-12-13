@@ -31,14 +31,14 @@
 //!   的认证就是握手签名，与后端实现一致。
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -59,6 +59,14 @@ pub const DEFAULT_REVERSE_POOL: i64 = 1;
 pub const MAX_REVERSE_POOL: i64 = 16;
 /// ack 里自报的名字（原版 `REVERSE_APP_NAME`）。
 pub const REVERSE_APP_NAME: &str = "koipy";
+
+const RECEIVE_FRAME_LIMIT: usize = 32;
+const RECEIVE_BYTE_LIMIT: usize = 8 * 1024 * 1024;
+static BUFFERED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn buffered_bytes() -> usize {
+    BUFFERED_BYTES.load(Ordering::Relaxed)
+}
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// hello 时间戳允许的偏差（重放保护，不是同步要求）。
@@ -359,8 +367,43 @@ pub enum SessionFrame {
     Closed,
 }
 
+struct BufferedFrame {
+    frame: SessionFrame,
+    bytes: usize,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl BufferedFrame {
+    fn try_new(frame: SessionFrame, budget: &Arc<Semaphore>) -> Option<Self> {
+        let bytes = match &frame {
+            SessionFrame::Text(text) => text.len(),
+            _ => 0,
+        };
+        let permit = Arc::clone(budget)
+            .try_acquire_many_owned(u32::try_from(bytes).ok()?)
+            .ok()?;
+        BUFFERED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        Some(Self {
+            frame,
+            bytes,
+            _permit: permit,
+        })
+    }
+
+    fn into_frame(mut self) -> SessionFrame {
+        std::mem::replace(&mut self.frame, SessionFrame::Closed)
+    }
+}
+
+impl Drop for BufferedFrame {
+    fn drop(&mut self) {
+        BUFFERED_BYTES.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 struct ConnState {
     dead: AtomicBool,
+    overflowed: AtomicBool,
     closed_tx: watch::Sender<bool>,
     closed_rx: watch::Receiver<bool>,
 }
@@ -370,6 +413,7 @@ impl ConnState {
         let (closed_tx, closed_rx) = watch::channel(false);
         Self {
             dead: AtomicBool::new(false),
+            overflowed: AtomicBool::new(false),
             closed_tx,
             closed_rx,
         }
@@ -396,29 +440,40 @@ impl ConnState {
 
 /// 一条已握手的 WebSocket 连接：出站命令走 `cmd_tx`，入站帧由返回的接收端给出。
 struct WsConn {
-    cmd_tx: mpsc::UnboundedSender<Cmd>,
+    cmd_tx: mpsc::Sender<Cmd>,
     state: Arc<ConnState>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl WsConn {
     async fn close(&self, code: CloseCode) {
-        if self.state.is_dead() {
-            return;
+        if !self.state.is_dead() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                let _ = self.cmd_tx.send(Cmd::Close(code)).await;
+                self.state.wait_closed().await;
+            })
+            .await;
+            self.state.mark_dead();
         }
-        let _ = self.cmd_tx.send(Cmd::Close(code));
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.state.wait_closed()).await;
         for task in &self.tasks {
             task.abort();
         }
     }
 
     fn send_text(&self, text: String) -> bool {
-        !self.state.is_dead() && self.cmd_tx.send(Cmd::Text(text)).is_ok()
+        !self.state.is_dead() && self.cmd_tx.try_send(Cmd::Text(text)).is_ok()
     }
 
     async fn wait_closed(&self) {
         self.state.wait_closed().await;
+    }
+}
+
+impl Drop for WsConn {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
     }
 }
 
@@ -432,20 +487,30 @@ fn spawn_conn<S>(
     ws: WebSocketStream<S>,
     read_window: Duration,
     ping_interval: Option<Duration>,
-) -> (WsConn, mpsc::UnboundedReceiver<SessionFrame>)
+) -> (WsConn, mpsc::Receiver<BufferedFrame>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sink, mut stream) = ws.split();
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
-    let (frames_tx, frames) = mpsc::unbounded_channel::<SessionFrame>();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Cmd>(RECEIVE_FRAME_LIMIT);
+    let (frames_tx, frames) = mpsc::channel::<BufferedFrame>(RECEIVE_FRAME_LIMIT);
+    let budget = Arc::new(Semaphore::new(RECEIVE_BYTE_LIMIT));
     let state = Arc::new(ConnState::new());
 
     // 写循环
     let writer = {
         let state = Arc::clone(&state);
         tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
+            loop {
+                let cmd = tokio::select! {
+                    biased;
+                    () = state.wait_closed() => {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
+                        break;
+                    }
+                    cmd = cmd_rx.recv() => cmd,
+                };
+                let Some(cmd) = cmd else { break };
                 let message = match cmd {
                     Cmd::Text(text) => Message::text(text),
                     Cmd::Ping => Message::Ping(Vec::new().into()),
@@ -472,10 +537,14 @@ where
     let reader = {
         let state = Arc::clone(&state);
         let cmd_tx = cmd_tx.clone();
-        let frames_tx = frames_tx.clone();
         tokio::spawn(async move {
             loop {
-                match tokio::time::timeout(read_window, stream.next()).await {
+                let incoming = tokio::select! {
+                    biased;
+                    () = state.wait_closed() => break,
+                    message = tokio::time::timeout(read_window, stream.next()) => message,
+                };
+                let frame = match incoming {
                     Err(_elapsed) => {
                         tracing::warn!(
                             seconds = read_window.as_secs(),
@@ -486,40 +555,44 @@ where
                     Ok(None) => break,
                     Ok(Some(Err(_error))) => break,
                     Ok(Some(Ok(message))) => match message {
-                        Message::Text(text) => {
-                            if frames_tx.send(SessionFrame::Text(text.to_string())).is_err() {
-                                break;
-                            }
-                        }
-                        Message::Binary(_) => {
-                            if frames_tx.send(SessionFrame::Binary).is_err() {
-                                break;
-                            }
-                        }
-                        // 显式回 pong：让心跳在对端可见，而不是让它续期一个没人看得见的截止时间
+                        Message::Text(text) => SessionFrame::Text(text.to_string()),
+                        Message::Binary(_) => SessionFrame::Binary,
                         Message::Ping(data) => {
-                            if cmd_tx.send(Cmd::Pong(data.to_vec())).is_err() {
+                            if cmd_tx.try_send(Cmd::Pong(data.to_vec())).is_err() {
                                 break;
                             }
+                            continue;
                         }
-                        Message::Pong(_) => {}
+                        Message::Pong(_) | Message::Frame(_) => continue,
                         Message::Close(_) => break,
-                        Message::Frame(_) => {}
                     },
+                };
+                if !BufferedFrame::try_new(frame, &budget).is_some_and(|frame| frames_tx.try_send(frame).is_ok()) {
+                    state.overflowed.store(true, Ordering::Release);
+                    tracing::warn!(
+                        frame_limit = RECEIVE_FRAME_LIMIT,
+                        byte_limit = RECEIVE_BYTE_LIMIT,
+                        "Closing reverse connection after receive buffer overflow"
+                    );
+                    break;
                 }
             }
             state.mark_dead();
-            let _ = frames_tx.send(SessionFrame::Closed);
         })
     };
 
     let mut tasks = vec![writer, reader];
     if let Some(interval) = ping_interval {
         let cmd_tx = cmd_tx.clone();
+        let state = Arc::clone(&state);
         tasks.push(tokio::spawn(async move {
             loop {
-                tokio::time::sleep(interval).await;
-                if cmd_tx.send(Cmd::Ping).is_err() {
+                tokio::select! {
+                    () = state.wait_closed() => break,
+                    () = tokio::time::sleep(interval) => {},
+                }
+                if cmd_tx.try_send(Cmd::Ping).is_err() {
+                    state.mark_dead();
                     break;
                 }
             }
@@ -544,7 +617,7 @@ pub struct ReverseSession {
     arrival: AtomicI64,
     released: AtomicBool,
     conn: WsConn,
-    frames: tokio::sync::Mutex<mpsc::UnboundedReceiver<SessionFrame>>,
+    frames: tokio::sync::Mutex<mpsc::Receiver<BufferedFrame>>,
 }
 
 impl std::fmt::Debug for ReverseSession {
@@ -586,14 +659,25 @@ impl ReverseSession {
     /// 下一帧；`timeout` 为 `None` 表示一直等（后端断开时会收到 [`SessionFrame::Closed`]）。
     pub async fn receive(&self, timeout: Option<Duration>) -> Option<SessionFrame> {
         let mut frames = self.frames.lock().await;
-        match timeout {
+        let frame = match timeout {
             None => frames.recv().await,
             Some(limit) => tokio::time::timeout(limit, frames.recv()).await.ok().flatten(),
+        };
+        if self.conn.state.overflowed.load(Ordering::Acquire) {
+            frames.close();
+            while frames.try_recv().is_ok() {}
+            return Some(SessionFrame::Closed);
         }
+        frame.map(BufferedFrame::into_frame)
     }
 
     pub async fn close(&self, code: CloseCode) {
         self.conn.close(code).await;
+        if self.conn.state.overflowed.load(Ordering::Acquire) {
+            let mut frames = self.frames.lock().await;
+            frames.close();
+            while frames.try_recv().is_ok() {}
+        }
     }
 
     pub async fn wait_closed(&self) {
@@ -1411,13 +1495,14 @@ async fn serve_control<S>(
     if let Ok(mut links) = ctx.control_links.lock() {
         links.push(Arc::clone(&conn));
     }
-    let (replies_tx, mut replies) = mpsc::unbounded_channel::<ReverseScaleAck>();
+    let (replies_tx, mut replies) = mpsc::channel::<ReverseScaleAck>(RECEIVE_FRAME_LIMIT);
 
     // 读：把 scale 应答解码后送进队列
     let reader = {
         let backend = ctx.config.slave_id.clone();
+        let conn = Arc::clone(&conn);
         tokio::spawn(async move {
-            while let Some(frame) = frames.recv().await {
+            while let Some(frame) = frames.recv().await.map(BufferedFrame::into_frame) {
                 let SessionFrame::Text(text) = frame else {
                     if matches!(frame, SessionFrame::Closed) {
                         break;
@@ -1427,7 +1512,8 @@ async fn serve_control<S>(
                 match serde_json::from_str::<serde_json::Value>(&text) {
                     Ok(raw) => match ReverseFrame::decode_reply(&raw) {
                         Ok(reply) => {
-                            if replies_tx.send(reply).is_err() {
+                            if replies_tx.try_send(reply).is_err() {
+                                conn.state.mark_dead();
                                 break;
                             }
                         }
@@ -1494,7 +1580,7 @@ async fn push_scale(
     config: &ReverseEndpointConfig,
     target: i64,
     seq: i64,
-    replies: &mut mpsc::UnboundedReceiver<ReverseScaleAck>,
+    replies: &mut mpsc::Receiver<ReverseScaleAck>,
 ) -> bool {
     let previous = pool.budget_of(&config.slave_id);
     let growing = target > previous;
@@ -1834,6 +1920,34 @@ mod tests {
     #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[tokio::test]
+    async fn reverse_connection_stops_when_receive_buffer_fills() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        for (size, count) in [(1, RECEIVE_FRAME_LIMIT + 1), (RECEIVE_BYTE_LIMIT / 2 + 1, 2)] {
+            let (local, peer) = tokio::io::duplex(128 * 1024);
+            let socket = WebSocketStream::from_raw_socket(local, Role::Server, None).await;
+            let mut peer = WebSocketStream::from_raw_socket(peer, Role::Client, None).await;
+            let (conn, mut frames) = spawn_conn(socket, Duration::from_secs(5), None);
+            let sending = tokio::spawn(async move {
+                for _ in 0..count {
+                    peer.send(Message::text("a".repeat(size))).await.unwrap();
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), conn.wait_closed())
+                .await
+                .unwrap();
+            assert!(conn.state.overflowed.load(Ordering::Acquire));
+            assert!(frames.len() <= RECEIVE_FRAME_LIMIT);
+            let mut bytes = 0;
+            while let Ok(frame) = frames.try_recv() {
+                bytes += frame.bytes;
+            }
+            assert!(bytes <= RECEIVE_BYTE_LIMIT);
+            sending.await.unwrap();
+        }
+    }
 
     fn hello(nonce: &str, timestamp: i64, token: &str) -> ReverseHello {
         let signer = ReverseSigner::new(token, super::super::signature::DEFAULT_BUILD_TOKEN);

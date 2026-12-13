@@ -13,7 +13,8 @@
 //! - 图片尺寸不满足 TG 要求时原版会回一条 `realtime5` 提示；这里同样只记日志。
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 
@@ -23,7 +24,7 @@ use koipy_core::localization::LanguagePack;
 use super::client::MiaoSpeedClient;
 use super::domain::BackendError;
 use super::progress::RealtimeHook;
-use super::publishing::render_result_image;
+use super::publishing::{render_result_image, render_result_image_with_perf};
 use super::service::ResultCleanHook;
 use super::task_types::{TaskRequest, TaskResult};
 
@@ -37,6 +38,7 @@ pub struct ImageRealtimeHook {
     chat_id: i64,
     message_id: i32,
     app_version: String,
+    last_perf_log: Mutex<Option<Instant>>,
 }
 
 impl std::fmt::Debug for ImageRealtimeHook {
@@ -69,7 +71,21 @@ impl ImageRealtimeHook {
             chat_id,
             message_id,
             app_version: app_version.into(),
+            last_perf_log: Mutex::new(None),
         }
+    }
+
+    fn perf_log_due(&self) -> bool {
+        let now = Instant::now();
+        let mut last = self
+            .last_perf_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.is_some_and(|previous| now.saturating_duration_since(previous) < Duration::from_secs(1)) {
+            return false;
+        }
+        *last = Some(now);
+        true
     }
 }
 
@@ -103,8 +119,21 @@ impl RealtimeHook for ImageRealtimeHook {
             let lang = Arc::clone(&self.lang);
             let resources = self.resources.clone();
             let version = self.app_version.clone();
+            let log_perf = self.perf_log_due();
             let rendered = tokio::task::spawn_blocking(move || {
-                render_result_image(&req, &result, &config, &lang, &resources, &version)
+                if log_perf {
+                    render_result_image_with_perf(
+                        &req,
+                        &result,
+                        &config,
+                        &lang,
+                        &resources,
+                        &version,
+                        crate::perf::RenderSource::Realtime,
+                    )
+                } else {
+                    render_result_image(&req, &result, &config, &lang, &resources, &version)
+                }
             })
             .await
             .map_err(|e| BackendError::Connection(format!("实时渲染任务失败: {e}")))?

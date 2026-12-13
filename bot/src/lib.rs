@@ -13,6 +13,7 @@ pub mod error;
 pub mod filters;
 pub mod miaospeed;
 pub mod ops;
+pub mod perf;
 pub mod query;
 pub mod queue;
 pub mod state;

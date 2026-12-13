@@ -137,6 +137,10 @@ impl super::client::LangTexts for PackLangTexts {
     fn ws_conn_err6(&self) -> &str {
         self.pack.get_or("ws_conn_err6", "❌发生错误: WebSocket连接已断开")
     }
+    fn no_backend_progress(&self) -> &str {
+        self.pack
+            .get_or("backend_no_progress", "Backend produced no new node results")
+    }
 }
 
 /// 任务服务（对应 `MiaoSpeedTaskService`）。

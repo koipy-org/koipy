@@ -106,6 +106,78 @@ fn parse_kb(rest: &str) -> Option<u64> {
     rest.split_whitespace().next()?.parse::<u64>().ok()
 }
 
+static ACTIVE_CHAT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_GUEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_BACKEND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PEAK_RSS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) enum ActiveWork {
+    Chat,
+    Guest,
+    Backend,
+}
+
+pub(crate) struct ActiveWorkGuard(&'static std::sync::atomic::AtomicUsize);
+
+impl ActiveWork {
+    pub(crate) fn track(self) -> ActiveWorkGuard {
+        let counter = match self {
+            Self::Chat => &ACTIVE_CHAT,
+            Self::Guest => &ACTIVE_GUEST,
+            Self::Backend => &ACTIVE_BACKEND,
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ActiveWorkGuard(counter)
+    }
+}
+
+impl Drop for ActiveWorkGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct ProcessUsage {
+    pub chat: usize,
+    pub guest: usize,
+    pub backend: usize,
+    pub rss: Option<u64>,
+    pub peak_rss: Option<u64>,
+    pub cpu_time: Option<std::time::Duration>,
+}
+
+impl ProcessUsage {
+    pub(crate) fn sample() -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let rss = memory_stats::memory_stats().map(|stats| stats.physical_mem as u64);
+        let peak = system_peak_rss().or(rss);
+        if let Some(peak) = peak {
+            PEAK_RSS.fetch_max(peak, Relaxed);
+        }
+        let peak_rss = PEAK_RSS.load(Relaxed);
+        Self {
+            chat: ACTIVE_CHAT.load(Relaxed),
+            guest: ACTIVE_GUEST.load(Relaxed),
+            backend: ACTIVE_BACKEND.load(Relaxed),
+            rss,
+            peak_rss: (peak_rss > 0).then_some(peak_rss),
+            cpu_time: cpu_time::ProcessTime::try_now().ok().map(|time| time.as_duration()),
+        }
+    }
+}
+
+fn system_peak_rss() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let peak = status.lines().find_map(|line| line.strip_prefix("VmHWM:"))?;
+        peak.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024)
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]

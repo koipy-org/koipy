@@ -62,6 +62,10 @@ impl<K: Eq + Clone, V> BoundedOrderedMap<K, V> {
         self.entries.push((key, value));
     }
 
+    pub fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
+        self.entries.retain(|(key, value)| keep(key, value));
+    }
+
     #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.entries.len()
