@@ -1,14 +1,4 @@
-//! 结果图导出：对应 Python `utils/export.py`（KoiDraw* / Topo*）。
-//!
-//! - [`config`]：`DrawConfig` / 语言文案 / `SlaveRequest` 视图
-//! - [`data`]：列数据模型（标量 / 多后端嵌套）
-//! - [`color`]：`getrgb` + `ColorResolver`（脚本样式背景）
-//! - [`helper`]：`atof` / `count_continuous_elements`
-//! - [`font`]：字体加载与文本度量（ab_glyph）
-//! - [`emoji`]：emoji 分词（对齐 pilmoji）+ twemoji 本地源
-//! - [`canvas`]：PIL 绘图原语的 Rust 对应实现
-//! - [`koi_draw`]：KoiDraw / TopoInbound / TopoOutbound
-//! - [`pro`]：KoiDrawPro / TopoInboundPro / TopoOutboundPro / TopoDraw / TopoDrawPro
+//! Exports task results as images and video.
 
 pub mod anime;
 pub mod canvas;
@@ -47,8 +37,7 @@ pub struct Rendered {
     pub size: (u32, u32),
 }
 
-/// 对应各 `draw()` 尾部：`convert("RGB")` → invert → quantize。
-/// 在 compose 之前对子图调用（TopoDraw 语义），或对成品调用。
+/// Converts the canvas to RGB and applies optional inversion and palette reduction.
 pub(crate) fn finalize_tail(canvas: &mut Canvas, invert: bool, compress: bool) {
     if invert {
         canvas.invert_rgb();
@@ -72,7 +61,7 @@ pub(crate) fn canvas_to_png(canvas: Canvas) -> Result<Rendered> {
 }
 
 impl KoiDraw {
-    /// 渲染并编码 PNG（对应 Python `KoiDraw.draw(writeable=...)`）。
+    /// Renders and encodes a PNG report.
     pub fn render_png(&self) -> Result<Rendered> {
         let mut canvas = self.render()?;
         finalize_tail(&mut canvas, self.cfg.image.invert, self.cfg.image.compress);
@@ -81,7 +70,7 @@ impl KoiDraw {
 }
 
 impl ProDraw {
-    /// 渲染并编码 PNG（Pro 系列无 quantize，对应 Python `KoiDrawPro.draw` 尾部）。
+    /// Encodes the Pro report as a PNG without palette reduction.
     pub fn render_png(&self) -> Result<Rendered> {
         let mut canvas = self.render()?;
         finalize_tail(&mut canvas, self.inner.cfg.image.invert, false);
@@ -89,17 +78,12 @@ impl ProDraw {
     }
 }
 
-/// 对应 `get_export_time`：输出文件名用的时间标签
-/// `%Y-%m-%dT%H-%M-%S.%f`（毫秒精度），`:` 替换为 `-`。
-///
-/// 原版还有「同一线程内相邻两次导出必须不同」的去重逻辑（必要时 sleep 1 秒），
-/// 文件名层面这里用全局互斥 + 重复检测复刻同语义。
+/// Determines the next export timestamp.
 pub fn next_export_time() -> String {
     use std::sync::Mutex;
     static LAST: Mutex<Option<String>> = Mutex::new(None);
     let now_label = || {
         let s = chrono::Local::now().format("%Y-%m-%dT%H-%M-%S.%6f").to_string();
-        // `%f` 是 6 位微秒，原版 [:-3] 截成毫秒
         s[..23].to_string()
     };
     let mut guard = LAST.lock().unwrap_or_else(|e| e.into_inner());

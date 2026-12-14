@@ -1,14 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! DRAW 渲染结构化断言。
-//!
-//! 阈值说明（HANDOFF §7：感知阈值即可）：栅格层用 `image` + `ab_glyph` 自绘，
-//! 与 PIL 不做像素级比对。这里断言的是结构不变量：
-//! - 画布尺寸与差分基线一致（精确）；
-//! - 分隔线覆盖带整行命中配置色（精确，PIL 宽线行为已实测锚定）；
-//! - 标题/表头/正文文字区域存在墨水（非背景像素计数 > 阈值）；
-//! - emoji 资源能找到并被粘贴（区域出现非背景像素）；
-//! - invert 尾处理：整幅 RGB 反色（采样点精确）；compress：NeuQuant 256 色近似。
+//! Checks the structure and dimensions of rendered reports.
 
 use koipy_core::config::model::{Color, ColorCfg, MiaoSpeedSlave};
 use koipy_core::export::Canvas;
@@ -250,8 +242,6 @@ fn koi_basic_render_structure() {
     )
     .unwrap();
 
-    // 本测试不注入 PIL meter，宽度由 ab_glyph 真实度量（差分基线比对见 export_differential）。
-    // 这里断言画布尺寸与布局尺寸内部一致。
     assert!(kd.width > 1000, "宽度应随内容展开，实际 {}", kd.width);
     assert_eq!(kd.height, 520);
 
@@ -266,8 +256,7 @@ fn koi_basic_render_structure() {
     let ls = kd.cfg.linespace;
     let xline = [0xE1, 0xE1, 0xE1]; // DrawConfig 默认 xline_c
 
-    // 表头分隔线（PIL 宽线 w=1 覆盖单行；这里默认宽 1）：
-    // 采样 y=ls 行中部，应大量命中 xline 配置色。
+    // Sample the single-pixel divider below the header.
     let mut hits = 0;
     let samples = 50;
     for i in 0..samples {
@@ -306,12 +295,7 @@ fn koi_basic_render_png_and_emoji() {
     assert_eq!(&rendered.png[..4], b"\x89PNG", "应为 PNG 魔数");
 }
 
-/// 回归：协议 logo 的记忆化缓存必须**不改变输出**。
-///
-/// 原版 `_draw_type` 对每个节点重复 `Logo.draw()`（读盘/解码）+ `resize(LANCZOS)`；
-/// 缓存后同一次渲染里同款 logo 只算一次。这里断言冷缓存（首次）与热缓存（命中）
-/// 的 PNG 逐字节一致 —— 一旦缓存键漏掉影响输出的维度（如 background/logosize），
-/// 或缓存值被就地改写，本测试会失败。
+/// Verifies that caching a logo preserves the rendered pixels.
 #[test]
 fn logo_cache_is_output_preserving() {
     let font = KoiFont::from_bytes(FONT.to_vec(), 38).unwrap();
@@ -381,9 +365,6 @@ fn invert_tail_inverts_rgb() {
     let inverted = decode_inverted();
 
     assert_eq!(plain.dimensions(), inverted.dimensions());
-    // 尾部 invert = 整幅 RGB 反色。例外：emoji 贴图（cfg.image.invert 时按
-    // `invert_color` 语义改为「反色后不带掩码直贴」，与 plain 的 alpha 混合结果
-    // 不构成互补，属原版行为）。因此断言互补点占比 >= 90%（emoji 区占比很小）。
     let mut total = 0;
     let mut complement = 0;
     for y in (0..plain.height()).step_by(7) {
@@ -426,8 +407,7 @@ fn compress_tail_quantizes() {
     );
 
     assert_eq!(plain.dimensions(), quantized.dimensions());
-    // NeuQuant（kmeans 的近似替代，已批准差异候选）会有整体色漂，
-    // 这里只断言量化后背景仍属「近白族」（感知阈值宽松）。
+    // Allow small color shifts after palette reduction.
     let p = quantized.get_pixel(1, 1);
     assert!(
         p[0] >= 200 && p[1] >= 200 && p[2] >= 200,

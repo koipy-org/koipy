@@ -1,11 +1,4 @@
-//! 配置子系统，对应 Python 的 `utils/types/base.py`、`manager.py`、`config.py`。
-//!
-//! 已落地：
-//! - [`rename`]：键名规范化（`-` ↔ `_`）与空值清理，逐行对齐原版。
-//! - [`model`]：完整 `KoiConfig` 类型树、加载、`to_dict`/`to_yaml`/`to_json`、
-//!   `apply_patch`、`safe_copy`。
-//! - [`hooks`]：重载钩子注册表（`add_reload_hook` / `notify_reload`）。
-//! - [`loader`]：启动查找顺序与内置 App 凭据。
+//! Loads, validates, and serializes bot configuration.
 
 pub mod hooks;
 pub mod loader;

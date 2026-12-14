@@ -1,9 +1,9 @@
-//! 对应 Python 的 `utils/resolve.py`。
+//! Provides the bundled GeoIP script.
 
 use crate::config::model::DEFAULT_GEOIP_PATH;
 use crate::safe::{gen_xor_key, xor_text};
 
-/// 解出内置混淆的 GeoIP 脚本文本；任何失败按原版返回空串。
+/// Decodes the GeoIP script or returns an empty string on failure.
 pub fn resolve_geoip_script(path: &str) -> String {
     match std::fs::read(path) {
         Ok(ct) if !ct.is_empty() => {

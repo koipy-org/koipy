@@ -1,10 +1,10 @@
-//! 命令解析与值类型推断，对应 Python 的 `CommandParser` / `YAMLCommandExecutor`。
+//! Parses configuration commands and infers types for supplied values.
 
 use serde_yaml::Value;
 
 use super::yaml_path::{PathError, YamlPathHandler};
 
-/// 值类型枚举，对应 Python 的 `ValueType`。
+/// Supported type of a configuration value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
     String,
@@ -18,7 +18,7 @@ pub enum ValueType {
 }
 
 impl ValueType {
-    /// 与原版 `__str__` 一致的展示文本（会出现在 `/get` 的回复里）。
+    /// Returns the type name used in messages.
     pub fn as_display(&self) -> &'static str {
         match self {
             Self::String => "string (str)",
@@ -33,7 +33,7 @@ impl ValueType {
     }
 }
 
-/// 检测值类型。注意 `bool` 必须先于整数判断（原版也是这个顺序）。
+/// Identifies the type of a configuration value.
 pub fn detect_type(value: &Value) -> ValueType {
     match value {
         Value::Null => ValueType::Null,
@@ -58,10 +58,10 @@ pub fn detect_type(value: &Value) -> ValueType {
     }
 }
 
-/// 原版的日期时间格式清单。
+/// Date and time formats accepted by configuration commands.
 const DATETIME_FORMATS: &[&str] = &["%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d"];
 
-/// 按原版格式清单解析日期时间。
+/// Parses a supported date and time format.
 pub fn parse_datetime(text: &str) -> Option<chrono::NaiveDateTime> {
     use chrono::NaiveDateTime;
     for fmt in DATETIME_FORMATS {
@@ -79,11 +79,7 @@ pub fn parse_datetime(text: &str) -> Option<chrono::NaiveDateTime> {
     None
 }
 
-/// 推断并解析值的类型，对应 `CommandParser.infer_and_parse_value`。
-///
-/// 与 Python 的差异：原版用 `ast.literal_eval` + `json.loads` 两级尝试，
-/// Rust 侧合并为「JSON 解析 + Python 字面量（True/False/None）」两级，
-/// 覆盖到相同的输入集合。该差异记录在 `docs/compat/approved-differences.md`。
+/// Infers the value type and parses the supplied text.
 pub fn infer_and_parse_value(raw: &str) -> Value {
     let text = raw.trim();
 
@@ -106,7 +102,6 @@ pub fn infer_and_parse_value(raw: &str) -> Value {
         _ => {}
     }
 
-    // Python 字面量的大小写形式
     match text {
         "True" => return Value::Bool(true),
         "False" => return Value::Bool(false),
@@ -143,10 +138,7 @@ pub struct ParsedCommand {
     pub value: Value,
 }
 
-/// 解析 `/cmd path [value]`，对应 `CommandParser.parse_command`。
-///
-/// 原版用两条正则（带值 / 不带值）。这里手写切分，语义一致：
-/// 第一段是命令名，第二段是路径，其余全部（含空白与换行）作为值。
+/// Parses a command into its operation, path, and value.
 pub fn parse_command(command: &str) -> Result<ParsedCommand, String> {
     let text = command.trim();
     let Some(rest) = text.strip_prefix('/') else {
@@ -177,7 +169,7 @@ pub fn parse_command(command: &str) -> Result<ParsedCommand, String> {
     }
 }
 
-/// 规范化路径：确保以 `$` 开头，对应 `_normalize_path`。
+/// Normalizes the configuration path supplied by a command.
 pub fn normalize_path(path: &str) -> String {
     if path.starts_with('$') {
         path.to_string()
@@ -186,7 +178,7 @@ pub fn normalize_path(path: &str) -> String {
     }
 }
 
-/// YAML 命令执行器，对应 `YAMLCommandExecutor.execute`。
+/// Executes commands against YAML configuration data.
 #[derive(Debug)]
 pub struct YamlCommandExecutor<'a> {
     handler: &'a mut YamlPathHandler,
@@ -223,7 +215,7 @@ impl<'a> YamlCommandExecutor<'a> {
     }
 }
 
-/// 把 `PathError` 转成原版风格的错误文本。
+/// Formats a path error for a command reply.
 pub fn path_error_message(err: &PathError) -> String {
     err.to_string()
 }

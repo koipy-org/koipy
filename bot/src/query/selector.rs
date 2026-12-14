@@ -1,9 +1,4 @@
-//! 选择器状态机（对应 Python `selector.py` 的可离线复刻部分）。
-//!
-//! 与原版的差异（架构优化，行为不变）：原版把「按钮状态」存在
-//! `ACCEPT_CACHE[msg_key]` 字典里，回调处理函数之间靠隐式的缓存形状传递状态；
-//! 这里收敛成显式的 [`SelectionCache`] 结构体 + 纯转移函数，
-//! Telegram I/O 留在 telegram 层。转移语义逐条对照原版实现。
+//! Tracks task selections and builds paginated keyboards.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,13 +11,13 @@ use crate::miaospeed::task_types::TaskRequest;
 use crate::query::api::Api;
 use crate::query::keyboard::{InlineButton, PageLang, page_frame};
 
-/// 内置任务类型（原版 `BUILTIN_TASK_TYPES`）。
+/// Built-in task types offered for selection.
 pub const BUILTIN_TASK_TYPES: &[&str] = &["test", "analyze", "speed", "uspeed", "full", "ping", "udptype"];
 
-/// 任务名别名（原版 `INVITE_TASK_ALIASES`）。
+/// Aliases accepted for invitation tasks.
 pub const INVITE_TASK_ALIASES: &[(&str, &str)] = &[("topo", "analyze")];
 
-/// guest 任务机的阶段（原版 `GuestInlineSelector.next_stage`）。
+/// Current selection step for a guest task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuestStage {
     Slave,
@@ -32,7 +27,7 @@ pub enum GuestStage {
 }
 
 impl GuestStage {
-    /// 阶段名（对应原版 `selecting_<stage>` 字符串的后缀）。
+    /// Returns the step name used in callback data.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Slave => "slave",
@@ -42,8 +37,7 @@ impl GuestStage {
         }
     }
 
-    /// 下一个阶段：无 slaves → 选后端；无排序 → 选排序；无 items → 选脚本；
-    /// 否则就绪。
+    /// Returns the next guest selection step.
     pub fn next(has_slaves: bool, has_sort: bool, has_items: bool) -> Self {
         if !has_slaves {
             Self::Slave
@@ -57,19 +51,18 @@ impl GuestStage {
     }
 }
 
-/// 排序选项目录（原版 `SortOptionCatalog`）。
+/// Sort order available for task results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SortOption {
     pub guest_key: &'static str,
     pub normal_key: &'static str,
-    /// 写入 `request.runtime.sort` 的规范值（原版 `SortType.ORIGIN` 等字符串）。
+    /// Returns the value stored in task options.
     pub value: &'static str,
-    /// 按钮文案在语言包里的键（原版 `SortOption.text = lang.b_origin` 等）。
+    /// Returns the language key for the sort label.
     pub text_key: &'static str,
 }
 
-/// 原版 `SortOptionCatalog.OPTIONS`（顺序敏感，`resolve_guest` 按 guest_key 线性查找）。
-/// `value` 逐字对照 `SortType` 常量（中文串即存储值）。
+/// Sort choices in display order.
 pub const SORT_OPTIONS: &[SortOption] = &[
     SortOption {
         guest_key: "o",
@@ -127,8 +120,7 @@ pub const SORT_OPTIONS: &[SortOption] = &[
     },
 ];
 
-/// guest 键 → 规范排序值（原版 `resolve_guest`；找不到时 panic —— 原版 `next()`
-/// 在 StopIteration 时同样炸，这里如实对齐为 unreachable）。
+/// Looks up the sort order selected by a guest.
 pub fn sort_option_from_guest_key(key: &str) -> &'static str {
     for option in SORT_OPTIONS {
         if option.guest_key == key {
@@ -146,8 +138,7 @@ pub fn sort_option_value(normal_key: &str) -> Option<&'static str> {
         .map(|option| option.value)
 }
 
-/// 邀请任务名规范化（原版 `normalize_invite_task_name`）：
-/// 非 str → 空串；去首尾空白、去前导 `/`、小写、应用别名。
+/// Resolves invitation task aliases to their canonical names.
 pub fn normalize_invite_task_name(name: Option<&str>) -> String {
     let Some(name) = name else {
         return String::new();
@@ -161,12 +152,7 @@ pub fn normalize_invite_task_name(name: Option<&str>) -> String {
     normalized
 }
 
-// ---------------------------------------------------------------------------
-// 邀请（原版 `selector.py` 的 `InviteOption` / `build_invite_options` /
-// `get_invite_task_types` / `find_invite_command`，以及 `invite.py::get_invite_item`）
-// ---------------------------------------------------------------------------
-
-/// 一个邀请选项（原版 `InviteOption`）。
+/// A task choice offered in the invitation menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InviteOption {
     pub name: String,
@@ -174,7 +160,7 @@ pub struct InviteOption {
     pub rule: Option<String>,
 }
 
-/// 内置任务类型的默认按钮文案（原版 `_invite_builtin_texts`）。
+/// Resolves display text for built-in invitation types.
 pub fn invite_builtin_texts(lang: &LanguagePack) -> Vec<(&'static str, String)> {
     [
         ("test", "b_test"),
@@ -190,7 +176,7 @@ pub fn invite_builtin_texts(lang: &LanguagePack) -> Vec<(&'static str, String)> 
     .collect()
 }
 
-/// 已配置指令按规范化名索引（原版 `_configured_invite_commands`）。
+/// Lists configured commands available for invitations.
 fn configured_invite_commands(commands: &[Command]) -> BTreeMap<String, &Command> {
     let mut out = BTreeMap::new();
     for command in commands {
@@ -202,8 +188,7 @@ fn configured_invite_commands(commands: &[Command]) -> BTreeMap<String, &Command
     out
 }
 
-/// 对应 `build_invite_options`：内置类型在前（保持 `BUILTIN_TASK_TYPES` 顺序），
-/// 自定义指令按 `text` 排序追加。
+/// Collects built-in and configured invitation options.
 pub fn build_invite_options(commands: &[Command], builtin_texts: &[(&str, String)]) -> Vec<InviteOption> {
     let configured = configured_invite_commands(commands);
     let default_text = |name: &str| {
@@ -243,7 +228,7 @@ pub fn build_invite_options(commands: &[Command], builtin_texts: &[(&str, String
         if !command.enable || !command.attachToInvite {
             continue;
         }
-        // 自定义指令必须挂在规则上（原版 `if not rule: continue`）。
+        // Only commands backed by a rule can appear in the invitation menu.
         let Some(rule) = command.rule.clone() else {
             continue;
         };
@@ -263,7 +248,7 @@ pub fn build_invite_options(commands: &[Command], builtin_texts: &[(&str, String
     options
 }
 
-/// 对应 `get_invite_task_types`。
+/// Lists task types allowed for the invitation.
 pub fn get_invite_task_types(commands: &[Command], builtin_texts: &[(&str, String)]) -> Vec<String> {
     build_invite_options(commands, builtin_texts)
         .into_iter()
@@ -271,7 +256,7 @@ pub fn get_invite_task_types(commands: &[Command], builtin_texts: &[(&str, Strin
         .collect()
 }
 
-/// 对应 `find_invite_command`：按规范化名匹配，**后匹配者胜**（原版循环不 break）。
+/// Looks up the command for a selected invitation option.
 pub fn find_invite_command<'a>(commands: &'a [Command], task_name: &str) -> Option<&'a Command> {
     let normalized = normalize_invite_task_name(Some(task_name));
     let mut found = None;
@@ -283,10 +268,7 @@ pub fn find_invite_command<'a>(commands: &'a [Command], task_name: &str) -> Opti
     found
 }
 
-/// 邀请任务类型 → 预选测项（原版 `invite.py::get_invite_item`）。
-///
-/// `script_names` 对应 `CONFIG.scriptConfig.scripts` 的名字列表（内部先剔除 `GEO_ITEMS`），
-/// `rules` 对应 `CONFIG.rules`。命中规则时用规则自己的 `script`，否则按任务类型预置。
+/// Determines the test items for an invitation.
 pub fn invite_item_selection(test_str: &str, script_names: &[String], rules: &[Rule]) -> BTreeSet<String> {
     let mut selected = BTreeSet::new();
     let mut items: BTreeSet<String> = script_names
@@ -368,11 +350,7 @@ pub fn invite_item_selection(test_str: &str, script_names: &[String], rules: &[R
     selected
 }
 
-/// 邀请深链键盘（原版 `Invite.gen_keyboard`）。
-///
-/// 每个选项一行，URL 形如 `https://t.me/<bot>?start=<key>_<name>_<params...>`；
-/// 没有附加参数时用 `_default` 占位。`username` 为空时返回 `Err`
-/// （原版此处抛 `ValueError`，文案即 `invite_3` 之外的固定中文串）。
+/// Builds the invitation task keyboard.
 pub fn invite_keyboard(
     username: &str,
     invite_key: &str,
@@ -397,44 +375,38 @@ pub fn invite_keyboard(
         .collect())
 }
 
-/// 按钮选择状态（原版 `ACCEPT_CACHE[msg_key]` 字典的显式化）。///
-/// 字段与原版 `msg_cache` 的键一一对应：`selected` / `locked` / `slaves` /
-/// `slave` / `sort` / `page` / `slave_options` / `script_page` / `slave_page` /
-/// `suburl` / `invite`，外加本仓把 `SLAVE_REQ_CACHE[msg_key]` 一并收敛进
-/// [`Self::request`]（原版两者是分开的两张表，同一 msg_key 关联）。
-///
-/// 注意：不再派生 `PartialEq/Eq`（内含 [`TaskRequest`]）。
+/// Stores a task's selections between keyboard interactions.
 #[derive(Debug, Clone, Default)]
 pub struct SelectionCache {
-    /// 已勾选的脚本名（原版 `selected`，Python set → BTreeSet 保证顺序）。
+    /// Selected test items.
     pub selected: BTreeSet<String>,
-    /// 已「本页提交」锁定的页码（原版 `locked`）。
+    /// Pages whose selections have been confirmed.
     pub locked: BTreeSet<i64>,
-    /// 多选后端 id 列表（原版 `slaves`，保持插入序）。
+    /// Backends selected in multi-select mode.
     pub slaves: Vec<String>,
-    /// 单选后端 id（原版 `slave`；键不存在时为 `None`）。
+    /// Backend selected in single-select mode.
     pub slave: Option<String>,
-    /// 排序值（原版 `sort`；键不存在时为 `None`）。
+    /// Selected result sort order.
     pub sort: Option<String>,
-    /// 脚本选择页码（原版 `page`）。
+    /// Current selection page.
     pub page: Option<i64>,
-    /// 可见后端选项快照（原版 `slave_options`）。
+    /// Snapshot of available backends.
     pub slave_options: Vec<String>,
-    /// guest 流程的脚本翻页页码（原版 `script_page`）。
+    /// Current test item page.
     pub script_page: i64,
-    /// guest 流程的后端翻页页码（原版 `slave_page`）。
+    /// Current backend page.
     pub slave_page: i64,
-    /// 预取的订阅原始数据（原版 `suburl`）。
+    /// Subscription URL for the task.
     pub suburl: Option<Vec<u8>>,
-    /// 是否 invite 流程（原版 `invite` 键）。
+    /// Indicates an invitation task.
     pub invite: bool,
     /// 邀请目标用户 ID（会话键；无回复时是发起人自己）。
     pub invite_target_uid: Option<i64>,
-    /// 待提交的任务请求（原版 `SLAVE_REQ_CACHE[msg_key]`）。
+    /// Request being edited by the selector.
     pub request: Option<TaskRequest>,
 }
 
-/// `process()` 的下一步阶段（原版 `"slave"/"sort"/"selected" not in msg_cache` 链）。
+/// Current step in interactive task setup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskFlowStage {
     Slave,
@@ -444,8 +416,7 @@ pub enum TaskFlowStage {
 }
 
 impl SelectionCache {
-    /// 按原版优先级推导下一步：无后端 → 选后端；无排序 → 选排序；
-    /// 无选中脚本 → 选脚本；否则直接提交。
+    /// Determines which selection step remains.
     pub fn flow_stage(&self) -> TaskFlowStage {
         if self.slave.is_none() {
             TaskFlowStage::Slave
@@ -458,19 +429,19 @@ impl SelectionCache {
         }
     }
 
-    /// 切换脚本勾选状态（原版 `ScriptSelector.toggle`）。
+    /// Toggles a test item in the current selection.
     pub fn toggle_script(&mut self, script_name: &str) {
         if !self.selected.remove(script_name) {
             self.selected.insert(script_name.to_string());
         }
     }
 
-    /// 锁定当前页（原版 `select_page_ok` 把分页行解析出的页码加入 locked）。
+    /// Locks the current page after confirmation.
     pub fn lock_page(&mut self, page: i64) {
         self.locked.insert(page);
     }
 
-    /// 多选后端：切换勾选（原版 `SlaveMultiSelector.accept`，保持插入序去重）。
+    /// Toggles a backend in the selected set.
     pub fn toggle_slave(&mut self, slave_id: &str) {
         if let Some(pos) = self.slaves.iter().position(|s| s == slave_id) {
             self.slaves.remove(pos);
@@ -479,18 +450,14 @@ impl SelectionCache {
         }
     }
 
-    /// guest 阶段机：按下标切换后端（原版 `GuestInlineSelector._handle_slave`，
-    /// 越界时返回 None 由调用方应答 query_not_found）。
+    /// Toggles a guest backend by its displayed position.
     pub fn guest_toggle_slave_at(&mut self, index: usize) -> Option<()> {
         let slave_id = self.slave_options.get(index)?.clone();
         self.toggle_slave(&slave_id);
         Some(())
     }
 
-    /// guest 阶段机：quick 动作（reverse/all/预设）对 selected 的改写 +
-    /// 是否推进阶段（原版 `_handle_script` 的 `q:` 分支）。
-    ///
-    /// 返回 `Some(advance)`；未知 quick 键为 `Some(false)`（无推进）。
+    /// Applies a guest shortcut to the selection.
     pub fn guest_quick_action(
         &mut self,
         quick: &str,
@@ -526,10 +493,7 @@ impl SelectionCache {
     }
 }
 
-/// 多选校验策略（原版 `SlaveSelectionPolicy.validate`）：
-/// 空选择 → 错误提示；standard license 下最多取前 3 个（截断，不报错）。
-///
-/// 返回 `Err(alert_text)` 表示要弹 alert；`Ok(list)` 为校验后的选择。
+/// Rejects an empty selection and caps standard licenses at three backends.
 pub fn slave_selection_validate(
     selected: &[String],
     is_standard_license: bool,
@@ -558,8 +522,7 @@ pub struct GuestScriptView {
     pub checked: Vec<bool>,
 }
 
-/// 计算 guest 脚本视图的分页（原版 `_script_view` 的页码与可见区间逻辑；
-/// PAGE_SIZE = 10）。
+/// Renders the guest test item page.
 pub fn guest_script_view(options: &[String], selected: &BTreeSet<String>, requested_page: i64) -> GuestScriptView {
     const PAGE_SIZE: i64 = 10;
     let max_page = (options.len() as i64 + PAGE_SIZE - 1) / PAGE_SIZE.max(1);
@@ -577,10 +540,7 @@ pub fn guest_script_view(options: &[String], selected: &BTreeSet<String>, reques
     }
 }
 
-/// 用 `page_frame` 风格构建 guest 脚本按钮矩阵（原版 `_script_view` 的 rows）。
-///
-/// 返回的按钮矩阵不含底部操作行（Cancel/OK 等由调用方按 lang 拼），
-/// callback 前缀使用 guest URI 形式。
+/// Builds the guest test item buttons.
 pub fn guest_script_buttons(view: &GuestScriptView) -> Vec<Vec<InlineButton>> {
     let mut rows: Vec<Vec<InlineButton>> = Vec::new();
     let mut current: Vec<InlineButton> = Vec::new();
@@ -603,30 +563,26 @@ pub fn guest_script_buttons(view: &GuestScriptView) -> Vec<Vec<InlineButton>> {
     rows
 }
 
-// ---------------------------------------------------------------------------
-// 可见后端目录（原版 `TaskSelectionCatalog`）
-// ---------------------------------------------------------------------------
-
-/// 一个可展示的后端（原版 `visible_slaves()` 返回的 `Slave` 元素的相关字段）。
+/// Backend available for selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisibleSlave {
     pub id: String,
     pub comment: String,
 }
 
-/// 取语言包一条文案，缺失时用兜底值（原版 dataclass 字段默认值）。
+/// Looks up a localized selector label.
 fn pack_text(pack: &LanguagePack, key: &str, fallback: &str) -> String {
     pack.get(key)
         .map(str::to_string)
         .unwrap_or_else(|| fallback.to_string())
 }
 
-/// 原子按钮：语言包文案 + 固定 callback（原版各 `AtomicButton` 子类）。
+/// Pairs a localized label with a fixed callback.
 fn atomic(pack: &LanguagePack, key: &str, fallback: &str, callback: &str) -> InlineButton {
     InlineButton::localized(&pack_text(pack, key, fallback), callback)
 }
 
-/// 原版 `TaskSelectionCatalog.script_names()`：配置脚本里排除 GEO_ITEMS 后的名字。
+/// Collects the names of selectable scripts.
 pub fn script_names(config: &KoiConfig) -> Vec<String> {
     config
         .scripts()
@@ -636,21 +592,12 @@ pub fn script_names(config: &KoiConfig) -> Vec<String> {
         .collect()
 }
 
-/// 原版 `TaskSelectionCatalog.visible_slaves()`：配置里所有未 hidden 且 ready 的后端，
-/// comment 先按最近一次体检结果加状态前缀（`healthCheck.showStatusStyle`），
-/// 再按 `slaveConfig.showID` 追加 `(id)`。
+/// Lists the backends visible to the current user.
 pub fn visible_slaves(config: &KoiConfig) -> Vec<VisibleSlave> {
     visible_slaves_with(config, crate::cache::latest_check_slave().as_ref())
 }
 
-/// [`visible_slaves`] 的纯函数版本（体检结果由调用方注入，便于离线单测）。
-///
-/// 对应原版 `NetworkMetricResult.resolve_slave_list(CONFIG.slaveConfig)`：
-/// - `showStatusStyle`：`number` → 前缀 `(url_test ms)`；`emoji` → 前缀 `status`；
-///   `default`（及其它值）→ 不加前缀；
-/// - `autoHideOnFailure`：状态是 `DEAD`/`INVAILD` 时把该后端隐藏。
-///
-/// 前缀只在「有体检结果 + status 非空 + avg_rtt 非 0」时生效（与原版条件一致）。
+/// Applies the supplied visibility rules to backend choices.
 pub fn visible_slaves_with(
     config: &KoiConfig,
     metric: Option<&koipy_core::types::ipcheck::NetworkMetricResult>,
@@ -697,21 +644,8 @@ pub fn visible_slaves_with(
     out
 }
 
-// ---------------------------------------------------------------------------
-// 选择器页面构造（对应各 `BaseSelector.update` / `update_from_callback`）
-// ---------------------------------------------------------------------------
-
-/// 聊天/guest 共用的排序按钮版式（原版 `SortSelector.update` 的矩阵）。
-///
-/// 这是「一份版式、两处使用」：普通消息 `SortSelector.update` 与 guest
-/// `_sort_view` 都用它，区别只在按钮的 callback 前缀与末行按钮（关闭页 / 取消）。
-///
-/// 原版两条路径各自手写矩阵，实际版式并不相同（guest 是按 `SortOptionCatalog.OPTIONS`
-/// 原序两两配对），这里统一成聊天路径的版式 —— 见 `docs/compat/known-issues.md`
-/// 的 FIX-006。
+/// Arranges shared sort options for chat and guest keyboards.
 pub fn sort_option_rows(pack: &LanguagePack, callback: impl Fn(&SortOption) -> String) -> Vec<Vec<InlineButton>> {
-    // 这里的 `normal_key` 全是下面字面量里写死的，`SORT_OPTIONS` 必含其一，
-    // 找不到时退回空文案（与旧实现一致，不 panic）。
     let button = |normal_key: &str| -> InlineButton {
         let option = SORT_OPTIONS.iter().find(|o| o.normal_key == normal_key);
         let text = option.and_then(|o| pack.get(o.text_key)).unwrap_or("");
@@ -727,7 +661,7 @@ pub fn sort_option_rows(pack: &LanguagePack, callback: impl Fn(&SortOption) -> S
     ]
 }
 
-/// `SortSelector.update()` 的按钮矩阵。
+/// Builds the sort keyboard with a close button.
 pub fn sort_selector_buttons(pack: &LanguagePack) -> Vec<Vec<InlineButton>> {
     let mut rows = sort_option_rows(pack, |option| format!("{}{}", Api::SORT, option.normal_key));
     rows.push(vec![atomic(
@@ -739,7 +673,7 @@ pub fn sort_selector_buttons(pack: &LanguagePack) -> Vec<Vec<InlineButton>> {
     rows
 }
 
-/// `SlaveSelector.update()` / `update_from_callback()` 的按钮矩阵。
+/// Builds a paginated keyboard for choosing one backend.
 pub fn slave_selector_buttons(pack: &LanguagePack, visible: &[VisibleSlave], page: i64) -> Vec<Vec<InlineButton>> {
     let page_lang = PageLang::from_pack(pack);
     let content: Vec<String> = visible.iter().map(|s| s.comment.clone()).collect();
@@ -764,7 +698,7 @@ pub fn slave_selector_buttons(pack: &LanguagePack, visible: &[VisibleSlave], pag
     board
 }
 
-/// `SlaveMultiSelector.update()` / `update_from_callback()` 的按钮矩阵。
+/// Builds a paginated keyboard for selecting multiple backends.
 pub fn slave_multi_selector_buttons(
     pack: &LanguagePack,
     visible: &[VisibleSlave],
@@ -801,7 +735,7 @@ pub fn slave_multi_selector_buttons(
     board
 }
 
-/// 脚本按钮矩阵的公共内容部分（`ScriptSelector.update` / `update_from_callback` 的 page_frame）。
+/// Builds the test item buttons shared by both page layouts.
 fn script_page_board(
     pack: &LanguagePack,
     raw: &[String],
@@ -832,7 +766,7 @@ fn script_page_board(
     )
 }
 
-/// `ScriptSelector.update()`（初始 build）的按钮矩阵。
+/// Builds the initial test item keyboard.
 pub fn script_selector_buttons_initial(
     pack: &LanguagePack,
     raw: &[String],
@@ -865,7 +799,7 @@ pub fn script_selector_buttons_initial(
     board
 }
 
-/// `ScriptSelector.update_from_callback()` 的按钮矩阵（回调触发的重绘）。
+/// Refreshes the test item keyboard after a button press.
 pub fn script_selector_buttons_callback(
     pack: &LanguagePack,
     raw: &[String],
@@ -906,11 +840,7 @@ pub fn script_selector_buttons_callback(
     board
 }
 
-// ---------------------------------------------------------------------------
-// 提交回执（对应 `submit.py::_submission_text` / `_submission_keyboard`）
-// ---------------------------------------------------------------------------
-
-/// 原版 `TaskSubmissionService._submission_text`。
+/// Formats the task submission receipt.
 pub fn submission_text(pack: &LanguagePack, request: &TaskRequest) -> String {
     let empty_bar = format!(
         "{}{}{}",
@@ -930,12 +860,7 @@ pub fn submission_text(pack: &LanguagePack, request: &TaskRequest) -> String {
     )
 }
 
-/// 原版 `TaskSubmissionService._submission_keyboard` 的**中止按钮**部分。
-///
-/// 与原版的差异（负责人 2026-10-31 要求）：提交回执**不再**带「实时渲染」按钮。
-/// 原版从提交那一刻就显示实时开关，但此时后端还没开始测、实时渲染根本无从谈起；
-/// 现在改为「后端真的开始测试（第一条进度帧）+ 条件满足」时才由
-/// `SingleBackendProgressObserver::progress_keyboard` 补上该按钮。
+/// Builds the controls shown after submission.
 pub fn submission_keyboard(pack: &LanguagePack, _request: &TaskRequest) -> Vec<Vec<InlineButton>> {
     vec![vec![atomic(
         pack,
@@ -1267,17 +1192,7 @@ mod tests {
         assert_eq!(board[0][0].callback_data, Api::SPEED_STOP);
     }
 
-    /// 回执文案与 Python 原版**逐字节**一致（含所有换行）。
-    ///
-    /// 期望值取自原版 `TaskSubmissionService._submission_text` 的实际输出
-    /// （`python -c` 用同一份 `zh-CN.yml` 跑出来的 repr，121 字节）。
-    ///
-    /// 关键点（容易在重构时被"顺手修掉"）：
-    /// - `task-name` / `items` 在语言包里是**多行 YAML 标量**
-    ///   （`task-name: '` + 空行 + `  🎉任务名称: '`），按 YAML 折叠规则解析成
-    ///   `"\n🎉任务名称: "` —— 也就是**每个字段自带一个前置换行**。
-    ///   所以文案里"任务名称""测试项"各占一行，靠的是这个前导 `\n`，而不是拼接处的换行。
-    /// - 进度条之前是 `\n\n`（一个空行），不能少成一个 `\n`。
+    /// Checks the exact text and layout of the submission receipt.
     #[test]
     fn submission_receipt_matches_python_byte_for_byte() {
         let mut request = TaskRequest::default();
@@ -1312,8 +1227,6 @@ mod tests {
         });
         assert_eq!(script_names(&config), vec!["ping".to_string()]);
     }
-
-    // ---------------- 邀请辅助（selector.py::build_invite_options 等） ----------------
 
     fn texts() -> Vec<(&'static str, String)> {
         vec![
@@ -1451,7 +1364,6 @@ mod tests {
             Some("https://t.me/mybot?start=K_analyze_a_b")
         );
 
-        // 没有用户名 → Err（原版抛 ValueError）
         assert!(invite_keyboard("", "K", &options, None).is_err());
     }
 

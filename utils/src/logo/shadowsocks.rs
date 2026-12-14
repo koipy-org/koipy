@@ -1,4 +1,4 @@
-//! 对应 `utils/logo/shadowsocks.py`：贝塞尔曲线纸张 logo。
+//! Renders the Shadowsocks protocol logo.
 
 use std::path::Path;
 
@@ -41,7 +41,6 @@ pub fn draw(resources_dir: &Path, reverse: bool, color: Option<&str>, background
     }
 
     let fill_color: String = if let Some(c) = color.filter(|c| !c.is_empty()) {
-        // 非法颜色：原版抛 ValueError
         crate::export::color::getrgb(c)
             .map_err(|_| crate::Error::draw(format!("Invalid color format: {c}. Support hex and RGB strings.")))?;
         c.to_string()
@@ -80,8 +79,6 @@ pub fn draw(resources_dir: &Path, reverse: bool, color: Option<&str>, background
     );
     let mut pts1: Vec<(f32, f32)> = Vec::with_capacity(curve_pts.len() + 4);
     pts1.push(scale_pt((139.7, 19.0)));
-    // Python 版 get_bezier_points 内部已乘 base_scale*super_scale，这里 curve_pts 未乘，
-    // 由 scale_pt 统一补上（等价）。
     pts1.extend(curve_pts.iter().map(|&p| scale_pt(p)));
     pts1.push(scale_pt((109.2, 51.2)));
     pts1.push(scale_pt((48.2, 99.4)));
@@ -111,7 +108,6 @@ mod tests {
 
     #[test]
     fn bezier_matches_python_form() {
-        // 与 Python get_bezier_points(p0, p1, p2, p3, steps) 同构：t=0 与 t=1 端点精确
         let pts = get_bezier_points((0.0, 0.0), (1.0, 1.0), (2.0, 0.0), (3.0, 3.0), 10.0);
         assert_eq!(pts.len(), 11);
         assert_eq!(pts[0], (0.0, 0.0));

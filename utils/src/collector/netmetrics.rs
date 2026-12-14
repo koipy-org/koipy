@@ -1,7 +1,4 @@
-//! 网络质量测量，对应 Python `utils/collector.py::measure_network_metrics`。
-//!
-//! 采样循环需要真实 TCP 连接（不写联网测试）；统计汇总与状态分级被抽成
-//! 纯函数 `finalize_metrics` / `classify_status` 便于单测。
+//! Measures network latency and summarizes probe results.
 
 use std::time::Duration;
 
@@ -13,8 +10,7 @@ use crate::types::ipcheck::{NetworkMetrics, NetworkStatus};
 /// 连续这么多次采样失败就停止重试。
 pub const MAX_CONSECUTIVE_FAILURES: usize = 2;
 
-/// 对应状态分级：`0 < avg <= 300 → ALIVE`，依此到 SLOW，其余 INVAILD。
-/// 注意 `avg == 0` 也会落到 INVAILD（原版条件就是这样写的）。
+/// Classifies average latency and treats zero as invalid.
 pub fn classify_status(avg_rtt: f64) -> &'static str {
     if 0.0 < avg_rtt && avg_rtt <= 300.0 {
         NetworkStatus::ALIVE
@@ -29,10 +25,7 @@ pub fn classify_status(avg_rtt: f64) -> &'static str {
     }
 }
 
-/// 对应采样结束后的统计汇总（原版 `if not rtts:` 之后的部分）。
-///
-/// `rtts` 是成功的 RTT 样本（毫秒，已做 `>1 截断`处理）；
-/// `timestamp` 由调用方格式化（便于测试与固定时钟）。
+/// Computes summary metrics from the collected samples.
 #[allow(clippy::cast_precision_loss)]
 pub fn finalize_metrics(
     rtts: &[f64],
@@ -73,7 +66,7 @@ pub fn finalize_metrics(
     }
 }
 
-/// 对应 `measure_network_metrics`：TCP 连接采样 → 网络指标。
+/// Probes an endpoint and reports network measurements.
 pub async fn measure_network_metrics(
     host: &str,
     port: u16,
@@ -93,7 +86,6 @@ pub async fn measure_network_metrics(
             Ok(Ok(writer)) => {
                 drop(writer);
                 let mut current_rtt = start.elapsed().as_secs_f64() * 1000.0;
-                // 原版：>1ms 时截断成整数
                 if current_rtt > 1.0 {
                     current_rtt = current_rtt.trunc();
                 }
@@ -134,14 +126,14 @@ fn mean(values: &[f64]) -> f64 {
     values.iter().sum::<f64>() / values.len() as f64
 }
 
-/// Python `statistics.stdev`：样本标准差（n-1）。
+/// Calculates the sample standard deviation.
 #[allow(clippy::cast_precision_loss)]
 fn sample_std_dev(values: &[f64], avg: f64) -> f64 {
     let sum_sq: f64 = values.iter().map(|v| (v - avg) * (v - avg)).sum();
     (sum_sq / (values.len() - 1) as f64).sqrt()
 }
 
-/// Python `sorted(rtts)[int(len * 0.95)]`。
+/// Calculates the 95th percentile of the samples.
 #[allow(clippy::cast_precision_loss)]
 fn percentile_95(rtts: &[f64]) -> f64 {
     let mut sorted = rtts.to_vec();

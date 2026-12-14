@@ -1,9 +1,4 @@
-//! Web 配置 API（WEB-01/02），对应 `bot/webapi/config_api.py`。
-//!
-//! 分层：
-//! - [`envelope`]：响应封装、CORS/安全头、地址解析、schema；
-//! - [`auth`]：`X-Access-Password` 鉴权与失败锁定状态机；
-//! - 本模块：配置读写编排（`handle_request`，纯函数、可离线测试）与 hyper 服务端。
+//! Serves the Web API and configuration editor.
 
 pub mod auth;
 pub mod envelope;
@@ -84,7 +79,7 @@ impl ApiResponse {
     }
 }
 
-/// 鉴权与串行化所需的共享状态（对应原版模块级 `_AUTH_FAIL_STATE` 与 `_API_LOCK`）。
+/// Application state shared by Web API handlers.
 #[derive(Debug, Default)]
 pub struct WebApiState {
     book: std::sync::Mutex<AuthFailBook>,
@@ -102,13 +97,13 @@ fn with_book<T>(state: &WebApiState, f: impl FnOnce(&mut AuthFailBook) -> T) -> 
     f(&mut guard)
 }
 
-/// 原版 `_get_access_password`。
+/// Reads the configured API password.
 #[must_use]
 pub fn access_password(cfg: &KoiConfig) -> String {
     cfg.webapi.password.trim().to_string()
 }
 
-/// 原版 `_normalize_path`：空串报错，不以 `$` 开头则补 `$.`。
+/// Normalizes the requested path.
 pub fn normalize_path(path: Option<&Value>) -> Result<String, String> {
     let Some(Value::String(raw)) = path else {
         return Err("path is required".to_string());
@@ -134,7 +129,7 @@ fn json_to_yaml(value: &Value) -> serde_yaml::Value {
     serde_yaml::to_value(value).unwrap_or(serde_yaml::Value::Null)
 }
 
-/// 原版 `_serialize_cfg`：`to_dict(retain_raw=True)` 再转回连字符键。
+/// Serializes the configuration for the API.
 pub fn serialize_cfg(cfg: &KoiConfig) -> Value {
     match cfg.to_dict_value(true) {
         Ok(value) => yaml_to_json(&rename_to_yaml(&value)),
@@ -142,7 +137,7 @@ pub fn serialize_cfg(cfg: &KoiConfig) -> Value {
     }
 }
 
-/// 原版 `_validate_cfg_obj`：必须是对象，且能完整加载为 `KoiConfig`。
+/// Validates the submitted configuration object.
 pub fn validate_cfg_obj(candidate: &Value) -> Result<KoiConfig, String> {
     if !candidate.is_object() {
         return Err("config payload must be a JSON object".to_string());
@@ -152,7 +147,7 @@ pub fn validate_cfg_obj(candidate: &Value) -> Result<KoiConfig, String> {
     Ok(trial)
 }
 
-/// 原版 `_clone_working_config_dict`：优先用未改名的原始映射。
+/// Copies the current settings for editing.
 fn clone_working_dict(state: &AppState) -> Value {
     let cfg = state.config();
     match cfg.raw_config() {
@@ -161,7 +156,7 @@ fn clone_working_dict(state: &AppState) -> Value {
     }
 }
 
-/// 原版 `_resolve_webapi_file`：相对路径以配置文件所在目录为基准。
+/// Locates a requested Web API resource.
 #[cfg(not(test))]
 fn resolve_webapi_file(state: &AppState, raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
@@ -179,7 +174,7 @@ fn resolve_webapi_file(state: &AppState, raw: &str) -> Result<PathBuf, String> {
     Ok(base.join(path))
 }
 
-/// 构造 TLS 配置（原版 `_build_tls_context`）：校验文件存在性，缺失即报错。
+/// Builds TLS settings for the API listener.
 #[cfg(not(test))]
 fn build_tls_config(state: &AppState, cfg: &KoiConfig) -> Result<Option<(PathBuf, PathBuf)>, String> {
     if !cfg.webapi.tls {
@@ -215,7 +210,6 @@ fn parse_json_body(req: &ApiRequest) -> Result<Value, ApiResponse> {
 
 /// 处理一个 API 请求（不含网络 I/O）。`client` 为对端标识，`now` 为单调时钟秒。
 pub fn handle_request(state: &AppState, api: &WebApiState, req: &ApiRequest, client: &str, now: f64) -> ApiResponse {
-    // CORS 预检（原版 cors_middleware 的 OPTIONS 分支）。
     if req.method.eq_ignore_ascii_case("OPTIONS") {
         return ApiResponse {
             status: 204,
@@ -445,7 +439,7 @@ fn apply_config(api: &WebApiState, state: &AppState, req: &ApiRequest) -> ApiRes
     }
 }
 
-/// 给响应附加 CORS 与安全头（原版两个中间件的行为）。
+/// Applies response headers to API replies.
 fn decorate(resp: &mut ApiResponse, req: &ApiRequest, cfg: &KoiConfig) {
     let allowed = envelope::allowed_origins(&cfg.webapi);
     resp.extra_headers.extend(cors_headers(req.header("Origin"), &allowed));
@@ -456,9 +450,7 @@ fn decorate(resp: &mut ApiResponse, req: &ApiRequest, cfg: &KoiConfig) {
     }
 }
 
-/// 启动 Web 配置 API（原版 `start_config_api_server`）。
-///
-/// 返回 `Ok(None)` 表示按配置未启用或缺少密码；`Ok(Some(handle))` 为已启动。
+/// Starts the Web API listener.
 #[cfg(not(test))]
 pub async fn start(
     state: std::sync::Arc<AppState>,

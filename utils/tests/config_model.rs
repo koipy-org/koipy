@@ -1,8 +1,4 @@
-//! `KoiConfig` 类型树的契约测试。
-//!
-//! 用真实的 `resources/config.example.yaml` 做输入，验证：
-//! 字段解析、默认值、`post_load` 里那批「原版自定义 from_obj」的等价行为、
-//! 以及 YAML 往返的稳定性。
+//! Checks configuration types, defaults, and field behavior.
 #![allow(clippy::panic)]
 
 use koipy_core::config::model::{

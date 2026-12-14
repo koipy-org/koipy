@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! DRAW-01 POC：验证 ab_glyph 能加载中文字体并栅格化中文 + twemoji PNG 贴图。
-//! 运行：cargo run -p koipy-core --example draw_poc（在 workspace 根目录）。
+//! Renders a sample report for visual inspection.
 
 use ab_glyph::{Font, FontRef, FontVec, ScaleFont};
 

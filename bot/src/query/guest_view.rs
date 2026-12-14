@@ -1,7 +1,4 @@
-//! guest 内联流程的视图构建，对应 Python `selector.py::GuestInlineSelector._view` 系列。
-//!
-//! 四个阶段（`slave` / `sort` / `script` / `ready`）各自产出一段文本 + 内联键盘；
-//! 状态机本身在 [`crate::command::impls::guest`]，这里只负责「画出来」。
+//! Builds inline selection screens for guest tasks.
 
 use koipy_core::config::KoiConfig;
 use koipy_core::localization::LanguagePack;
@@ -32,13 +29,13 @@ fn pack_text(lang: &LanguagePack, key: &str, fallback: &str) -> String {
     lang.get(key).unwrap_or(fallback).to_string()
 }
 
-/// 按钮文案：走 `loc_button` 剥掉颜色标记（与原版 `LocalizedInlineKeyboardButton` 一致）。
+/// Creates a button for a guest action.
 fn button(lang: &LanguagePack, key: &str, fallback: &str, callback: impl Into<String>) -> InlineButton {
     let raw = pack_text(lang, key, fallback);
     InlineButton::localized(&raw, callback)
 }
 
-/// 对应 `GuestInlineSelector.initial_view`：算出首屏阶段并渲染。
+/// Builds the first screen for a guest task.
 pub fn initial_view(
     request: &TaskRequest,
     selection: &mut SelectionCache,
@@ -49,7 +46,7 @@ pub fn initial_view(
     (stage, stage_view(stage, request, selection, config, lang))
 }
 
-/// 对应 `GuestInlineSelector._view`。
+/// Renders the current guest selection step.
 pub fn stage_view(
     stage: GuestStage,
     request: &TaskRequest,
@@ -70,7 +67,7 @@ pub fn stage_view(
     }
 }
 
-/// 对应 `_slave_view`：按 `page_frame(5 行 × 1 列)` 分页，末行「取消 / 确定」。
+/// Displays backend choices for a guest.
 fn slave_view(selection: &mut SelectionCache, config: &KoiConfig, lang: &LanguagePack) -> GuestView {
     let visible = visible_slaves(config);
     selection.slave_options = visible.iter().map(|s| s.id.clone()).collect();
@@ -86,7 +83,6 @@ fn slave_view(selection: &mut SelectionCache, config: &KoiConfig, lang: &Languag
             }
         })
         .collect();
-    // guest 用「下标」而不是 id 作为回调（原版 `call_content=[str(index) ...]`）。
     let call_content: Vec<String> = (0..visible.len()).map(|i| i.to_string()).collect();
     let mut board = page_frame(
         &PageLang::from_pack(lang),
@@ -109,12 +105,7 @@ fn slave_view(selection: &mut SelectionCache, config: &KoiConfig, lang: &Languag
     }
 }
 
-/// 对应 `_sort_view`：版式与普通消息的排序键盘一致（见 [`sort_option_rows`]），
-/// 末行换成 guest 的「取消」。
-///
-/// 注意：原版 `_sort_view` 是按 `SortOptionCatalog.OPTIONS` 原序两两配对，与
-/// `SortSelector.update` 的矩阵不同（`origin` 独占一行、`rrtt/rtt` 在前等）。
-/// Rust 侧统一成聊天路径的版式，见 `docs/compat/known-issues.md` FIX-006。
+/// Displays the available sort orders.
 fn sort_view(lang: &LanguagePack) -> GuestView {
     let mut rows = sort_option_rows(lang, |option| format!("{}o:{}", Api::GUEST, option.guest_key));
     rows.push(vec![button(lang, "b_cancel", "取消", format!("{}x", Api::GUEST))]);
@@ -124,7 +115,7 @@ fn sort_view(lang: &LanguagePack) -> GuestView {
     }
 }
 
-/// 对应 `_script_view`：10 条/页、每行 2 个，末尾是翻页 + 快捷项 + 取消/确定。
+/// Displays test items for guest selection.
 fn script_view(selection: &mut SelectionCache, config: &KoiConfig, lang: &LanguagePack) -> GuestView {
     const PAGE_SIZE: i64 = 10;
     let options = script_names(config);
@@ -274,11 +265,7 @@ mod tests {
         assert!(view.text.contains("example.com"));
     }
 
-    /// guest 排序键盘的版式必须与普通消息的排序键盘一致（FIX-006）。
-    ///
-    /// 原版 `_sort_view` 是按 `SortOptionCatalog.OPTIONS` 原序两两配对，和
-    /// `SortSelector.update` 的矩阵不同；Rust 侧统一成聊天路径版式，这里锁住
-    /// 行数、每行数量与顺序。
+    /// Checks that guest and chat sort controls share a layout.
     #[test]
     fn sort_view_layout_matches_chat_selector() {
         let lang = lang();
@@ -331,7 +318,6 @@ mod tests {
         let guest_board = view.buttons.expect("排序页应有键盘");
         let chat_board = crate::query::selector::sort_selector_buttons(&lang);
 
-        // 前 5 行是排序项，文案需一一对应（末行一个是取消、一个是关闭页，故不比）。
         let guest_labels: Vec<Vec<&str>> = guest_board[..5]
             .iter()
             .map(|row| row.iter().map(|b| b.text.as_str()).collect())

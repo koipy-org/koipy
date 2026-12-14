@@ -1,15 +1,9 @@
 #![allow(non_snake_case)]
-//! 对应 Python `utils/types/items.py`：测试项（matrix item）目录。
-//!
-//! 原版用 20+ 个 dataclass 子类表达「按名字分派的测试项」，Rust 侧收敛为
-//! [`ItemType`]（name + script）加三个构造函数，语义等价：
-//! - `ITEM_TYPE_REGISTRY[name] -> cls` 对应 [`ItemType::from_name`]；
-//! - `ScriptItem.from_script` 对应 [`ItemType::from_script`]（含 GEOIP 内置
-//!   脚本强制替换、未知 gofunc 名回落 `TEST_SCRIPT` 的非显而易见行为）。
+//! Resolves built-in tests and user-defined scripts.
 
 use crate::config::model::{DEFAULT_GEOIP_PATH, Script, ScriptCfg};
 
-/// 对应 `resolve_geoip_script()`：gofunc 的 GEOIP 项强制使用内置脚本内容。
+/// Returns the default geographic lookup script.
 pub fn default_geo_script() -> String {
     crate::resolve::resolve_geoip_script(DEFAULT_GEOIP_PATH)
 }
@@ -38,7 +32,7 @@ pub const PING_ITEMS: &[&str] = &[
     "TEST_HIJACK_DETECTION",
     "TEST_PING_MAX_CONN",
 ];
-/// 对应 `BUILTIN_ITEMS = SPEED_ITEMS | PING_ITEMS`。
+/// Catalog of built-in test items.
 pub const BUILTIN_ITEMS: &[&str] = &[
     "SPEED_AVERAGE",
     "SPEED_MAX",
@@ -80,8 +74,7 @@ pub fn is_builtin_item(name: &str) -> bool {
     BUILTIN_ITEMS.contains(&name)
 }
 
-/// 对应 `ITEM_TYPE_REGISTRY`：name → 该类内置项的默认 `Script(type=gofunc, rank=…)`。
-/// GEOIP 项刻意不在注册表里（同一个名字既可能是内置也可能是 JS 实现）。
+/// Finds the script for a built-in test.
 pub fn builtin_script_for(name: &str) -> Option<Script> {
     let (name, rank) = match name {
         "SPEED_AVERAGE" => ("SPEED_AVERAGE", -97),
@@ -112,7 +105,7 @@ pub fn builtin_script_for(name: &str) -> Option<Script> {
     })
 }
 
-/// 对应 `BaseItem` 及其全部子类。`name == "TEST_SCRIPT"` 的项带用户脚本。
+/// Test item available for task selection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemType {
     pub name: String,
@@ -133,7 +126,7 @@ impl ItemType {
         Self::default()
     }
 
-    /// 对应 `ScriptItem`：`name = "TEST_SCRIPT"`，脚本由调用方填充。
+    /// Builds a test item for a script.
     pub fn script_item() -> Self {
         Self {
             name: "TEST_SCRIPT".to_string(),
@@ -141,7 +134,7 @@ impl ItemType {
         }
     }
 
-    /// 对应 `ITEM_TYPE_REGISTRY`：按名字还原内置项；未知名字回落 `BaseItem`。
+    /// Resolves a test item by name.
     pub fn from_name(name: &str) -> Self {
         Self {
             name: name.to_string(),
@@ -149,16 +142,7 @@ impl ItemType {
         }
     }
 
-    /// 对应 `ScriptItem.from_script`：深拷贝脚本并按类型分派。
-    ///
-    /// 非显而易见行为（原版如此）：
-    /// - gofunc 且名字能匹配内置表 → 产出与脚本同名的内置项；
-    /// - gofunc 的 GEOIP 项强制把 content 换成内置 geoip 脚本；
-    /// - gofunc 名字不匹配 → 打日志且 **name 保持 `TEST_SCRIPT`**（回落后
-    ///   仍会被 `build_request_matrix` 当作 TEST_SCRIPT 项发出去）；
-    /// - gojajs → 脚本内容按「路径 or 内容」解析；
-    /// - 其余类型打日志；
-    /// - 结尾 GEOIP 名字会把 `name` 改写为脚本名。
+    /// Creates an item from its script definition.
     pub fn from_script(script: &Script) -> Self {
         let mut item = Self::script_item();
         let mut copyscript = script.clone();
@@ -192,7 +176,7 @@ impl ItemType {
         item
     }
 
-    /// 对应 `ScriptItem.from_str`：按名字在 scriptConfig 里找脚本再走 `from_script`。
+    /// Parses a test item from text.
     pub fn from_str(itemstr: &str, koicfg: &crate::config::KoiConfig) -> Self {
         if let Some(script) = koicfg.scripts().iter().find(|s| s.name == itemstr) {
             let mut resolved = script.clone();
@@ -203,7 +187,7 @@ impl ItemType {
     }
 }
 
-/// 对应 `Script.resolve`：字符串是存在的文件路径则读内容，否则原样当作内容。
+/// Resolves a script from its path or inline content.
 pub fn resolve_path_or_content(path_or_content: &str) -> String {
     if path_or_content.is_empty() {
         return String::new();
@@ -214,12 +198,12 @@ pub fn resolve_path_or_content(path_or_content: &str) -> String {
     }
 }
 
-/// 对应 `BuiltinItemPresetCatalog`：各前端共享的测试项预设。
+/// Catalog of presets for built-in task commands.
 #[derive(Debug)]
 pub struct BuiltinItemPresetCatalog;
 
 impl BuiltinItemPresetCatalog {
-    /// 对应 `ITEMS`。
+    /// Lists the items belonging to a preset.
     pub fn items(preset: &str) -> &'static [&'static str] {
         match preset {
             "ping" => &[
@@ -261,7 +245,7 @@ impl BuiltinItemPresetCatalog {
         }
     }
 
-    /// 对应 `COMMAND_ITEMS`。
+    /// Lists commands provided by built-in presets.
     pub fn command_names(command: &str) -> &'static [&'static str] {
         match command {
             "analyze" | "topo" => &["GEOIP_INBOUND", "GEOIP_OUTBOUND"],
@@ -286,8 +270,7 @@ impl BuiltinItemPresetCatalog {
     }
 }
 
-/// 对应 task.py `merge_items` 的名字分派表：按字符串构造测试项（GEOIP 用
-/// JS 实现版 `InboundScript`/`OutboundScript`）。
+/// Merges test items by name.
 pub fn merge_item_by_name(item_str: &str) -> Option<ItemType> {
     if builtin_script_for(item_str).is_some() {
         return Some(ItemType::from_name(item_str));
@@ -311,12 +294,12 @@ pub fn merge_item_by_name(item_str: &str) -> Option<ItemType> {
     }
 }
 
-/// 从配置脚本列表按名字挑选并构造测试项（对应 `ScriptItem().from_script(script)`）。
+/// Builds script test items from the supplied definitions.
 pub fn script_item_from_scripts(item_str: &str, scripts: &[Script]) -> Option<ItemType> {
     scripts.iter().find(|s| s.name == item_str).map(ItemType::from_script)
 }
 
-/// 按 script.rank 排序（对应 `sorted(self.items, key=lambda x: x.script.rank)`）。
+/// Orders test items by their configured rank.
 pub fn sort_items_by_rank(items: &mut [ItemType]) {
     items.sort_by_key(|item| item.script.as_ref().map(|s| s.rank).unwrap_or(0));
 }
@@ -346,7 +329,6 @@ mod tests {
 
     #[test]
     fn geoip_not_in_registry() {
-        // 原版注册表刻意不含 GEOIP（同名字典还原时保持 BaseItem）。
         assert!(builtin_script_for("GEOIP_INBOUND").is_none());
         assert!(builtin_script_for("GEOIP_OUTBOUND").is_none());
     }
@@ -387,7 +369,6 @@ mod tests {
         let item = ItemType::from_script(&script);
         assert_eq!(item.name, "GEOIP_INBOUND");
         let s = item.script.expect("script");
-        // 内容被强制替换为内置 geoip 脚本（可能为空：资源未下载时原版也是空串）。
         assert_eq!(s.content, default_geo_script());
     }
 

@@ -1,12 +1,10 @@
-//! 电源与开关类指令：`/killme` `/restart` `/nightshift` `/leave` `/reload`。
-//!
-//! 对应 Python `power.py` / `nightshift.py` / `leave.py`（消息部分）/ `reload.py`。
+//! Handles shutdown, display settings, group access, and configuration reloads.
 
 use super::{getargs, invoked_name, lang_text};
 use crate::command::{Action, Format, MessageContext};
 use crate::state::AppState;
 
-/// `/killme` `/kill` —— 回复 `bye` 后终止进程（原版 `os.kill(pid, SIGINT)`）。
+/// Replies before asking the bot to shut down.
 pub fn killme(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     vec![Action::Shutdown {
         text: Some((lang_text(state, "bye"), Format::Plain)),
@@ -14,10 +12,7 @@ pub fn killme(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     }]
 }
 
-/// `/restart` `/reboot` —— 回复 `reboot2` 后重启。
-///
-/// 与原版差异：原版 `os.execlp` 重新拉起自身；Rust 侧当前只做优雅退出，
-/// 重新执行交给外部 supervisor（TODO: xtask 提供 restart runbook）。
+/// Requests a graceful shutdown so the supervisor can restart the bot.
 pub fn restart(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     vec![Action::Shutdown {
         text: Some((lang_text(state, "reboot2"), Format::Plain)),
@@ -25,9 +20,7 @@ pub fn restart(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     }]
 }
 
-/// `/nightshift` —— 切换绘图夜间模式（`image.invert`）。
-///
-/// 原版只改内存里的 CONFIG，**不落盘**；这里同样只替换内存快照。
+/// Toggles inverted report colors for the current session.
 pub fn nightshift(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let mut config = (*state.config()).clone();
     config.image.invert = !config.image.invert;
@@ -46,9 +39,7 @@ pub fn nightshift(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     vec![Action::plain(text)]
 }
 
-/// `/leave` `/setantigroup` —— 别名复用：`/leave` 退出群组，`/setantigroup` 切换防拉群。
-///
-/// 原版靠 `message.text.startswith('/leave')` 区分。
+/// Dispatches group departure and group invitation settings.
 pub fn leave(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     if invoked_name(ctx) == "leave" {
         leave_chat(ctx, state)
@@ -57,27 +48,22 @@ pub fn leave(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     }
 }
 
-/// `leave.py::leave_chat` 的消息指令部分。
-///
-/// 带群组 ID 参数时直接退出目标群组；无参数时仅群组生效，私聊回复 `leave4`。
-/// 真正的退群动作由 telegram 层执行 [`Action::LeaveChat`]（grammers `delete_dialog`）。
+/// Requests departure from the specified group or the current chat.
 fn leave_chat(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let args = getargs(&ctx.text, ' ');
     if args.len() > 1 {
-        // 原版 `chat_id = int(tgargs[1])`。
         return match args[1].parse::<i64>() {
             Ok(chat_id) => vec![Action::LeaveChat { chat_id }],
             Err(_) => vec![Action::plain(format!("{}{}", lang_text(state, "error"), args[1]))],
         };
     }
     if !ctx.chat_kind.is_group_like() {
-        // 原版提示 10 秒后自动删除（message_delete_queue，TG-05）。
         return vec![Action::plain(lang_text(state, "leave4"))];
     }
     vec![Action::LeaveChat { chat_id: ctx.chat_id }]
 }
 
-/// `leave.py::leave_group_or_set` 的防拉群切换部分：取反后**落盘重载**。
+/// Toggles group invitation protection and saves the setting.
 fn set_anti_group(state: &AppState) -> Vec<Action> {
     let mut config = (*state.config()).clone();
     config.bot.antiGroup = !config.bot.antiGroup;
@@ -94,10 +80,7 @@ fn set_anti_group(state: &AppState) -> Vec<Action> {
     }
 }
 
-/// `/reload` —— 原版 `reload_cfg_page`：提示可用「保存并重载 / 仅重载」。
-///
-/// 与原版差异：原版附带两个按钮，按钮属 TG-04，本轮只回文本；
-/// 真正的重载动作在原版也由按钮回调触发。
+/// Offers configuration reload options.
 pub fn reload(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let text = format!(
         "{}{}{}\n{}{}",

@@ -1,10 +1,4 @@
-//! `/demo` 的示例图渲染，对应 Python `bot/impl/command/demo.py::demo_callback`。
-//!
-//! 用当前 `image` 配置造一批**假数据**（17 种协议 × 配色条数），渲染一张 Koi 图，
-//! 让用户直接看到配色/字体/布局的最终效果。
-//!
-//! 与原版的差异：原版用 `random.randint` 造「每秒速度」与「最大速度」，
-//! 这里用固定种子的线性同余发生器 —— 示例图每次一样，便于对比配色改动。
+//! Generates sample measurements and renders a demonstration report.
 
 use std::path::Path;
 
@@ -17,7 +11,7 @@ use koipy_core::export::koi_draw::{DEFAULT_DELAY_COLOR, DEFAULT_SPEED_COLOR, Koi
 
 use crate::perf::{RenderSource, RenderTimer};
 
-/// 对应 `get_protocols()`。
+/// Lists the protocols used in sample reports.
 pub fn protocols() -> Vec<&'static str> {
     vec![
         "SOCKS5",
@@ -40,7 +34,7 @@ pub fn protocols() -> Vec<&'static str> {
     ]
 }
 
-/// 极简线性同余发生器（等价 `randint`，但可复现）。
+/// Seeded generator for reproducible demo data.
 struct Lcg(u64);
 
 impl Lcg {
@@ -59,14 +53,13 @@ impl Lcg {
     }
 }
 
-/// 渲染示例图（对应 `demo_callback` 的数据构造 + `KoiDraw.draw`）。
+/// Renders a sample report as PNG bytes.
 pub fn render_demo_png(config: &KoiConfig, resources_dir: &Path) -> Result<Vec<u8>, String> {
     let timer = RenderTimer::start(RenderSource::Demo, config.image.memoryMonitor);
     let mut image = config.image.clone();
     image.title = "配色绘图示例".to_string();
     let mut colors = image.color.clone().unwrap_or_default();
 
-    // 配色为空时回落到内置默认（原版 `DEFAULT_SPEED_COLOR` / `DEFAULT_DELAY_COLOR`）。
     let from_pairs = |pairs: &[(f64, &str)]| -> Vec<koipy_core::config::model::Color> {
         pairs
             .iter()
@@ -94,7 +87,6 @@ pub fn render_demo_png(config: &KoiConfig, resources_dir: &Path) -> Result<Vec<u
     let protocols = protocols();
     let nodenum = colors.delay.len().max(colors.speed.len()).max(protocols.len()).max(1);
 
-    // 配色条数不足时用最后一条补齐（原版 `extend(dl_color[-1] ...)`）。
     while colors.delay.len() < nodenum {
         let last = colors.delay.last().cloned().unwrap_or_default();
         colors.delay.push(last);

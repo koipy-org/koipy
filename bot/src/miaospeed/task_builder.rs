@@ -1,13 +1,4 @@
-//! 任务请求构建器（对应 Python `bot/impl/task.py` 的 `TaskRuleResolver` /
-//! `TaskRequestBuilder` / `get_builtin_task_profile` / `TaskRuleResolution` /
-//! `TaskRequestBuildResult`）。
-//!
-//! 这是 `/test` 系指令把「一条聊天消息」翻译成 [`TaskRequest`] 的纯逻辑层：
-//! 规则解析（命令级 + 位置参数级）、runtime 覆盖、订阅来源解析、测项与后端选择。
-//! 全部为纯计算（除 [`TaskRequestBuilder::fetch_sub`]），可离线单测。
-//!
-//! 说明：原版 `utils/types/rule.py` 的 `Rule` 在本仓 Python 侧**无人 import**
-//! （死代码），故不移植；这里用的 `Rule` 是 `utils/types/config.py` 的配置级 Rule。
+//! Builds task requests from commands, rules, and subscription sources.
 
 use std::collections::HashSet;
 
@@ -24,7 +15,7 @@ use crate::miaospeed::task_types::{TaskRequest, miaospeed_slave, now_secs};
 // Task profile
 // ---------------------------------------------------------------------------
 
-/// 对应 `BUILTIN_TASK_PROFILES` 的一项（非交互式默认值）。
+/// Preset options for a built-in task command.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskProfile {
     pub items: Vec<String>,
@@ -35,9 +26,7 @@ fn names(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| (*s).to_string()).collect()
 }
 
-/// 对应 `get_builtin_task_profile`：返回内置命令的非交互默认值副本。
-///
-/// `test` 与未知命令都返回空 profile（原版 `BUILTIN_TASK_PROFILES.get(cmd, {})`）。
+/// Looks up the preset for a built-in command.
 pub fn get_builtin_task_profile(command: &str) -> TaskProfile {
     match command {
         "analyze" | "topo" => TaskProfile {
@@ -56,7 +45,7 @@ pub fn get_builtin_task_profile(command: &str) -> TaskProfile {
 // 规则解析
 // ---------------------------------------------------------------------------
 
-/// 对应 `TaskRuleResolution`。
+/// Result of resolving a task rule.
 #[derive(Debug, Clone, Default)]
 pub struct TaskRuleResolution {
     pub command_cfg: Option<Command>,
@@ -65,7 +54,7 @@ pub struct TaskRuleResolution {
 }
 
 impl TaskRuleResolution {
-    /// 对应 `rules` property：按 `(command_rule, positional_rule)` 顺序返回命中的规则。
+    /// Configured rules available for lookup.
     pub fn rules(&self) -> Vec<&Rule> {
         let mut out = Vec::new();
         if let Some(rule) = &self.command_rule {
@@ -78,7 +67,7 @@ impl TaskRuleResolution {
     }
 }
 
-/// 对应 `TaskRuleResolver`：按「普通消息」的优先级解析命令级与位置参数级规则。
+/// Resolves task commands to matching rules.
 pub struct TaskRuleResolver<'a> {
     config: &'a KoiConfig,
 }
@@ -94,7 +83,7 @@ impl<'a> TaskRuleResolver<'a> {
         Self { config }
     }
 
-    /// 对应 `resolve(command, first_argument)`。
+    /// Resolves the rule for this command.
     pub fn resolve(&self, command: &str, first_argument: Option<&str>) -> TaskRuleResolution {
         let command_cfg = self.config.bot.commands.iter().find(|c| c.name == command).cloned();
         let command_rule = command_cfg.as_ref().and_then(|cfg| self.get_rule(cfg.rule.as_deref()));
@@ -106,7 +95,7 @@ impl<'a> TaskRuleResolver<'a> {
         }
     }
 
-    /// 对应 `_get_rule` / `RuleList.get`：按名线性查找；空名返回 `None`。
+    /// Looks up a rule by name.
     fn get_rule(&self, name: Option<&str>) -> Option<Rule> {
         let name = name?;
         if name.is_empty() {
@@ -124,7 +113,7 @@ impl<'a> TaskRuleResolver<'a> {
 // 构建错误
 // ---------------------------------------------------------------------------
 
-/// 构建失败原因。对应原版抛出的 `ValueError` / `PermissionError`。
+/// Error encountered while building a task request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskBuildError {
     /// `ValueError`：文案直接来自语言包（如 `parse_url_err`）。
@@ -147,7 +136,7 @@ impl std::error::Error for TaskBuildError {}
 // 调用描述
 // ---------------------------------------------------------------------------
 
-/// 回复消息里的文档（作为订阅来源，原版 `document.file_id` / `file_unique_id`）。
+/// Telegram document used as a subscription source.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskDocument {
     pub file_id: Option<String>,
@@ -155,7 +144,7 @@ pub struct TaskDocument {
 }
 
 impl TaskDocument {
-    /// 对应 `_document_id`。
+    /// Telegram identifier of the source document.
     pub fn document_id(&self) -> Option<String> {
         self.file_id
             .clone()
@@ -164,7 +153,7 @@ impl TaskDocument {
     }
 }
 
-/// 对应 `TaskInvocation`：前端无关的任务调用描述。
+/// Command and message context used to construct a task.
 #[derive(Debug, Clone, Default)]
 pub struct TaskInvocation {
     pub actor_id: Option<i64>,
@@ -172,7 +161,7 @@ pub struct TaskInvocation {
     pub arguments: Vec<String>,
     pub options: Value,
     pub text: String,
-    /// 回复消息的文本（位置参数缺失时的 URL 兜底来源，对应 `reply_text`）。
+    /// Text from the message being replied to.
     pub reply_text: Option<String>,
     /// 回复消息里的文档。
     pub document: Option<TaskDocument>,
@@ -182,7 +171,7 @@ pub struct TaskInvocation {
 // 构建结果
 // ---------------------------------------------------------------------------
 
-/// 对应 `TaskRequestBuildResult`。
+/// Request and related information produced by the task builder.
 #[derive(Debug, Clone)]
 pub struct TaskRequestBuildResult {
     pub request: TaskRequest,
@@ -192,7 +181,7 @@ pub struct TaskRequestBuildResult {
 }
 
 impl TaskRequestBuildResult {
-    /// 对应 `materialize`：把选中的测项与后端落到请求上。
+    /// Materializes the request from the resolved task inputs.
     pub fn materialize(&mut self, config: &KoiConfig) {
         self.request.merge_items(&self.selected_items, config);
         let parsed = config.slaveConfig.parsed_slaves();
@@ -206,7 +195,7 @@ impl TaskRequestBuildResult {
 // 构建器
 // ---------------------------------------------------------------------------
 
-/// 对应 `TaskRequestBuilder`。
+/// Resolves task inputs from commands and message context.
 pub struct TaskRequestBuilder<'a> {
     config: &'a KoiConfig,
     language: &'a LanguagePack,
@@ -227,7 +216,7 @@ impl<'a> TaskRequestBuilder<'a> {
         self.language.get_or(key, fallback).to_string()
     }
 
-    /// 对应 `build(..., enforce_rule_owner=True, materialize=True)`。
+    /// Builds a task request from an invocation.
     pub fn build(
         &self,
         invocation: &TaskInvocation,
@@ -236,7 +225,7 @@ impl<'a> TaskRequestBuilder<'a> {
         self.build_with(invocation, request, true, true)
     }
 
-    /// 对应 `build`：完整参数版。
+    /// Builds a request with the supplied options.
     pub fn build_with(
         &self,
         invocation: &TaskInvocation,
@@ -292,7 +281,7 @@ impl<'a> TaskRequestBuilder<'a> {
         Ok(result)
     }
 
-    /// 对应原版 `_is_explicit_source`：只把带 scheme 的参数视为订阅源。
+    /// Treats only arguments with a URI scheme as explicit subscription sources.
     fn is_explicit_source(value: &str) -> bool {
         value.contains("://") || koipy_core::cleaner::parse_url(value, None).is_some()
     }
@@ -302,12 +291,12 @@ impl<'a> TaskRequestBuilder<'a> {
         self.config.rules.iter().any(|rule| rule.name.as_deref() == Some(value))
     }
 
-    /// 对应 `build_guest`。
+    /// Builds a task request for a guest.
     pub fn build_guest(&self, invocation: &TaskInvocation) -> Result<TaskRequest, TaskBuildError> {
         Ok(self.build(invocation, None)?.request)
     }
 
-    /// 对应 `_initialize_request`。
+    /// Initializes a request with the invocation details.
     fn initialize_request(&self, req: &mut TaskRequest, invocation: &TaskInvocation, command_cfg: Option<&Command>) {
         req.command = Some(invocation.command.clone());
         req.task.creator = invocation.actor_id;
@@ -324,7 +313,7 @@ impl<'a> TaskRequestBuilder<'a> {
         req.task.addons.insert("is_invite".to_string(), Value::Bool(false));
     }
 
-    /// 对应 `_apply_runtime`：profile 默认 → 规则 runtime → 命令选项 → 位置参数过滤器。
+    /// Applies runtime options to the task.
     fn apply_runtime(
         &self,
         req: &mut TaskRequest,
@@ -344,7 +333,6 @@ impl<'a> TaskRequestBuilder<'a> {
             }
         }
 
-        // 对应 `option_fields` 映射表（顺序不影响结果）。
         const OPTION_FIELDS: [&str; 8] = [
             "sort", "thread", "duration", "output", "realtime", "nocvt", "include", "exclude",
         ];
@@ -363,7 +351,7 @@ impl<'a> TaskRequestBuilder<'a> {
         }
     }
 
-    /// 对应 `parse_positional_source` + `_resolve_source`。
+    /// Resolves the subscription source from the command and its reply.
     fn resolve_source(
         &self,
         req: &mut TaskRequest,
@@ -413,7 +401,7 @@ impl<'a> TaskRequestBuilder<'a> {
         Ok(())
     }
 
-    /// 对应 `_resolve_items_and_slaves`。
+    /// Determines the selected test items and backends.
     fn resolve_items_and_slaves(
         &self,
         rules: &[&Rule],
@@ -426,7 +414,6 @@ impl<'a> TaskRequestBuilder<'a> {
                 selected_items = rule.script.clone();
             }
         }
-        // 对应原版：`if profile.sort and profile_items: items` / `elif not selected: items`。
         if (profile.sort.is_some() && !profile.items.is_empty()) || selected_items.is_empty() {
             selected_items = profile.items.clone();
         }
@@ -463,7 +450,7 @@ impl<'a> TaskRequestBuilder<'a> {
         (selected_items, slave_ids)
     }
 
-    /// 对应 `_check_rule_owner`。
+    /// Checks whether the caller may use the selected rule.
     fn check_rule_owner(&self, rule: &Rule, actor_id: Option<i64>) -> Result<(), TaskBuildError> {
         let actor = actor_id.unwrap_or(-1);
         if !crate::filters::is_admin_actor(&self.config.admin, actor, None) && rule.owner != Some(actor) {
@@ -473,7 +460,7 @@ impl<'a> TaskRequestBuilder<'a> {
     }
 }
 
-/// 从 `ParsedSlave` 取 id（对应 `slave.id`）。
+/// Extracts the backend identifier.
 fn slave_id_of(slave: &koipy_core::config::ParsedSlave) -> Option<&str> {
     match slave {
         koipy_core::config::ParsedSlave::MiaoSpeed(s) => s.id.as_deref(),
@@ -481,7 +468,7 @@ fn slave_id_of(slave: &koipy_core::config::ParsedSlave) -> Option<&str> {
     }
 }
 
-/// 把 `parse_command_option` 的一项写进 runtime（对应 `setattr(runtime, field, value)`）。
+/// Applies a single option to the request.
 fn apply_option_field(rt: &mut crate::miaospeed::task_types::SlaveRuntimeOption, option_name: &str, value: &Value) {
     let as_int = |v: &Value| {
         v.as_i64()
@@ -564,7 +551,7 @@ mod tests {
         }
     }
 
-    /// 普通消息路径：`enforce_rule_owner=False`（与原版 `process()` 一致）。
+    /// Builds a regular chat request without enforcing rule ownership.
     fn build(config: &KoiConfig, inv: &TaskInvocation) -> TaskRequestBuildResult {
         let lang = builtin_language();
         TaskRequestBuilder::new(config, &lang)
@@ -572,7 +559,7 @@ mod tests {
             .expect("应构建成功")
     }
 
-    /// 对应 `BUILTIN_TASK_PROFILES`：test 为空，analyze/topo 带 sort，speed/uspeed 带测项。
+    /// Checks the presets for built-in task commands.
     #[test]
     fn builtin_task_profiles_match_python() {
         assert_eq!(get_builtin_task_profile("test"), TaskProfile::default());
@@ -624,7 +611,6 @@ mod tests {
         assert!(resolver.resolve("test", Some("")).positional_rule.is_none());
         assert!(resolver.resolve("test", None).positional_rule.is_none());
         assert!(resolver.resolve("test", Some("nope")).positional_rule.is_none());
-        // 没有对应 Command 时命令级规则为空
         assert!(resolver.resolve("other", Some("posrule")).command_rule.is_none());
     }
 
@@ -648,11 +634,10 @@ mod tests {
     fn positional_url_is_parsed() {
         let result = build(&base_config(), &invocation("test", &["https://a.b/sub?x=1"]));
         assert_eq!(result.request.task.url, "https://a.b/sub?x=1");
-        // 对应原版 `parse_site`：取域名后缀并加 `*.` 前缀（如 network.tw → *.tw）。
         assert_eq!(result.request.task.site, "*.b");
     }
 
-    /// 没有 URL 也没有文档 → `parse_url_err`（对应原版 `_resolve_source` 抛 ValueError）。
+    /// Checks that a request without a subscription source is rejected.
     #[test]
     fn missing_source_is_invalid() {
         let lang = builtin_language();

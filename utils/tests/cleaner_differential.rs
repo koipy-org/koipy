@@ -1,7 +1,4 @@
-//! cleaner 差分测试：比对 Rust `koipy_core::cleaner` 与 Python 基线。
-//!
-//! 基线由 `tests/oracle/cleaner_oracle.py` 在 `$KOIPY_PY` 下生成，
-//! 输出 `tests/fixtures/cleaner_baseline.json`（含 `input_sha256` 防漂移）。
+//! Checks subscription cleaning and URL handling against saved examples.
 
 #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 

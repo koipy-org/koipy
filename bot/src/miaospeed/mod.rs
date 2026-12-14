@@ -1,16 +1,4 @@
-//! MS-03：单后端执行 / 进度 / 取消（对应 Python `bot/miaospeed/*`）。
-//!
-//! - [`domain`]      ← `bot/miaospeed/domain.py`
-//! - [`task_types`]  ← `utils/types/task.py`（任务层类型）
-//! - [`request`]     ← `bot/miaospeed/request.py`
-//! - [`connections`] ← `bot/miaospeed/connections.py`
-//! - [`client`]      ← `bot/miaospeed/client.py`
-//! - [`results`]     ← `bot/miaospeed/results.py`（累加器部分）
-//! - [`progress`]    ← `bot/miaospeed/progress.py`
-//! - [`service`]     ← `bot/miaospeed/service.py`
-//! - [`ui`]          ← `bot/miaospeed/ui.py`
-//!
-//! 多后端编排（`bot/backend.py`）在 [`crate::backend`]。
+//! Coordinates Miaospeed requests, execution, progress, and delivery.
 
 pub mod client;
 pub mod connections;

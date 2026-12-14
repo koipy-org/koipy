@@ -1,8 +1,4 @@
-//! 订阅安全模块，对应 Python 的 `utils/safe.py`（SEC-01）。
-//!
-//! age X25519 解密为逐行移植；错误分类与原版一致：
-//! `AgeError::Format` ≙ `AgeFormatError`，`AgeError::Decrypt` ≙ `AgeDecryptError`，
-//! 两者同属 `AgeCryptoError` 家族。
+//! Handles encrypted subscription content and supporting key formats.
 
 use base64::Engine;
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
@@ -28,8 +24,7 @@ const WRAPPED_FILE_KEY_SIZE: usize = FILE_KEY_SIZE + CHUNK_TAG_SIZE;
 const BASE64_HEADER_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const BECH32_CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
-/// `AgeCryptoError` 家族。Python 侧调用方统一捕获 `AgeCryptoError`，
-/// Rust 侧两个变体即可覆盖同一集合。
+/// Error encountered during age decryption.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AgeError {
     #[error("{0}")]
@@ -72,7 +67,7 @@ pub fn is_age_binary(data: &[u8]) -> bool {
     data.starts_with(AGE_BINARY_HEADER)
 }
 
-/// 对应 `decrypt_age_if_needed`：armored 就解，binary 报格式错误，其余原样返回。
+/// Decrypts age content and passes through unencrypted data.
 pub fn decrypt_age_if_needed(data: &[u8], secret_key: &str) -> AgeResult<Vec<u8>> {
     if is_age_armored(data) {
         if secret_key.is_empty() {
@@ -167,7 +162,7 @@ fn decode_ascii_armor(data: &[u8]) -> AgeResult<Vec<u8>> {
     Ok(decoded)
 }
 
-/// Python `bytes.splitlines()`：按 `\r\n` / `\n` / `\r` 切，不含行尾。
+/// Splits text into lines across supported line endings.
 fn splitlines(data: &[u8]) -> Vec<&[u8]> {
     let mut lines = Vec::new();
     let mut start = 0;
@@ -530,12 +525,7 @@ fn convert_bits(data: &[u32], from_bits: u32, to_bits: u32, pad: bool) -> AgeRes
     Ok(ret)
 }
 
-// ---------------------------------------------------------------------------
-// 对称工具（resolve.py 依赖），对应 safe.py 的 fernet_decrypt / xor_text / sha256_32bytes
-// ---------------------------------------------------------------------------
-
-/// Fernet 解密（仅实现原版用到的 `fernet_decrypt`）。
-/// key 为 32 字节 url-safe base64：前 16 字节作 HMAC-SHA256 签名密钥，后 16 字节作 AES-128-CBC 密钥。
+/// Decrypts a Fernet message.
 pub fn fernet_decrypt(token: &str, key: &str) -> Result<Vec<u8>, &'static str> {
     let key_bytes = b64_url_decode(key).ok_or("invalid fernet key")?;
     if key_bytes.len() != 32 {
@@ -564,7 +554,7 @@ pub fn fernet_decrypt(token: &str, key: &str) -> Result<Vec<u8>, &'static str> {
     Ok(plaintext)
 }
 
-/// Python `base64.urlsafe_b64decode`（validate=False：丢弃非法字符，容忍缺 padding）。
+/// Decodes URL-safe base64 data.
 fn b64_url_decode(value: &str) -> Option<Vec<u8>> {
     let filtered: String = value
         .chars()
@@ -589,7 +579,7 @@ pub fn xor_text(text: &[u8], key: &str) -> Vec<u8> {
     text.iter().enumerate().map(|(i, c)| c ^ kb[i % kb.len()]).collect()
 }
 
-/// 对应 `gen_xor_key`：解出内置混淆 key（实测为 `1234567890123456`）。
+/// Decodes the embedded XOR key.
 pub fn gen_xor_key() -> String {
     const K: &str = "gAAAAABm_4FjusqGHkkjViQHFa10GJ2zMI36zQPyc_pgJPAeeZDfn95m0sVq1-GwghAS4G9MYg2oVO8UAOB96j7lMW7pguZYn8SOFcx4lGmPzmmQzCsjV9g=";
     const BASE_KEY: &str = "mRNnwgqSP6l7DZKzOGjJyOsWX6___NhNGgu6YWgWPKM=";
@@ -599,7 +589,7 @@ pub fn gen_xor_key() -> String {
     }
 }
 
-/// 对应 `sha256_32bytes`：SHA-256 十六进制摘要的前 32 个 ASCII 字符。
+/// Computes a 32-byte SHA-256 digest.
 pub fn sha256_32bytes(data: &str) -> Vec<u8> {
     let digest = Sha256::digest(data.as_bytes());
     let mut hex: Vec<u8> = digest.iter().flat_map(|b| format!("{:02x}", b).into_bytes()).collect();

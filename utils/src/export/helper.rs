@@ -1,9 +1,6 @@
-//! 对应 `utils/helper.py` 中绘图用到的两个纯函数：`atof` 与 `count_continuous_elements`。
+//! Parses numeric cell values and groups repeated entries.
 
-/// 对应 `AutoMata2`：逐字符状态机解析浮点数，非法字符截断。
-///
-/// 与原版一致：前导空白可跳过、首个符号位有效、第二个 `.` 进入 end 态、
-/// 非法字符直接进入 end 态（后续数字不再累计）。
+/// Parses a numeric prefix one character at a time.
 struct Automata2 {
     state: &'static str,
     integer_part: i64,
@@ -73,10 +70,7 @@ impl Automata2 {
     }
 }
 
-/// 对应 `helper.atof`：宽松的字符串转浮点。
-///
-/// 输入若本身是数字（调用方已在 `CellValue` 层面字符串化）不适用；
-/// 这里只处理字符串形态。非法输入返回 0.0（状态机天然如此）。
+/// Parses the leading number or returns zero when no number is present.
 pub fn atof(string: &str) -> f64 {
     let mut auto = Automata2::new();
     for c in string.chars() {
@@ -85,7 +79,7 @@ pub fn atof(string: &str) -> f64 {
     auto.sign as f64 * (auto.integer_part as f64 + auto.fractional_part as f64 / auto.fractional_scale as f64)
 }
 
-/// 对应 `helper.count_continuous_elements`：统计 `list[index]` 左右连续相等的元素数。
+/// Counts runs of adjacent equal values.
 pub fn count_continuous_elements<T: PartialEq>(l1: &[T], index: usize) -> (usize, usize) {
     if l1.is_empty() {
         return (0, 0);

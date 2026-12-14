@@ -1,4 +1,4 @@
-//! xtask 共享小工具：平台命名、git 元数据、目录复制、哈希、HTTP 下载。
+//! Provides platform names, Git metadata, file operations, and downloads for build tasks.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::process::Command as ProcCommand;
 
 use sha2::{Digest, Sha256};
 
-/// 平台/架构命名与 CI 产物对齐：amd64 / arm64，darwin 预留给 macOS。
+/// Returns the platform and architecture names used in release artifacts.
 pub fn platform_name() -> anyhow::Result<&'static str> {
     match std::env::consts::OS {
         "windows" => Ok("windows"),
@@ -25,7 +25,7 @@ pub fn arch_name() -> anyhow::Result<&'static str> {
 }
 
 pub fn git_commit() -> String {
-    // koipy-rust 可能未初始化 git（见 HANDOFF.md），拿不到就回退 unknown。
+    // Use a fallback when Git metadata is unavailable.
     let output = ProcCommand::new("git").args(["rev-parse", "HEAD"]).output();
     match output {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),

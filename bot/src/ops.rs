@@ -1,5 +1,4 @@
-//! OPS-01：运行期基础设施（文件日志、系统信息、优雅退出），对应原版
-//! `bot/init/init.py` 的 `init_dir` / 日志与退出相关部分。
+//! Configures logging and reports runtime information.
 
 use std::path::Path;
 
@@ -8,11 +7,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-/// 初始化日志：**同时输出到控制台与 `<data_dir>/logs/koipy.log.<date>`**。
-///
-/// 原版 loguru 默认打到 stderr，同时按天写文件；这里用两个 layer 复刻同一行为。
-/// 返回的 [`WorkerGuard`] 必须活到进程结束（drop 时会 flush 后台写入线程）。
-/// 无法创建日志目录时退化为仅控制台。
+/// Initializes the bot's logging destinations.
 #[must_use]
 pub fn init_logging(data_dir: &Path, level: &str) -> Option<WorkerGuard> {
     let logs_dir = data_dir.join("logs");
@@ -26,9 +21,6 @@ pub fn init_logging(data_dir: &Path, level: &str) -> Option<WorkerGuard> {
         return None;
     }
 
-    // 原版：`logger.add(Path(HOME_DIR) / 'logs/koipy_{time}.log', ..., rotation='7 days')`
-    // → 文件名是 `koipy_2026-10-12_00-44-32.log`（**以 .log 结尾**，每次启动一个新文件）。
-    // 这里复刻同名格式；loguru 的 7 天轮换暂未实现（差异见 known-issues）。
     let started = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
     let appender = tracing_appender::rolling::never(&logs_dir, format!("koipy_{started}.log"));
     let (writer, guard) = tracing_appender::non_blocking(appender);
@@ -44,9 +36,7 @@ pub fn init_logging(data_dir: &Path, level: &str) -> Option<WorkerGuard> {
     Some(guard)
 }
 
-/// 启动横幅：在日志系统就绪后立刻打印，让人一眼看出「进程起来了、在等什么」。
-///
-/// 原版启动只有零散日志，用户经常分不清「卡住」和「已就绪」；这里显式补上。
+/// Prints the startup banner with build information.
 pub fn print_startup_banner(data_dir: &Path, config_source: &str, telegram_ready: bool) {
     let line = "─".repeat(52);
     println!("{line}");
@@ -63,7 +53,7 @@ pub fn print_startup_banner(data_dir: &Path, config_source: &str, telegram_ready
     println!("{line}");
 }
 
-/// 系统信息行（原版 `/panel` 依赖 `platform` + `psutil`；这里用 std + /proc）。
+/// Formats system information for status reports.
 #[must_use]
 pub fn system_info_lines() -> Vec<(String, String)> {
     let mut lines = vec![

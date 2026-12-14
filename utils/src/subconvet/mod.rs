@@ -1,8 +1,4 @@
-//! 订阅解析与转换，对应 Python 的 `utils/subconvet/`。
-//!
-//! 已落地：[`parsers`]（订阅解析）、[`util`]（底层工具）、
-//! [`yaml_dump`]（PyYAML `safe_dump` 字节对齐输出）、
-//! [`producers`]（ClashMeta / JSON 产出）、[`converter`]（本地转换总入口）。
+//! Parses proxy subscriptions and exports normalized nodes.
 
 pub mod converter;
 pub mod parsers;
@@ -20,13 +16,13 @@ pub use producers::{
 };
 pub use util::{Proxy, normalize_proxy};
 
-/// 对应 `errors.py` 的错误层级。
+/// Failure during subscription parsing or conversion.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SubConvertError {
     /// `ParseError`：订阅内容里解析不出任何有效节点。
     #[error("{0}")]
     Parse(String),
-    /// `UnsupportedTargetError`。
+    /// Indicates an unsupported output format.
     #[error("Unsupported target platform: {0}")]
     UnsupportedTarget(String),
     /// 解析层的错误透传。

@@ -1,4 +1,4 @@
-//! 构建元数据与本地打包（原版无对应脚本，为 PKG-01 的合理增强）。
+//! Collects build metadata and packages the local release.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,7 +49,6 @@ pub fn release_pack(output_dir: &Path, no_build: bool) -> anyhow::Result<()> {
         anyhow::bail!("--no-build 但找不到 {}", binary.display());
     }
 
-    // 组装：二进制 + resources/（布局同原版 Nuitka --include-data-dir）。
     fs::create_dir_all(output_dir)?;
     let stage = output_dir.join(&tag);
     if stage.exists() {

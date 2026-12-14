@@ -1,13 +1,9 @@
-//! Api 常量（对应 Python `bot/api.py`）。
-//!
-//! Telegram 的 callback_data 硬限制 64 字节；原版在模块导入时对所有常量做长度
-//! 检查（`Api.check()`，超长直接抛 ValueError）。Rust 侧以单元测试固化同等的
-//! 「导入期断言」：任何常量超过 [`MAX_API_TEXT_LEN`] 都会让测试红掉。
+//! Defines callback routes and checks their encoded lengths.
 
 /// 最大 API 文本长度（Telegram callback_data 的 64 字节上限）。
 pub const MAX_API_TEXT_LEN: usize = 64;
 
-/// callback API 常量表（字段名与值逐字对照 Python `_Api` 类属性）。
+/// Callback paths recognized by the bot.
 #[derive(Debug)]
 pub struct Api;
 
@@ -71,7 +67,7 @@ impl Api {
     pub const LICENSE_ABOUT: &str = "/api/license/about";
 }
 
-/// 全量常量的长度检查（对应 Python `Api.check()` 的导入期断言）。
+/// Checks all callback constants against the length limit.
 pub fn check() -> Result<(), String> {
     const ALL: &[(&str, &str)] = &[
         ("guest", Api::GUEST),
@@ -153,7 +149,7 @@ mod tests {
         check().unwrap_or_else(|e| panic!("Api.check 失败: {e}"));
     }
 
-    /// 常量值抽查：与 Python `_Api` 逐字一致。
+    /// Checks representative callback paths.
     #[test]
     fn spot_check_values() {
         assert_eq!(Api::SCRIPT, "/api/script?show=");

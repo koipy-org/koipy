@@ -1,8 +1,4 @@
-//! 配置查找与加载，对应原版 `bot/config.py` 的启动顺序。
-//!
-//! 查找顺序（与 `MIGRATION_PLAN.md` 2.1 一致）：
-//! `config.yaml` -> `config.yaml.backup` -> `config.yml` ->
-//! 同时存在 `KOIPY_LICENSE` + `KOIPY_BOT_TOKEN` 环境变量。
+//! Locates configuration files and resolves Telegram credentials.
 
 use std::path::{Path, PathBuf};
 
@@ -31,7 +27,7 @@ impl std::fmt::Display for ConfigSource {
     }
 }
 
-/// 按原版顺序列出候选配置文件。
+/// Lists candidate configuration paths in search order.
 pub fn default_candidates(dir: impl AsRef<Path>) -> Vec<PathBuf> {
     let dir = dir.as_ref();
     vec![
@@ -54,7 +50,7 @@ pub fn load_file(path: impl AsRef<Path>) -> crate::Result<LoadedConfig> {
     })
 }
 
-/// 按原版顺序在目录里查找并加载；都找不到时回退到环境变量。
+/// Loads configuration from the given directory.
 pub fn load_from_dir(dir: impl AsRef<Path>) -> crate::Result<LoadedConfig> {
     for candidate in default_candidates(&dir) {
         if candidate.is_file() {
@@ -64,9 +60,7 @@ pub fn load_from_dir(dir: impl AsRef<Path>) -> crate::Result<LoadedConfig> {
     load_from_env()
 }
 
-/// 从 `KOIPY_LICENSE` / `KOIPY_BOT_TOKEN` 构造最小配置。
-///
-/// 与原版一致：**两个变量都必须存在**才算可用；否则报错并提示候选路径。
+/// Builds configuration from environment variables.
 pub fn load_from_env() -> crate::Result<LoadedConfig> {
     let license = std::env::var("KOIPY_LICENSE").ok().filter(|s| !s.trim().is_empty());
     let token = std::env::var("KOIPY_BOT_TOKEN").ok().filter(|s| !s.trim().is_empty());
@@ -97,10 +91,7 @@ pub fn load_from_env() -> crate::Result<LoadedConfig> {
     }
 }
 
-/// 内置的开发者 App 凭据，对应原版 `bot/config.py` 的 `DEFAULT_APP_ID` / `DEFAULT_APP_HASH`。
-///
-/// 原版把数字/字符串拆开写是为了避开明文扫描；这里沿用同样的写法。
-/// 配置里 `bot.api-id` / `bot.api-hash` 留空时回退到这两个值。
+/// Default Telegram application ID.
 pub const DEFAULT_APP_ID: i32 = 12700000 + 6503;
 pub const DEFAULT_APP_HASH: &str = concat!("4344a75f9ae9d1d", "03f577b61e7313884");
 
@@ -113,8 +104,7 @@ pub struct BotCredentials {
 }
 
 impl BotCredentials {
-    /// 从配置里取凭据。`api-id` / `api-hash` 留空时回退到内置默认值（与原版一致），
-    /// 只有 `bot-token` 是必填。
+    /// Loads Telegram credentials using built-in application defaults when omitted.
     pub fn from_config(bot: &BotCfg) -> crate::Result<Self> {
         let token = bot.bot_token.as_deref().unwrap_or("").trim();
         if token.is_empty() {

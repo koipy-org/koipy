@@ -1,9 +1,6 @@
 # syntax=docker/dockerfile:1
 
-# 多阶段构建：rust:1-slim（bookworm）编译 → debian:12-slim 运行。
-# TLS 全栈为 rustls（无 openssl 链接依赖），运行镜像只需 ca-certificates。
-# 与原版（ubuntu:24.04 + Nuitka 产物 300-450 MB）相比，
-# 本镜像约 130 MB（debian slim ~75 MB + 二进制 ~4 MB + resources ~42 MB）。
+# Build Koipy with Rust and run the binary in a slim Debian image.
 
 FROM rust:1-slim AS builder
 
@@ -36,7 +33,7 @@ RUN apt-get update && \
 COPY --from=builder /build/target/release/koipy /app/koipy
 COPY resources /app/resources
 
-# 非 root 运行（MIGRATION_PLAN.md 11 节发布清单要求容器非 root）。
+# Run the bot as an unprivileged user.
 RUN useradd --system --uid 1000 koipy && \
     mkdir -p /app/data && \
     chown -R koipy:koipy /app

@@ -51,12 +51,12 @@ regex = "1"
 percent-encoding = "2"
 url = "2"
 
-# --- http client (SUB-01 订阅拉取 / 黑名单 / 下载) ---
+# HTTP requests for subscriptions, blocklists, and downloads.
 reqwest = { version = "0.13", features = ["socks"] }
-# emoji 资源包（twemoji zip）下载后解压用（对应原版 `shutil.unpack_archive`）。
+# Extracts downloaded Twemoji archives.
 zip = { version = "4", default-features = false, features = ["deflate"] }
 
-# --- websocket client (MS-02 miaospeed 传输层) ---
+# WebSocket transport for Miaospeed.
 tokio-tungstenite = { version = "0.30", default-features = false, features = [
     "connect",
     "rustls-tls-native-roots",
@@ -65,14 +65,14 @@ rustls = "0.23"
 rustls-pemfile = "2.2"
 rustls-native-certs = "0.8"
 
-# --- http server (WEB-01/02 配置 API) ---
+# HTTP server for the configuration API.
 hyper = { version = "1", default-features = false, features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
 tokio-rustls = "0.26"
 
-# --- 文件日志（OPS-01，tracing 生态）---
+# File logging for tracing events.
 tracing-appender = "0.2"
 
 # --- time ---

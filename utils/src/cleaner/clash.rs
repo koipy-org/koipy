@@ -1,4 +1,4 @@
-//! `ClashCleaner`，对应 Python `utils/cleaner.py` 的同名类。
+//! Parses Clash subscriptions and filters proxy nodes.
 
 use std::sync::OnceLock;
 
@@ -6,10 +6,10 @@ use regex::Regex;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use serde_yaml::{Mapping, Value};
 
-/// 对应 `PASS_INFO_PATTERN`：ninja 订阅用注释下发 pass 层参数。
+/// Pattern for pass parameters embedded in subscription comments.
 const PASS_INFO_PATTERN: &str = r"(?m)^[ \t]*#!PASS-INFO[ \t]+\S+[ \t]*$";
 
-/// 对应 `SUPPORT_PROXY_TYPE`（mihomo 支持的节点类型白名单）。
+/// Proxy protocols accepted by the cleaner.
 pub const SUPPORT_PROXY_TYPE: &[&str] = &[
     "http",
     "socks5",
@@ -51,12 +51,12 @@ pub struct ClashCleaner {
     pub yaml: Value,
     pub unsupport_type: Vec<String>,
     pub ignore_unsupport_proxy_type: bool,
-    /// 对应 `pass_info`：订阅原文里第一条 pass-info 注释。
+    /// Pass parameters extracted from subscription comments.
     pub pass_info: Option<String>,
 }
 
 impl ClashCleaner {
-    /// 对应 `__init__`。
+    /// Creates a cleaner for a Clash subscription.
     pub fn new(_config: Option<&str>, strict_mode: bool) -> Self {
         let mut cleaner = Self {
             yaml: Value::Mapping(Mapping::new()),
@@ -79,12 +79,12 @@ impl ClashCleaner {
         cleaner
     }
 
-    /// 对应 `notag`：去除制表符（yaml 反序列化不允许制表符出现在标量以外的地方）。
+    /// Replaces each tab with two spaces before parsing YAML.
     pub fn notag(config: &str) -> String {
         config.replace('\t', "  ")
     }
 
-    /// 对应 `read_raw_text` 的 str 分支：路径读文件，其余原样返回。
+    /// Reads inline text or a file and strips the byte order mark.
     pub fn read_raw_text(data: &str) -> String {
         let raw = if super::is_valid_path(data) {
             std::fs::read_to_string(data).unwrap_or_default()
@@ -94,7 +94,7 @@ impl ClashCleaner {
         Self::strip_bom(&raw)
     }
 
-    /// 对应 `read_raw_text` 的 bytes 分支：`utf-8-sig` + `errors=replace`。
+    /// Reads the subscription as bytes.
     pub fn read_raw_bytes(data: &[u8]) -> String {
         Self::strip_bom(&String::from_utf8_lossy(data))
     }
@@ -103,12 +103,12 @@ impl ClashCleaner {
         text.strip_prefix('\u{FEFF}').unwrap_or(text).to_string()
     }
 
-    /// 对应 `extract_pass_info`：返回第一条 ninja pass-info 注释行。
+    /// Extracts pass parameters from subscription comments.
     pub fn extract_pass_info(text: &str) -> Option<String> {
         pass_info_regex()?.find(text).map(|m| m.as_str().trim().to_string())
     }
 
-    /// 对应 `extras`：收集按协议划分的附加参数。
+    /// Groups additional parameters by protocol.
     pub fn extras(&self) -> JsonMap<String, JsonValue> {
         let mut extra = JsonMap::new();
         if let Some(pass_info) = &self.pass_info {
@@ -119,7 +119,7 @@ impl ClashCleaner {
         extra
     }
 
-    /// 对应 `load`。
+    /// Loads the subscription into the cleaner.
     pub fn load(&mut self, data: &str) {
         let raw = Self::read_raw_text(data);
         self.pass_info = Self::extract_pass_info(&raw);
@@ -137,7 +137,7 @@ impl ClashCleaner {
             match serde_yaml::from_str(&raw) {
                 Ok(value) => Some(value),
                 Err(_) => {
-                    // 对应 yaml.MarkedYAMLError 的重试路径：把 \t 换成两个空格再试。
+                    // Retry with tabs expanded to spaces if YAML parsing fails.
                     match serde_yaml::from_str(&Self::notag(&raw)) {
                         Ok(value) => Some(value),
                         Err(error) => {
@@ -154,7 +154,7 @@ impl ClashCleaner {
         }
     }
 
-    /// 对应 `check`。
+    /// Initializes an empty mapping or validates the proxy list.
     pub fn check(&mut self) {
         if self.yaml.is_null() {
             self.yaml = Value::Mapping(Mapping::new());
@@ -163,7 +163,7 @@ impl ClashCleaner {
         self.check_proxy();
     }
 
-    /// 对应 `set_proxies`：覆写里面的 proxies 键。
+    /// Replaces the subscription's proxy list.
     pub fn set_proxies(&mut self, proxyinfo: Vec<Value>) {
         if let Some(map) = self.yaml.as_mapping_mut() {
             map.insert(Value::String("proxies".to_string()), Value::Sequence(proxyinfo));
@@ -176,14 +176,7 @@ impl ClashCleaner {
             .and_then(|map| map.get(Value::String("proxies".to_string())))
     }
 
-    /// 对应 `check_proxy`。
-    ///
-    /// 注意原版行为：
-    /// - 任何一个 dict 节点缺 `name` / `type` 都会让整次清洗中途抛 KeyError，
-    ///   `proxies` 键保持原样（已清洗的部分全部丢弃）。
-    /// - `proxies` 是字符串时 Python 按「迭代字符」处理，结果是空列表；
-    ///   是映射时按「迭代键」处理，结果同样是空列表；
-    ///   是标量（int / bool / None…）时抛 TypeError，保持原样。
+    /// Filters unsupported proxies and preserves the input if a node lacks a required field.
     pub fn check_proxy(&mut self) {
         let mut items: Vec<Value> = match self.proxies_entry() {
             Some(Value::Sequence(seq)) => seq.clone(),
@@ -247,7 +240,7 @@ impl ClashCleaner {
         }
     }
 
-    /// 对应 `dns` property。
+    /// Reads the subscription's DNS settings.
     pub fn dns(&self) -> Value {
         self.yaml
             .as_mapping()
@@ -256,7 +249,7 @@ impl ClashCleaner {
             .unwrap_or_else(|| Value::Mapping(Mapping::new()))
     }
 
-    /// 对应 `hosts` property。
+    /// Reads the subscription's host mappings.
     pub fn hosts(&self) -> Value {
         self.yaml
             .as_mapping()
@@ -265,7 +258,7 @@ impl ClashCleaner {
             .unwrap_or_else(|| Value::Mapping(Mapping::new()))
     }
 
-    /// 对应 `get_proxies`：获取整个代理信息。
+    /// Returns the configured proxies.
     pub fn get_proxies(&self) -> Vec<Value> {
         match self.proxies_entry() {
             Some(Value::Sequence(seq)) => seq.clone(),
@@ -277,7 +270,7 @@ impl ClashCleaner {
         }
     }
 
-    /// 对应 `nodes_name`：获取节点名。
+    /// Lists proxy names in subscription order.
     pub fn nodes_name(&self) -> Option<Vec<String>> {
         let Some(Value::Sequence(seq)) = self.proxies_entry() else {
             return None;
@@ -289,17 +282,13 @@ impl ClashCleaner {
                     let name = map.get(Value::String("name".to_string()))?;
                     lis.push(crate::subconvet::producers::py_str(name));
                 }
-                // Python 里 `i['name']` 对非 dict 抛 TypeError
                 _ => return None,
             }
         }
         Some(lis)
     }
 
-    /// 对应 `node_filter`：节点过滤。
-    ///
-    /// 正常返回 `None`；include/exclude 不是合法正则时返回 `nodes_name()` 的结果
-    /// （可能是 `None`），且不修改任何状态。
+    /// Filters nodes by name and leaves the list unchanged for invalid patterns.
     pub fn node_filter(&mut self, include: &str, exclude: &str, issave: bool) -> Option<Vec<String>> {
         tracing::debug!("Node filter text>> included: {include}, excluded: {exclude}");
         let nodelist = self.get_proxies();
@@ -359,8 +348,7 @@ impl ClashCleaner {
         None
     }
 
-    /// 对应 `save`：`yaml.safe_dump(self.yaml, fp, encoding='utf-8')`
-    /// 即 `allow_unicode=False` + `sort_keys=True`。
+    /// Writes the cleaned subscription to disk.
     pub fn save(&self, save_path: &str) -> std::io::Result<()> {
         let content = super::super::subconvet::yaml_dump::dump(
             &self.yaml,
@@ -381,13 +369,11 @@ fn compile_pattern(pattern: &str) -> Result<Option<regex::Regex>, regex::Error> 
     }
 }
 
-/// 取节点名用于正则匹配；非 dict / 非 str 名称对应原版的异常路径。
+/// Extracts the node name used for pattern matching.
 fn node_name_for_regex(node: &Value) -> Option<String> {
     let map = node.as_mapping()?;
     match map.get(Value::String("name".to_string())) {
         Some(Value::String(name)) => Some(name.clone()),
-        // Python 的 `node.get('name', '')` 对非 str 值返回原值，
-        // 随后的 findall(非 str) 抛 TypeError → 走异常分支。
         Some(_) => None,
         None => Some(String::new()),
     }
@@ -430,7 +416,6 @@ mod tests {
         let yaml = format!("proxies:\n  - name: \"{long}\"\n    type: ss\n    server: a.com\n    port: 443\n");
         let cleaner = ClashCleaner::new(Some(&yaml), false);
         let names = cleaner.nodes_name().unwrap();
-        // Python: name[:124] + "..." → 127 个字符（128 只是触发阈值）
         assert_eq!(names[0].chars().count(), 127);
         assert!(names[0].ends_with("..."));
     }
@@ -455,7 +440,6 @@ mod tests {
     fn node_filter_invalid_regex_returns_names() {
         let yaml = "proxies:\n  - name: HK-01\n    type: ss\n    server: a.com\n    port: 443\n";
         let mut cleaner = ClashCleaner::new(Some(yaml), false);
-        // Rust 正则不支持反向引用，等价于 Python 侧的正则编译失败路径
         let out = cleaner.node_filter("(?P<x>a)\\1", "", false);
         assert_eq!(out, Some(vec!["HK-01".to_string()]));
         assert_eq!(cleaner.nodes_name().unwrap(), vec!["HK-01"]);

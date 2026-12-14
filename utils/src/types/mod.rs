@@ -1,4 +1,4 @@
-//! 从 Python `utils/types/` 移植的领域类型。
+//! Provides shared types for sessions, measurements, and subscriptions.
 
 pub mod cache;
 pub mod ipcheck;

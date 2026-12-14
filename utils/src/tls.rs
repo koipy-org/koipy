@@ -1,18 +1,4 @@
-//! 出站 TLS 信任策略：拒绝 eMudhra / emSign 体系的证书。
-//!
-//! 2026-10 eMudhra（emSign）的 8 张中间 CA 私钥被证实只用了 8 bit 熵
-//! （CVE-2026-111943），其中一张的私钥直接就是整数 4，任何人都能为任意域名
-//! 签发可验证的证书。Firefox / Chrome / Safari 已通过 OneCRL、CRLSet 全局屏蔽，
-//! 这里在 rustls 层做等价处理，覆盖 reqwest 与 miaospeed WS 两条出站链路。
-//!
-//! 只剔除根证书是不够的：这批中间 CA 还存在 Sectigo（AAA Certificate Services）
-//! 交叉签名的副本，攻击者可以只下发交叉签名那条链，锚点就是仍然受信任的
-//! Sectigo 根。所以必须在链验证阶段按证书内容拦截。
-//!
-//! 匹配依据是证书 DER 里是否出现 `emSign` / `eMudhra` 品牌串。攻击者无论怎么
-//! 组合，链里都必须带上那张私钥泄露的中间 CA 证书（下一跳的 issuer 必须等于
-//! 它的 subject），因此这个判据不会被绕过；代价是理论上存在误伤——某张完全
-//! 无关的证书若在 subject/SAN 里含这两个串也会被拒，方向上属于 fail-closed。
+//! Provides shared TLS settings for network clients.
 
 use std::sync::{Arc, OnceLock};
 

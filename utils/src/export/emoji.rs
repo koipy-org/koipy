@@ -1,13 +1,8 @@
-//! emoji 分词与 twemoji 本地源：对应 `pilmoji.helpers.to_nodes` 与
-//! `utils/myemoji.py::TwemojiLocalSource` 的文件查找逻辑。
+//! Splits text into emoji runs and locates local image assets.
 
 use std::path::{Path, PathBuf};
 
-/// emoji 全表：与 koipy venv 的 `emoji==1.7.0` `EMOJI_DATA` 键集一致（4702 项，按长度降序）。
-///
-/// 对应 dev 分支 `2dabfac`（fix: some emojis not rendering）：原版把 `pilmoji.to_nodes`
-/// 换成 `emoji.emoji_list`，而后者用 `EMOJI_DATA` 建 trie 做最长匹配 —— 表从原来的 3633 项
-/// 扩到 4702 项（补回 `#⃣` / `4⃣` 这类**不带 FE0F** 的 keycap 等 1069 个）。
+/// Emoji sequences recognized by the renderer.
 const EMOJI_LIST: &str = include_str!("../export_emoji_list.txt");
 
 use std::collections::{HashMap, HashSet};
@@ -50,19 +45,14 @@ pub fn is_emoji(s: &str) -> bool {
     emoji_table().contains(s)
 }
 
-/// 对应 `pilmoji.NodeType`：本仓库只用 text / emoji。
+/// Text or emoji segment ready for rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
     pub is_emoji: bool,
     pub content: String,
 }
 
-/// 对应 `RainbowDraw.split_nodes`（dev 分支 `2dabfac` 起原版不再用 `pilmoji.to_nodes`）：
-/// 按行拆分并对每行做 emoji 最长匹配分词。
-///
-/// 原版 `split_nodes` 用 `emoji.emoji_list` —— 它内部拿 `EMOJI_DATA` 建 trie、
-/// 从左到右**最长匹配**；这里等价地在每个位置从最长候选向下尝试。
-/// 前提是 [`EMOJI_LIST`] 与 `EMOJI_DATA` 键集一致（旧表少 1069 项，已按修复重生成）。
+/// Splits a string into text and emoji segments.
 pub fn to_nodes(text: &str) -> Vec<Vec<Node>> {
     let max_len = emoji_max_len();
     text.split('\n')
@@ -70,8 +60,7 @@ pub fn to_nodes(text: &str) -> Vec<Vec<Node>> {
             let line = line.strip_suffix('\r').unwrap_or(line);
             let chars: Vec<char> = line.chars().collect();
             let mut nodes: Vec<Node> = Vec::new();
-            // 候选字符串复用同一块堆缓冲：原先每个位置、每个候选长度都要
-            // 分配一次 String（长图里是数十万次堆分配）。
+            // Reuse the buffer across candidate emoji lengths.
             let mut cand = String::with_capacity(max_len * 4);
             let mut i = 0usize;
             while i < chars.len() {
@@ -81,7 +70,6 @@ pub fn to_nodes(text: &str) -> Vec<Vec<Node>> {
                 } else {
                     0
                 };
-                // 等价于正则的长度降序 alternation：先长后短。
                 for l in (1..=upper).rev() {
                     cand.clear();
                     cand.extend(chars[i..i + l].iter().copied());
@@ -93,8 +81,6 @@ pub fn to_nodes(text: &str) -> Vec<Vec<Node>> {
                 match matched {
                     Some(l) => {
                         let content: String = chars[i..i + l].iter().collect();
-                        // 相邻同类节点合并，保持与逐 node 推进的宽度语义一致：
-                        // 原版正则天然不会连续产出两个 emoji node，这里同理按单 node 处理。
                         nodes.push(Node {
                             is_emoji: true,
                             content,
@@ -138,25 +124,13 @@ pub fn to_nodes(text: &str) -> Vec<Vec<Node>> {
         .collect()
 }
 
-/// 对应 `TwemojiLocalSource.get_file_path`：`72x72` PNG 查找 + 回退链。
-///
-/// 原版路径是相对 CWD 的 `./resources/...`，这里由调用方传入资源根目录。
-///
-/// 回退顺序（对应 dev 分支 `2dabfac` 之后的实现）：
-/// 1. 原始码点直接命中；
-/// 2. **整体去掉 VARIATION_SELECTOR(0xFE0F)** 后命中；
-/// 3. **按 `asset_index` 反查真实文件名**（索引键同样是去 FE0F 的码点）；
-/// 4. 去掉倒数第二个码点（皮肤色修饰符）；
-/// 5. 再去掉最后一个（Combining Enclosing Keycap）。
-///
-/// 第 2/3 步是 `2dabfac` 新增的：全表扫下来有 **850 个 emoji** 靠它们才能定位到文件
-/// （例如 `👨‍❤‍👨` → 磁盘上是 `1f468-200d-2764-fe0f-200d-1f468.png`）。
+/// Resolves emoji images from a local Twemoji installation.
 #[derive(Debug)]
 pub struct TwemojiLocalSource {
     assets_dir: PathBuf,
 }
 
-/// 对应 `TwemojiLocalSource.VARIATION_SELECTOR`。
+/// Variation selector used in emoji sequences.
 const VARIATION_SELECTOR: u32 = 0xFE0F;
 
 /// 去 FE0F 的码点元组 → 磁盘文件名。
@@ -176,10 +150,7 @@ impl TwemojiLocalSource {
         }
     }
 
-    /// 对应 `asset_index()`：把目录下 `.png` 的文件名建成
-    /// 「去掉 FE0F 的码点元组 → 文件名」索引（同名先到先得，与原版 `setdefault` 一致）。
-    ///
-    /// 目录不存在时返回空索引（**不缓存空结果**，以便 emoji 资源包稍后下载完成）。
+    /// Indexes available emoji images for lookup.
     fn asset_index(&self) -> Arc<AssetIndex> {
         static CACHE: OnceLock<AssetIndexCache> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -194,7 +165,7 @@ impl TwemojiLocalSource {
         index
     }
 
-    /// 对应 `LocalSource.get_emoji`：文件存在才返回路径。
+    /// Resolves a Twemoji asset path for an emoji sequence.
     pub fn get_file_path(&self, emoji: &str) -> Option<PathBuf> {
         if emoji.is_empty() {
             return None;
@@ -273,8 +244,7 @@ fn build_asset_index(assets_dir: &Path) -> AssetIndex {
     index
 }
 
-/// 对应 `myemoji.OpenmojiLocalSource.get_file_path`：
-/// `resources/emoji/openmoji/{'04X' 码点 '-' 连接}.png`，无回退。
+/// Resolves emoji images from a local OpenMoji installation.
 #[derive(Debug)]
 pub struct OpenmojiLocalSource {
     assets_dir: PathBuf,
@@ -287,8 +257,7 @@ impl OpenmojiLocalSource {
         }
     }
 
-    /// 注意：Python 版 `get_file_path` **不检查文件存在性**（检查发生在
-    /// `LocalSource.get_emoji` 打开文件时），这里同样无条件返回拼接路径。
+    /// Resolves an OpenMoji asset path for an emoji sequence.
     pub fn get_file_path(&self, emoji: &str) -> Option<PathBuf> {
         let name = emoji
             .chars()
@@ -299,12 +268,7 @@ impl OpenmojiLocalSource {
     }
 }
 
-/// 对应 `KoiDraw.__init__` 里的
-/// `self.emoji_source = getattr(myemoji, _source) if _source in myemoji.__all__ else TwemojiLocalSource`。
-///
-/// 差异（已批准候选）：原版 11 个 `*PediaSource` 会按 emoji 逐个从
-/// `em-content.zobj.net` 下载 PNG（需要 `emoji.demojize` 的别名库）；
-/// Rust 侧渲染路径离线，不做网络取图，这些名字同样回退到 Twemoji 本地源。
+/// Provides emoji images to the text renderer.
 #[derive(Debug)]
 pub enum EmojiSource {
     Twemoji(TwemojiLocalSource),
@@ -327,7 +291,7 @@ impl EmojiSource {
         }
     }
 
-    /// 差分测试用：命中种类名（对应 `getattr(myemoji, name).__name__`）。
+    /// Returns the name of the active emoji provider.
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::Twemoji(_) => "TwemojiLocalSource",
@@ -336,16 +300,10 @@ impl EmojiSource {
     }
 }
 
-/// twemoji 资源包下载地址（对应原版 `TwemojiLocalSource._download_url`）。
+/// Download location for the Twemoji archive.
 pub const TWEMOJI_DOWNLOAD_URL: &str = "https://github.com/twitter/twemoji/archive/refs/tags/v14.0.2.zip";
 
-/// 对应 `bot/init/init.py::init_emoji`：`resources/emoji/twemoji` 不存在时下载并解压。
-///
-/// 返回 `true` 表示资源已就绪（本来就在，或下载解压成功）。
-/// `proxy` 对应原版 `CONFIG.network.httpProxy`。
-///
-/// 注意：本地 `resources/emoji` 仍保留（本地开发/测试用）；打包产物（zip/tar.gz）
-/// 会排除它，首次启动时由这里补齐。
+/// Installs Twemoji assets when they are missing.
 pub async fn ensure_twemoji(resources_dir: &Path, proxy: Option<&str>) -> bool {
     let emoji_dir = resources_dir.join("emoji");
     if emoji_dir.join("twemoji").is_dir() {
@@ -368,7 +326,6 @@ async fn download_and_extract_twemoji(resources_dir: &Path, proxy: Option<&str>)
     std::fs::create_dir_all(&emoji_dir).map_err(|e| format!("创建 {} 失败: {e}", emoji_dir.display()))?;
     let zip_path = emoji_dir.join("twemoji.zip");
 
-    // 对应原版 `ClientSession(headers={'user-agent': 'curl/8.0 koipy/1.0'})`。
     let mut builder = reqwest::Client::builder()
         .tls_backend_preconfigured((*crate::tls::reqwest_tls_config()).clone())
         .user_agent("curl/8.0 koipy/1.0")
@@ -395,10 +352,7 @@ async fn download_and_extract_twemoji(resources_dir: &Path, proxy: Option<&str>)
     result
 }
 
-/// 解压 zip，把顶层 `twemoji-<version>/` 的内容落到 `emoji/twemoji/`。
-///
-/// 对应原版 `init_emoji`：`unpack_archive` 到 `resources/emoji/` 后
-/// 把 `twemoji*` 目录重命名为 `twemoji`（这里直接按顶层组件剥掉，效果等价）。
+/// Extracts emoji assets from the Twemoji archive.
 fn extract_twemoji_zip(zip_path: &Path, emoji_dir: &Path) -> Result<(), String> {
     let file = std::fs::File::open(zip_path).map_err(|e| format!("打开 zip 失败: {e}"))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("读取 zip 失败: {e}"))?;
@@ -495,7 +449,7 @@ mod tests {
         assert!(p.to_string_lossy().ends_with("34-20e3.png"), "实际: {}", p.display());
     }
 
-    /// 不带 FE0F 的 keycap 也要在表里（旧表 3633 项时缺失 1069 个）。
+    /// Checks that keycaps without a variation selector are recognized.
     #[test]
     fn emoji_table_covers_unqualified_keycaps() {
         assert!(is_emoji("4⃣"));
@@ -516,7 +470,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 解压时剥掉顶层 `twemoji-<version>/`（对应原版 `init_emoji` 的重命名）。
+    /// Checks that extraction removes the archive's enclosing directory.
     #[test]
     fn extract_strips_top_level_dir() {
         use std::io::Write;

@@ -1,6 +1,4 @@
-//! 规则列表 / 详情 / 新建按钮（对应 2.1.1 `rule.py` 的 callback 键盘部分）。
-//!
-//! 纯函数，I/O 编排在 `telegram/callback.rs`。
+//! Builds keyboards for listing, inspecting, and creating rules.
 
 use koipy_core::config::model::Rule;
 use koipy_core::localization::LanguagePack;

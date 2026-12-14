@@ -1,5 +1,4 @@
-//! WebSocket 消息编辑队列与图片发送队列
-//! （对应 Python `bot/queue/ws_message.py`）。
+//! Queues task progress edits and image deliveries.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
@@ -7,9 +6,9 @@ use std::sync::Mutex;
 
 use crate::query::InlineButton;
 
-/// WS 消息编辑队列容量（原版 `WSMessageQueue(max_size=1000)`）。
+/// Maximum number of pending progress edits.
 pub const WS_QUEUE_MAX_SIZE: usize = 1000;
-/// 图片发送队列容量（原版 `ImageSendQueue(max_size=500)`）。
+/// Maximum number of queued images.
 pub const IMAGE_QUEUE_MAX_SIZE: usize = 500;
 
 /// WS 消息队列项。
@@ -46,7 +45,7 @@ impl WsMessageQueue {
         }
     }
 
-    /// 添加消息编辑任务；满了告警并丢弃（原版 `put_ws_message`）。
+    /// Queues an edit or logs and drops it when the queue is full.
     pub fn put(&self, item: WsMessageItem) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= self.max_size {
@@ -94,7 +93,7 @@ impl WsMessageQueue {
     }
 }
 
-/// 图片发送优先级（原版 `ImageSendPriority`：数值越小越优先）。
+/// Delivery priority for queued images.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ImageSendPriority {
     Urgent = 0,
@@ -149,7 +148,7 @@ impl PartialOrd for HeapEntry {
     }
 }
 
-/// 图片发送队列：优先队列机制，高优先级先发（原版 `ImageSendQueue`）。
+/// Pending images ordered by delivery priority.
 #[derive(Debug, Default)]
 pub struct ImageSendQueue {
     heap: Mutex<BinaryHeap<HeapEntry>>,
@@ -170,7 +169,7 @@ impl ImageSendQueue {
         heap.push(HeapEntry(item));
     }
 
-    /// 便捷方法（原版 `put_image`）。
+    /// Adds an image to the delivery queue.
     #[allow(clippy::too_many_arguments)]
     pub fn put_image(
         &self,
@@ -261,8 +260,6 @@ mod tests {
 
     #[test]
     fn ws_queue_dedup_inputs_are_drainable() {
-        // 原版的去重发生在 cron（同 (chat, msg) 只留最后一次）；
-        // 队列本身保持 FIFO，drain 返回全部。
         let q = WsMessageQueue::new(100);
         q.put_ws_message(1, 7, "v1", 0, None, 1);
         q.put_ws_message(1, 7, "v2", 0, None, 2);

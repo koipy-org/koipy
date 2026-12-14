@@ -1,20 +1,8 @@
-//! 配置键名规范化与空值清理，逐行对齐 Python 的 `BaseCFG.rename_to_obj`
-//! 与 `ConfigManager.remove_none_values`。
-//!
-//! 这两条规则决定了「配置文件读进来长什么样」和「写回去长什么样」，
-//! 是配置子系统里最容易出错、也最需要逐字对齐的部分。
+//! Converts between internal field names and exported configuration keys.
 
 use serde_yaml::{Mapping, Value};
 
-/// 对应 `BaseCFG.rename_to_obj(obj, reverse=False, keep_none=False)`。
-///
-/// - 非映射直接原样返回（**不递归、不拷贝**）。
-/// - `v is None and not keep_none` → 整个键被丢弃。
-/// - 非字符串键：保留键本身，但值仍然递归处理。
-/// - 键里含有分隔符时替换：默认 `-` → `_`；`reverse=true` 时 `_` → `-`。
-///
-/// ⚠️ 原版递归调用时**不传** `keep_none`，因此嵌套层永远按 `keep_none=false`
-/// 处理。这里必须保持一致。
+/// Renames fields for object serialization.
 pub fn rename_to_obj(value: &Value, reverse: bool, keep_none: bool) -> Value {
     let Value::Mapping(map) = value else {
         return value.clone();
@@ -27,7 +15,6 @@ pub fn rename_to_obj(value: &Value, reverse: bool, keep_none: bool) -> Value {
         if v.is_null() && !keep_none {
             continue;
         }
-        // 递归时不传 keep_none，与原版一致。
         let converted = rename_to_obj(v, reverse, false);
         match k {
             Value::String(key) => {
@@ -52,15 +39,7 @@ pub fn rename_to_internal(value: &Value) -> Value {
     rename_to_obj(value, false, false)
 }
 
-/// **深度**读取方向：在 [`rename_to_obj`] 的基础上**同时递归进序列**。
-///
-/// 为什么需要它：原版 `rename_to_obj` 遇到 list 会直接返回、不递归（见 OB-001），
-/// 但 `DictCFG.from_obj` 的第一行是 `obj = self.rename_to_obj(obj)` ——
-/// **每个 CFG 对象都会对自己那一层再规范化一次**。列表里的映射元素会由各自的
-/// CFG 对象（如 `Rule`、`Command`、`Slave`）规范化。
-///
-/// 因此「配置里所有映射的键最终都会被规范化」是原版的**净效果**，
-/// Rust 侧用一次性深度改名即可等价实现，无需复刻逐层调用的机制。
+/// Recursively converts external keys to internal field names.
 pub fn rename_to_internal_deep(value: &Value) -> Value {
     rename_deep(value, false, false)
 }
@@ -106,10 +85,7 @@ pub fn rename_to_yaml(value: &Value) -> Value {
     rename_to_obj(value, true, false)
 }
 
-/// 对应 `ConfigManager.remove_none_values`。
-///
-/// 与 `rename_to_obj` 的丢 null 不同，这里是**递归清理**，且有一条容易被忽略的规则：
-/// **清理后变空的映射会整体变成 null（从而被父级移除），但空序列会保留为空序列。**
+/// Removes null values from the configuration.
 pub fn remove_none_values(value: &Value) -> Value {
     remove_none_inner(value).unwrap_or(Value::Null)
 }
@@ -145,21 +121,13 @@ fn remove_none_inner(value: &Value) -> Option<Value> {
     }
 }
 
-/// 把任意 YAML 值转换成紧凑 JSON 文本，对应 `to_json` 里的
-/// `json.dumps(..., ensure_ascii=True, separators=(',', ':'))`。
-///
-/// `serde_json` 默认输出 UTF-8 原文，而 Python 在 `ensure_ascii=True` 下会把
-/// 所有非 ASCII 字符转义成 `\uXXXX`（含 UTF-16 代理对）。为了让导出的字节
-/// 与原版一致，这里在序列化后再做一次转义。
+/// Serializes a value as compact JSON.
 pub fn to_compact_json(value: &Value) -> serde_json::Result<String> {
     let json = yaml_to_json(value);
     Ok(ensure_ascii_escape(&serde_json::to_string(&json)?))
 }
 
-/// 生成用于差分比对的规范化 JSON：**键排序** + ensure_ascii + 紧凑分隔符。
-///
-/// 与 `to_compact_json` 的唯一区别是键会被排序，便于和 Python oracle
-/// (`json.dumps(..., sort_keys=True)`) 做逐字节比较。
+/// Produces deterministic JSON for comparisons.
 pub fn to_canonical_json(value: &Value) -> serde_json::Result<String> {
     let json = yaml_to_json_sorted(value);
     Ok(ensure_ascii_escape(&serde_json::to_string(&json)?))
@@ -190,10 +158,7 @@ fn yaml_to_json_sorted(value: &Value) -> serde_json::Value {
     }
 }
 
-/// 把字符串里所有非 ASCII 字符转义成 `\uXXXX`，规则与 Python `json.dumps` 一致。
-///
-/// JSON 输出中非 ASCII 只会出现在字符串字面量里，因此可以逐字符安全处理
-/// （反斜杠本身是 ASCII，不会被误伤）。
+/// Escapes non-ASCII characters in JSON strings.
 pub fn ensure_ascii_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -203,7 +168,6 @@ pub fn ensure_ascii_escape(text: &str) -> String {
         } else if cp <= 0xFFFF {
             out.push_str(&format!("\\u{cp:04x}"));
         } else {
-            // 基本多文种平面之外：输出 UTF-16 代理对
             let v = cp - 0x1_0000;
             let high = 0xD800 + (v >> 10);
             let low = 0xDC00 + (v & 0x3FF);
@@ -296,7 +260,6 @@ mod tests {
 
     #[test]
     fn keep_none_is_not_propagated_into_nested_mappings() {
-        // 原版递归调用不传 keep_none，所以嵌套层的 null 仍然被丢弃。
         let v = parse("outer:\n  inner: null\n  kept: 1\n");
         let out = rename_to_obj(&v, false, true);
         let Value::Mapping(map) = &out else {
@@ -332,7 +295,6 @@ mod tests {
 
     #[test]
     fn sequence_items_inside_a_mapping_are_not_renamed() {
-        // 原版只对 dict 递归；list 里的 dict 元素不会被处理（因为 list 不是 dict）。
         let v = parse("rules:\n  - rule-name: x\n");
         let out = rename_to_internal(&v);
         let Value::Mapping(map) = &out else {
@@ -377,8 +339,7 @@ mod tests {
 
     #[test]
     fn real_example_config_survives_a_round_trip() {
-        // 差分检查：example 配置读入（- → _、丢 null）再写出（_ → -），
-        // 顶层键集合必须与原始文件一致。
+        // Check that top-level keys survive the configuration round trip.
         let original = parse(EXAMPLE);
         let internal = rename_to_internal(&original);
         let back = rename_to_yaml(&internal);
@@ -432,7 +393,6 @@ mod tests {
 
     #[test]
     fn compact_json_escapes_non_ascii() {
-        // Python 侧 ensure_ascii=True 会把非 ASCII 转成 \uXXXX。
         let v = Value::String("节点".into());
         let text = to_compact_json(&v).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(text, "\"\\u8282\\u70b9\"");
@@ -440,7 +400,6 @@ mod tests {
 
     #[test]
     fn compact_json_escapes_astral_chars_as_surrogate_pairs() {
-        // Python: json.dumps('😀') == '"\\ud83d\\ude00"'
         let v = Value::String("😀".into());
         let text = to_compact_json(&v).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(text, "\"\\ud83d\\ude00\"");

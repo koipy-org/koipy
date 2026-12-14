@@ -1,10 +1,4 @@
-//! 首条私聊消息成为管理员，对应 Python `bot/impl/command/born.py`。
-//!
-//! 原版在启动时若 `CONFIG.admin` 为空，就注册一个「私聊首条消息」handler，
-//! 把发送者写入 `CONFIG.admin`、落盘并重启，然后移除自身。
-//! Rust 侧没有 pyrogram 那样的运行时 handler 注册，这里移植**判定逻辑**
-//! （[`promotion_target`]）与处理体（[`born`]）；「监听私聊首条消息」的接线
-//! 见 `// TODO:` 标记。
+//! Sets up the first administrator through a private message.
 
 use serde_yaml::Value;
 
@@ -14,11 +8,7 @@ use super::lang_text;
 use crate::command::{Action, Format, MessageContext};
 use crate::state::AppState;
 
-/// 判定「是否应把该发送者提升为管理员」，返回要写入的 UID。
-///
-/// 对应原版两处判断：
-/// - `if not bool(admin)`：仅当 admin 列表为空时才有 born 机会；
-/// - `if admin_id:`：发送者 ID 必须为真值（0 / 缺失视为无效）。
+/// Returns the sender ID eligible for initial administrator access.
 pub fn promotion_target(admin: &[Value], sender_id: Option<i64>) -> Option<i64> {
     if !admin.is_empty() {
         return None;
@@ -29,30 +19,18 @@ pub fn promotion_target(admin: &[Value], sender_id: Option<i64>) -> Option<i64> 
     }
 }
 
-/// 启动时的「born 待命」判定：`CONFIG.admin` 为空时，进程需要监听私聊首条消息
-/// 以确定管理员（对应原版启动时 `if not CONFIG.admin: app.add_handler(...)`）。
-///
-/// 入口（`app/src/main.rs`）用它决定是否打印待命提示；真正的消息处理由
-/// [`born`] 承担（接线点见其文档）。
+/// Enables administrator setup when the admin list is empty.
 pub fn born_armed(config: &KoiConfig) -> bool {
     config.admin.is_empty()
 }
 
-/// 对应 `born.py::waiting_born` 的判定 + 处理体。
-///
-/// 返回空 `Vec` 表示「不需要 born」：已有管理员，或发送者 ID 无效。
-///
-/// 接线点：`bot/src/telegram/mod.rs::handle_update` 的 `NewMessage` 分支
-/// （私聊且 [`born_armed`] 为真时先于一切其它 handler 执行，对应原版
-/// group=-100 的 `MessageHandler(waiting_born, filters.private)`）。
-/// 命中时返回管理员回复 + `Shutdown{restart:true}`。
+/// Registers the first eligible administrator and requests a restart.
 pub fn born(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let admin = state.config().admin.clone();
     let Some(admin_id) = promotion_target(&admin, ctx.sender_id) else {
         return Vec::new();
     };
 
-    // 对应 `CONFIG.admin.append(...)` + `CONFIG.reload(CONFIG_PATH)`。
     let mut config = (*state.config()).clone();
     config.admin.push(Value::from(admin_id));
     if let Err(err) = state.commit_config(config) {
@@ -60,8 +38,6 @@ pub fn born(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         return Vec::new();
     }
 
-    // 对应 `f"{lang.born_2}\n{lang.uid}: {admin_id}\n{lang.username}: {username}"`。
-    // Python 里 username 为 None 时 `f"{None}"` 得到 "None"，这里保持一致。
     let username = ctx.sender_username.clone().unwrap_or_else(|| "None".to_string());
     let text = format!(
         "{}\n{}: {}\n{}: {}",
@@ -73,7 +49,6 @@ pub fn born(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     );
     tracing::info!(admin_id = admin_id, "已初始化管理员");
 
-    // 原版最后 `await restart(client, message)` → 回 `lang.reboot2` 并重启。
     vec![
         Action::plain(text),
         Action::Shutdown {
@@ -117,7 +92,6 @@ mod tests {
 
     #[test]
     fn promotion_target_requires_empty_admin_and_truthy_id() {
-        // Python: `not bool(admin)` 且 `if admin_id:`。
         assert_eq!(promotion_target(&[], Some(42)), Some(42));
         assert_eq!(promotion_target(&[], None), None);
         assert_eq!(promotion_target(&[], Some(0)), None);
@@ -137,7 +111,6 @@ mod tests {
         let st = state(&[]);
         let actions = born(&ctx(Some(42), Some("bob")), &st);
 
-        // Python 实测文案：born_2 + UID + username。
         let expected = "✅初始化成功，您已被确定成管理员，已将您的身份写入到配置文件~\nUID: 42\n用户名: bob";
         match actions.first() {
             Some(Action::Reply { text, .. }) => assert_eq!(text, expected),

@@ -1,11 +1,4 @@
-//! 语言包，对应 Python 里「dataclass 字段 ↔ YAML 键」的映射。
-//!
-//! 原版用 dataclass 属性访问（`lang.Export_NodeName`），
-//! 而资源文件里的键用连字符（`Export-NodeName: ...`）。
-//! 加载规则：YAML 键的 `-` 全部替换为 `_`，即可用属性名查表。
-//!
-//! `refresh_lang()` 的行为是「用目标语言包**逐字段覆盖**当前语言包」，
-//! 因此缺失的键会保留旧值 —— Rust 侧用 [`LanguagePack::merge_over`] 表达。
+//! Loads, merges, and formats language pack entries.
 
 use std::path::Path;
 
@@ -37,9 +30,7 @@ impl LanguagePack {
         Self::default()
     }
 
-    /// 从 YAML 文本加载。
-    ///
-    /// 顶层必须是映射；标量值会被字符串化（原版假定全部是字符串）。
+    /// Parses a language pack from YAML.
     pub fn from_yaml_str(text: &str) -> Result<Self> {
         let value: Value = serde_yaml::from_str(text)?;
         let Value::Mapping(map) = value else {
@@ -73,17 +64,14 @@ impl LanguagePack {
         self.get(key).unwrap_or(fallback)
     }
 
-    /// 用另一个语言包逐字段覆盖自己，对应 `refresh_lang()` 的原地更新语义。
+    /// Applies this pack's entries over a fallback pack.
     pub fn merge_over(&mut self, other: &LanguagePack) {
         for (k, v) in &other.entries {
             self.entries.insert(k.clone(), v.clone());
         }
     }
 
-    /// 按原版语义渲染：取文案后套用位置占位符与颜色/emoji 标记。
-    ///
-    /// 键不存在时按原版行为渲染空串（原版会因为取到默认值而不会走到这里，
-    /// 因此这里显式暴露缺失，便于调用方记录日志）。
+    /// Renders a translated message with the supplied arguments.
     pub fn render(&self, key: &str, args: &[String]) -> LocMetadata {
         match self.get(key) {
             Some(raw) => parse_loc(raw, args),
@@ -109,7 +97,7 @@ impl LanguagePack {
         self.entries.keys()
     }
 
-    /// 导出为 YAML 文本（键写回连字符形式），对应原版 `to_yaml`。
+    /// Serializes the language pack as YAML.
     pub fn to_yaml(&self) -> Result<String> {
         let mut map = serde_yaml::Mapping::new();
         for (k, v) in &self.entries {
@@ -171,9 +159,7 @@ mod tests {
 
     #[test]
     fn en_us_misses_exactly_the_known_untranslated_keys() {
-        // 上游事实（2026-10-07 实测）：zh-CN.yml 403 个键，en-us.yml 401 个，
-        // 差集恰好是下面两个 —— zh-CN 新增了 DNS 相关文案但 en-us 未同步翻译。
-        // 这个断言同时起到回归守卫作用：上游一旦补齐，这里会失败并提醒更新基线。
+        // Track the DNS labels missing from the English language pack.
         let zh = zh();
         let en = en();
 
@@ -191,8 +177,6 @@ mod tests {
 
     #[test]
     fn all_raw_values_are_yaml_strings() {
-        // 原版 `loc_text()` 会对值做 `len()`，非字符串会在运行时报错。
-        // 因此两个资源包的原始 YAML 值必须全部是字符串字面量。
         for (name, text) in [("zh-CN", ZH_CN), ("en-us", EN_US)] {
             let value: Value = serde_yaml::from_str(text).unwrap_or_else(|e| panic!("{name}: {e}"));
             let Value::Mapping(map) = value else {

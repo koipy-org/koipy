@@ -1,9 +1,6 @@
 #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
-//! WEB-01/02 端到端 HTTP 测试：起真实 hyper 服务，用真实 TCP 请求打它。
-//!
-//! 覆盖：健康检查（免鉴权）、缺/错密码、正确密码、路径读写、CORS 预检、安全头。
-//! 不触碰 Telegram（不启动 bot 循环），因此可以安全地在本机反复运行。
+//! Tests Web API behavior through HTTP requests.
 
 use std::sync::Arc;
 use std::time::Duration;

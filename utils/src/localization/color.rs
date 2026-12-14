@@ -1,11 +1,6 @@
-//! 颜色解析，对应 Python 里 `PIL.ImageColor.getrgb` 被用到的部分。
-//!
-//! 原版通过 `ImageColor.getrgb(value)` 解析颜色，支持：
-//! `#rgb` / `#rgba` / `#rrggbb` / `#rrggbbaa`、`rgb()` / `rgba()`、
-//! `hsl()` / `hsla()`、以及 CSS3 具名颜色。
-//! 本模块覆盖同样的输入集合，并统一输出 `#rrggbb`。
+//! Parses color names and converts color values for localization.
 
-/// CSS3 具名颜色表（与 PIL `ImageColor.colormap` 对齐）。
+/// Named CSS colors available to language packs.
 const NAMED_COLORS: &[(&str, u32)] = &[
     ("aliceblue", 0xF0F8FF),
     ("antiquewhite", 0xFAEBD7),
@@ -259,7 +254,7 @@ fn parse_hsl_tuple(inner: &str) -> Option<String> {
     Some(format!("#{:02x}{:02x}{:02x}", r, g, b))
 }
 
-/// 与 `colorsys.hls_to_rgb` 等价的 HSL→RGB 转换。
+/// Converts hue, saturation, and lightness to RGB.
 fn hsl_to_rgb(h_deg: f64, s: f64, l: f64) -> (u8, u8, u8) {
     let h = (h_deg.rem_euclid(360.0)) / 360.0;
     let m2 = if l <= 0.5 { l * (1.0 + s) } else { l + s - l * s };

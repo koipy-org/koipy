@@ -1,8 +1,7 @@
 name: release
 
 # 任意分支推送即触发构建，也支持手动触发。
-# 版本号唯一来源是 workspace Cargo.toml 的 [workspace.package].version，
-# 不再需要原版的 patch.py / version.txt 两步生成。
+# Read the release version from the workspace package manifest.
 on:
   push:
   workflow_dispatch:
@@ -46,7 +45,7 @@ jobs:
             arch: arm64
             target: aarch64-unknown-linux-musl
             archive: tar.gz
-          # 原版只有 windows-amd64（无 windows-arm64 / darwin 在本工作流范围外），保持一致。
+          # Build the Windows release for AMD64.
           - os: windows-2022
             platform: windows
             arch: amd64
@@ -90,8 +89,7 @@ jobs:
           echo "KOIPY_COMMIT=${{ github.sha }}" >> "$GITHUB_ENV"
           echo "KOIPY_BUILD_TIME=$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
 
-      # TG-03 在 bot crate 里用 option_env!("KOIPY_COMMIT") / option_env!("KOIPY_BUILD_TIME")
-      # 读取构建期元数据，这里以环境变量形式传给 cargo build。
+      # Embed the commit and build timestamp in the bot for the version command.
       - name: Build
         shell: bash
         run: cargo build --release -p koipy --target ${{ matrix.target }}
@@ -225,7 +223,7 @@ jobs:
 
   #     - uses: docker/setup-buildx-action@v3
 
-  #     # 与原版相同的 secret 名（DOCKERHUB_USERNAME / DOCKERHUB_TOKEN）。
+  #     # Authenticate with Docker Hub before pushing the images.
   #     - uses: docker/login-action@v3
   #       with:
   #         username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -236,8 +234,7 @@ jobs:
   #       run: |
   #         echo "KOIPY_BUILD_TIME=$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
 
-  #     # 在原生 runner 上按架构构建并推送 :amd64 / :arm64，
-  #     # 由 docker-manifest 合并成 :latest 与版本 tag，与原版策略一致。
+  #     # Publish architecture-specific images for the versioned and latest manifests.
   #     - uses: docker/build-push-action@v6
   #       with:
   #         context: .

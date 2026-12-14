@@ -37,7 +37,7 @@ color_quant = "1.1"
 reqwest.workspace = true
 zip.workspace = true
 tokio-tungstenite.workspace = true
-# 反向端点（MS-05）：后端拨入时本侧是 TLS 服务端。
+# The reverse endpoint accepts incoming TLS connections from backends.
 tokio-rustls.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true

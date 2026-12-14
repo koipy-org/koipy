@@ -1,7 +1,4 @@
-//! 对应 Python `bot/miaospeed/progress.py`：进度呈现与多后端调度策略。
-//!
-//! 原版的实时渲染分支（`RealtimeRenderer` 图片路径）依赖 pyrogram 消息与
-//! DRAW-01，本轮以 [`RealtimeHook`] 预留；文本进度路径完整复刻。
+//! Schedules backend runs and publishes task progress.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -18,7 +15,7 @@ use super::task_types::TaskRequest;
 
 use koipy_core::miaospeed::SlaveResponse;
 
-/// 对应 `BackendStatus`。
+/// Current execution status of one backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendStatus {
     Pending,
@@ -27,7 +24,7 @@ pub enum BackendStatus {
     Finished,
 }
 
-/// 对应 `BackendProgressState`。
+/// Tracks progress and completion for one backend.
 #[derive(Debug, Clone)]
 pub struct BackendProgressState {
     pub backend_id: String,
@@ -53,7 +50,7 @@ impl BackendProgressState {
     }
 }
 
-/// 文案访问器（对应原版对 `lang` 的直接属性访问）。
+/// Localized labels for progress messages.
 pub trait ProgressLang: Send + Sync {
     fn get(&self, key: &str) -> String;
 }
@@ -64,7 +61,7 @@ impl ProgressLang for koipy_core::localization::LanguagePack {
     }
 }
 
-/// 对应 `progress_bar`：20 格有界进度条。
+/// Formats completion as a progress bar.
 pub fn progress_bar(current: usize, total: usize, lang: &dyn ProgressLang) -> (String, f64) {
     let percentage = if total == 0 {
         0.0
@@ -83,7 +80,7 @@ pub fn progress_bar(current: usize, total: usize, lang: &dyn ProgressLang) -> (S
     (bar, percentage)
 }
 
-/// 对应 `format_single_progress`。
+/// Formats a progress update for one backend.
 pub fn format_single_progress(
     core_label: i32,
     current: usize,
@@ -120,7 +117,7 @@ pub fn format_single_progress(
     )
 }
 
-/// 对应 `task_core_label`：speed→1、geo→2、其余→3。
+/// Selects the display label for the current test.
 pub fn task_core_label(request: &TaskRequest) -> i32 {
     if request.contain_speed() {
         1
@@ -131,7 +128,7 @@ pub fn task_core_label(request: &TaskRequest) -> i32 {
     }
 }
 
-/// 对应 `realtime_limit`：多后端时按后端数均分基础额度。
+/// Divides the realtime rendering allowance among backends.
 pub fn realtime_limit(backend_count: usize, base_limit: usize) -> usize {
     if backend_count <= 1 {
         base_limit
@@ -140,7 +137,7 @@ pub fn realtime_limit(backend_count: usize, base_limit: usize) -> usize {
     }
 }
 
-/// 进度发布出口（对应 `ProgressSink` / `ws_message_queue` 两条路径的抽象）。
+/// Receives progress messages for delivery.
 pub trait ProgressSink: Send + Sync {
     fn publish<'a>(
         &'a self,
@@ -149,15 +146,12 @@ pub trait ProgressSink: Send + Sync {
     ) -> BoxFuture<'a, Result<(), BackendError>>;
 }
 
-/// 把进度文本推进 [`crate::cron::CronHub`] 的**消息编辑队列**。
-///
-/// 对应原版 `ws_message_queue.put_ws_message(chat, msg, text, delay=5, reply_markup=...)`
-/// —— 由 cron 循环按「同消息 2 秒冷却 + 去重」的节奏真正发出编辑请求。
+/// Queues progress updates as Telegram message edits.
 pub struct EditQueueProgressSink {
     hub: Arc<crate::cron::CronHub>,
     chat_id: i64,
     message_id: i64,
-    /// 对应原版 `put_ws_message(..., delay=5)`。
+    /// Delay before sending an edit in seconds.
     delay_secs: u64,
 }
 
@@ -212,7 +206,7 @@ pub trait RealtimeHook: Send + Sync {
     }
 }
 
-/// 对应 `ProgressObserver` Protocol：客户端接收循环回调的观察者。
+/// Receives progress events from a backend.
 pub trait ProgressObserver: Send + Sync {
     fn on_progress<'a>(
         &'a self,
@@ -238,7 +232,7 @@ fn current_count(client: &MiaoSpeedClient, node_key: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// 对应 `NullProgressObserver`。
+/// Discards progress events when updates are disabled.
 #[derive(Debug, Default)]
 pub struct NullProgressObserver;
 
@@ -260,28 +254,23 @@ impl ProgressObserver for NullProgressObserver {
     }
 }
 
-/// 对应 `SingleBackendProgressObserver`（sink 形态；已完整接线）。
+/// Publishes progress for a single backend.
 pub struct SingleBackendProgressObserver {
     pub sink: Option<Arc<dyn ProgressSink>>,
     pub realtime: Option<Arc<dyn RealtimeHook>>,
     pub update_interval_secs: f64,
     pub lang: Arc<dyn ProgressLang>,
     pub keys: ResultKeys,
-    /// 实时渲染的**静态前置条件**：测速项 + 输出形态是 image/video
-    /// （对应原版 `RealtimeRenderer.render` 开头那段早退判断；单后端条件在
-    /// 发布时按 `client.metadata.total` 判定）。
+    /// Checks whether the task and output format support live rendering.
     pub realtime_possible: bool,
     /// 任务消息坐标：用于读取「实时渲染」开关的当前状态。
     pub chat_id: i64,
     pub message_id: i64,
-    /// 实时渲染所需的请求快照（原版 observer 直接持有 `task_request`）。
+    /// Request associated with this progress display.
     pub request: Option<Arc<TaskRequest>>,
-    /// 对应原版 `task_core_label(request)`：1=速度 / 2=拓扑 / 3=连通性。
-    /// 原版由 observer 从 request 现算；Rust 侧在构造时注入（observer 不持有 request）。
+    /// Test label shown alongside progress.
     pub core_label: i32,
-    /// guest 内联路径（原版 `SingleBackendProgressObserver` 拿到 sink 时的分支）：
-    /// 键盘 = `STOP_IKM if contain_speed() else None`，没有实时渲染按钮。
-    /// 聊天路径保持「进度键盘」的完整逻辑（含实时渲染开关按钮）。
+    /// Indicates a guest task using an inline message.
     pub inline_guest: bool,
 }
 
@@ -312,17 +301,7 @@ impl SingleBackendProgressObserver {
         }
     }
 
-    /// 进度消息的键盘（对应原版 `SingleBackendProgressObserver.on_progress` 里那段选择）。
-    ///
-    /// 原版逻辑：`keyboard = CONNTESTIKM2 if realtime_enabled else CONNTESTIKM`，
-    /// 实时渲染真正开始时才渲染图片；Rust 侧把「按钮」和「渲染」解耦 ——
-    /// 按钮只在**后端真的开始测试**（第一条进度帧）且条件满足时出现：
-    ///
-    /// - 单后端（`client.metadata.total <= 1`）；
-    /// - 测速项 + `runtime.output ∈ {image, video}`（`realtime_possible`）；
-    /// - 节点数不超过实时额度（原版超限时另发一条提示，且不渲染实时图）。
-    ///
-    /// 不满足时只保留「🛑中止测试」（chat 路径恒有）。
+    /// Builds controls for the current realtime rendering state.
     pub(crate) fn progress_keyboard(&self, client: &MiaoSpeedClient) -> Vec<Vec<InlineButton>> {
         let lang = self.lang.as_ref();
         let limit = realtime_limit(client.metadata.total, super::ui::REALTIME_LIMIT);
@@ -348,7 +327,7 @@ impl SingleBackendProgressObserver {
         )
     }
 
-    /// 对应 `publish_text_if_due`。
+    /// Publishes progress when the update interval has elapsed.
     pub async fn publish_text_if_due(
         &self,
         client: &mut MiaoSpeedClient,
@@ -370,7 +349,6 @@ impl SingleBackendProgressObserver {
         if let Some(sink) = &self.sink {
             sink.publish(&text, keyboard).await?;
         }
-        // 无 sink 的 pyrogram 直连分支已于 2026-11-08 接线完毕（guest 模式）。
         Ok(())
     }
 
@@ -389,8 +367,7 @@ impl ProgressObserver for SingleBackendProgressObserver {
         response: &'a SlaveResponse,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         Box::pin(async move {
-            // guest 内联路径（原版 progress.py:127）：`STOP_IKM if contain_speed() else None`，
-            // 不出现实时渲染按钮；聊天路径保留「进度键盘」的完整选择逻辑。
+            // Inline guest tests offer only the stop control during speed measurements.
             let keyboard = if self.inline_guest {
                 (self.core_label == 1).then(|| super::ui::stop_ikm(self.lang.as_ref()))
             } else {
@@ -399,8 +376,6 @@ impl ProgressObserver for SingleBackendProgressObserver {
             let published = self
                 .publish_text_if_due(client, response.Progress.Queuing, keyboard, &self.keys)
                 .await;
-            // 实时渲染（对应原版 `on_progress` 里 realtime_enabled 分支）：
-            // 条件不满足或用户没开开关时直接跳过；失败只记日志，绝不影响进度文本。
             if self.realtime_possible
                 && client.metadata.total <= 1
                 && client.nodes.len() <= realtime_limit(client.metadata.total, super::ui::REALTIME_LIMIT)
@@ -430,7 +405,7 @@ impl ProgressObserver for SingleBackendProgressObserver {
     }
 }
 
-/// 对应 `MultiBackendProgressObserver`。
+/// Combines backend progress into one task message.
 pub struct MultiBackendProgressObserver {
     pub chat_id: i64,
     pub message_id: i64,
@@ -496,7 +471,7 @@ impl MultiBackendProgressObserver {
         self.flush_if_due(true).await
     }
 
-    /// 对应 `mark_finished`。
+    /// Marks the backend as finished.
     pub async fn mark_finished(&mut self, backend_id: &str) -> Result<(), BackendError> {
         if let Some(state) = self.state_mut(backend_id)
             && state.status != BackendStatus::Failed
@@ -507,7 +482,7 @@ impl MultiBackendProgressObserver {
         self.flush_if_due(true).await
     }
 
-    /// 对应 `flush_if_due`。
+    /// Flushes pending updates when the interval permits.
     pub async fn flush_if_due(&mut self, force: bool) -> Result<(), BackendError> {
         let now = Instant::now();
         if !force && now.duration_since(self.last_update).as_secs_f64() < self.update_interval_secs {
@@ -522,7 +497,7 @@ impl MultiBackendProgressObserver {
         Ok(())
     }
 
-    /// 对应 `build_text`。
+    /// Formats the combined backend progress message.
     pub fn build_text(&self) -> String {
         let mut lines = vec![format!("{}\n", self.lang.get("progress_6"))];
         let mut errors = Vec::new();
@@ -543,7 +518,7 @@ impl MultiBackendProgressObserver {
     }
 }
 
-/// 多后端观察者的共享句柄（内部自带锁，对应原版 `asyncio.Lock`）。
+/// Shares progress state between backend observers.
 pub struct MultiObserverHandle {
     pub observer: Arc<Mutex<MultiBackendProgressObserver>>,
     pub scheduler: Arc<dyn BackendScheduler>,
@@ -586,18 +561,14 @@ impl ProgressObserver for MultiObserverHandle {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 调度器（对应 Parallel/Pipeline/Sequential + EventScheduler）
-// ---------------------------------------------------------------------------
-
-/// 对应 `BackendScheduler` trait。
+/// Controls when each backend may begin work.
 pub trait BackendScheduler: Send + Sync {
     fn wait(&self, index: usize) -> BoxFuture<'_, ()>;
     fn on_progress(&self, index: usize, current: usize, total: usize);
     fn on_finished(&self, index: usize);
 }
 
-/// 对应 `ParallelScheduler`：全部后端立即并发。
+/// Starts backends concurrently.
 #[derive(Debug, Default)]
 pub struct ParallelScheduler;
 
@@ -609,7 +580,7 @@ impl BackendScheduler for ParallelScheduler {
     fn on_finished(&self, _index: usize) {}
 }
 
-/// 对应 `EventScheduler`：事件基类，保证后继一定被释放。
+/// Coordinates start signals so a waiting backend can proceed after its predecessor exits.
 #[derive(Debug)]
 pub struct EventScheduler {
     events: Vec<Arc<tokio::sync::Notify>>,
@@ -627,7 +598,6 @@ impl EventScheduler {
             events,
             released: std::sync::Mutex::new(released),
         };
-        // 首个后端立即放行（原版 self._events[0].set()）。
         if let Some(first) = scheduler.events.first() {
             first.notify_one();
         }
@@ -660,7 +630,7 @@ impl BackendScheduler for EventScheduler {
         })
     }
 
-    /// 基类不响应进度（原版 EventScheduler 无 on_progress）。
+    /// Signals that a backend has reported progress.
     fn on_progress(&self, _index: usize, _current: usize, _total: usize) {}
 
     fn on_finished(&self, index: usize) {
@@ -668,7 +638,7 @@ impl BackendScheduler for EventScheduler {
     }
 }
 
-/// 对应 `PipelineScheduler`：拿到首个进度即放行后继。
+/// Starts the next backend on the first progress update.
 #[derive(Debug)]
 pub struct PipelineScheduler(pub EventScheduler);
 
@@ -686,7 +656,7 @@ impl BackendScheduler for PipelineScheduler {
     }
 }
 
-/// 对应 `SequentialScheduler`：完全跑完才放行后继（speed gate 的核心）。
+/// Starts each backend after its predecessor finishes.
 #[derive(Debug)]
 pub struct SequentialScheduler(pub EventScheduler);
 
@@ -704,7 +674,7 @@ impl BackendScheduler for SequentialScheduler {
     }
 }
 
-/// 对应 `create_scheduler`。
+/// Selects a scheduler for the configured execution mode.
 pub fn create_scheduler(mode: Option<&str>, backend_count: usize) -> Arc<dyn BackendScheduler> {
     match mode {
         Some("pipeline") => Arc::new(PipelineScheduler(EventScheduler::new(backend_count))),
@@ -713,7 +683,7 @@ pub fn create_scheduler(mode: Option<&str>, backend_count: usize) -> Arc<dyn Bac
     }
 }
 
-/// 对应 `SpeedTestGate` 兼容外壳（bot/backend.py）。
+/// Controls when speed tests may run.
 pub struct SpeedTestGate {
     scheduler: Arc<dyn BackendScheduler>,
 }
@@ -820,8 +790,7 @@ mod tests {
         );
     }
 
-    /// `EditQueueProgressSink` 把进度文本推进 `CronHub::edit_queue`
-    /// （对应原版 `ws_message_queue.put_ws_message(..., delay=5)`）。
+    /// Checks that progress text reaches the edit queue.
     #[tokio::test]
     async fn edit_queue_sink_pushes_progress_text() {
         let hub = std::sync::Arc::new(crate::cron::CronHub::default());

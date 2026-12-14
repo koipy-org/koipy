@@ -1,34 +1,4 @@
-//! 反向连接池服务端（对应 Python `bot/miaospeed/reverse.py`，协议 msr-v1）。
-//!
-//! 正常模式是 koipy 拨后端；反向模式是**后端拨入 koipy**（后端在 NAT 后面、
-//! 而本侧有公网地址时用）。协议事实见 `docs/reverse-pool-plan.md` 第 2 节，
-//! 关键三条：
-//!
-//! 1. 后端拨入后先发 `ReverseHello`；本侧校验签名（`hash_ms`）、时钟窗口与
-//!    nonce 重放，然后回 `ReverseAck`（`Sign = hash_ms(token, hello.Sign)`）。
-//! 2. 握手成功后这条连接就是一条标准 miaospeed WebSocket：任务借走、跑完
-//!    **归还**，不要每个任务重连。
-//! 3. `Role = "control"` 的连接是控制链，只承载 `ReverseScale`；池大小由本侧
-//!    下发，后端用 `ReverseScaleAck` 回报实际生效值。
-//!
-//! 与 Python 实现的对应关系：
-//!
-//! | Python | 这里 |
-//! | --- | --- |
-//! | `ReverseEndpointConfig` / `_split_listen` | [`ReverseEndpointConfig`] / [`split_listen`] |
-//! | `ReverseHandshake` / `_NonceCache` | [`ReverseHandshake`] / [`NonceCache`] |
-//! | `ReverseSession`（泵 + ping 循环） | [`ReverseSession`]（读/写/心跳三个 task） |
-//! | `ReverseConnectionPool` | [`ReversePool`] |
-//! | `ReverseEndpoint`（aiohttp 监听） | [`ReverseEndpoint`]（tokio `TcpListener`） |
-//! | `reverse_pool` 模块级单例 | [`global_pool`] |
-//! | `reconcile_reverse_endpoints` | [`ReverseSupervisor::refresh`] |
-//!
-//! 有意差异（登记在 `docs/compat/known-issues.md`）：
-//! - Python 用 `async with pool.acquire()` 归还连接；Rust 用 [`SessionLease`]：
-//!   显式 [`SessionLease::release`] 表示「干净归还」，其余情况在 `Drop` 里按
-//!   脏连接关闭（关闭动作 spawn 到后台，`Drop` 不能 await）。
-//! - 服务端 TLS 用 rustls（Python 是 ssl），同样不校验客户端证书 —— 反向模式
-//!   的认证就是握手签名，与后端实现一致。
+//! Manages reverse backend listeners and pooled connections.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -52,12 +22,12 @@ use super::reverse::{
 use crate::config::model::MiaoSpeedSlave;
 use crate::miaospeed::transport::{MiaoSpeedEndpoint, MiaoSpeedTlsConfig};
 
-/// 每个反向后端默认监听地址（原版 `DEFAULT_REVERSE_LISTEN`）。
+/// Default address for the reverse listener.
 pub const DEFAULT_REVERSE_LISTEN: &str = "127.0.0.1:8766";
 /// 默认池大小与硬上限。
 pub const DEFAULT_REVERSE_POOL: i64 = 1;
 pub const MAX_REVERSE_POOL: i64 = 16;
-/// ack 里自报的名字（原版 `REVERSE_APP_NAME`）。
+/// Application name used by the reverse protocol.
 pub const REVERSE_APP_NAME: &str = "koipy";
 
 const RECEIVE_FRAME_LIMIT: usize = 32;
@@ -73,7 +43,7 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const HELLO_MAX_SKEW_SECS: f64 = 3600.0;
 /// 超过这个偏差只告警，不拒绝。
 const HELLO_DRIFT_WARN_SECS: f64 = 60.0;
-/// 完全静默 `心跳 × 2` 判定链路已死（对齐后端 `readWindow = 2 * interval`）。
+/// Multiplier used to calculate the heartbeat read deadline.
 const READ_WINDOW_FACTOR: f64 = 2.0;
 const MIN_READ_WINDOW: f64 = 30.0;
 /// 心跳最快不低于这个值（后端侧 `reverseHeartbeatMinSecs` 同为 10）。
@@ -87,7 +57,7 @@ const SCALE_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const SHRINK_HOLD: Duration = Duration::from_secs(60);
 const RECLAIM_GRACE: Duration = Duration::from_millis(500);
 const RECLAIM_ATTEMPTS: usize = 3;
-/// 借连接的默认超时（原版 `_ACQUIRE_TIMEOUT`）。
+/// Maximum wait for an available connection.
 pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
 /// 本侧主动丢弃但希望后端重拨时的关闭码（1013 TRY_AGAIN_LATER）。
 ///
@@ -96,7 +66,7 @@ pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
 const BUSY_CLOSE: CloseCode = CloseCode::Again;
 const SIGN_MISMATCH: &str = "handshake signature mismatch, check the token and the buildtoken of this backend";
 
-/// 对应 `normalize_pool`：钳到 `[1, 16]`，非法值回默认。
+/// Limits the pool size to 1 through 16 and defaults invalid values.
 pub fn normalize_pool(value: Option<i64>) -> i64 {
     match value {
         None => DEFAULT_REVERSE_POOL,
@@ -124,7 +94,7 @@ pub fn split_listen(listen: &str) -> Result<(String, u16), String> {
 // 配置
 // ---------------------------------------------------------------------------
 
-/// 对应 `ReverseEndpointConfig`：一个反向监听器需要的全部信息 + 重载时的身份指纹。
+/// Listener settings for a reverse backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReverseEndpointConfig {
     pub slave_id: String,
@@ -138,7 +108,7 @@ pub struct ReverseEndpointConfig {
 }
 
 impl ReverseEndpointConfig {
-    /// 对应 `from_slave`。
+    /// Builds listener settings from the backend configuration.
     pub fn from_slave(slave: &MiaoSpeedSlave) -> Self {
         Self {
             slave_id: slave.transport_key(),
@@ -182,7 +152,7 @@ impl ReverseEndpointConfig {
 // 握手
 // ---------------------------------------------------------------------------
 
-/// 对应 `_NonceCache`：有界 TTL 的 nonce 集合，用来拒绝重放。
+/// Stores recently used nonces until they expire.
 #[derive(Debug)]
 pub struct NonceCache {
     ttl: Duration,
@@ -224,7 +194,7 @@ fn global_nonces() -> &'static Mutex<NonceCache> {
     NONCES.get_or_init(|| Mutex::new(NonceCache::new(Duration::from_secs(3600), 4096)))
 }
 
-/// 对应 `ReverseHandshake`：一个端点的两段签名 + 时钟窗口 + 共享 nonce 缓存。
+/// Validates incoming reverse connections.
 #[derive(Debug, Clone)]
 pub struct ReverseHandshake {
     config: ReverseEndpointConfig,
@@ -237,7 +207,7 @@ impl ReverseHandshake {
         Self { config, signer }
     }
 
-    /// 对应 `ack`：接受一个后端时回的帧。
+    /// Builds a successful handshake acknowledgment.
     pub fn ack(&self, hello: &ReverseHello, session_id: &str) -> ReverseAck {
         ReverseAck {
             Sign: self.signer.ack(&hello.Sign),
@@ -252,7 +222,7 @@ impl ReverseHandshake {
         }
     }
 
-    /// 对应 `error`。
+    /// Builds a handshake error response.
     pub fn error(reason: &str) -> ReverseError {
         ReverseError {
             Error: reason.to_string(),
@@ -260,10 +230,7 @@ impl ReverseHandshake {
         }
     }
 
-    /// 对应 `verify`：可以接受返回 `Ok(())`，否则给出拒绝原因。
-    ///
-    /// [`ReverseDecodeError::Silent`] 表示「连错误帧都不回」，
-    /// [`ReverseDecodeError::Rejected`] 表示原因可以回给对端。
+    /// Validates the incoming handshake against the endpoint settings.
     pub fn verify(&self, hello: &ReverseHello) -> Result<(), ReverseDecodeError> {
         if hello.Protocol != values::PROTOCOL_V1 {
             return Err(ReverseDecodeError::Rejected(format!(
@@ -276,7 +243,6 @@ impl ReverseHandshake {
                 "invalid reverse hello, empty nonce".to_string(),
             ));
         }
-        // Sign 由对端提供；Python 的 compare_digest 遇到非 ASCII 会 TypeError
         if !hello.Sign.is_ascii() {
             return Err(ReverseDecodeError::Rejected(SIGN_MISMATCH.to_string()));
         }
@@ -606,11 +572,7 @@ where
 // 会话
 // ---------------------------------------------------------------------------
 
-/// 对应 `ReverseSession`：一条后端拨入的连接 + 借还语义。
-///
-/// `released` 是**每次借用**的许可，不是一次性闩锁：`borrow()` 会把它清掉，
-/// 否则一条曾经干净跑完的连接会永远「看起来干净」，把被取消/超时任务的脏连接
-/// 放回池里，后端在跑的那些请求的迟到帧就会被当成下一个任务的应答。
+/// Active session for a connected reverse backend.
 pub struct ReverseSession {
     pub id: String,
     pub slave_id: String,
@@ -689,7 +651,7 @@ impl ReverseSession {
 // 连接池
 // ---------------------------------------------------------------------------
 
-/// 借连接失败的原因（文案对齐原版，运维能直接照做）。
+/// Error reported while managing pooled reverse connections.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReversePoolError {
     #[error(
@@ -713,10 +675,7 @@ struct PoolInner {
     generation: HashMap<String, u64>,
 }
 
-/// 对应 `ReverseConnectionPool`：按 slave id 保存已握手的后端连接。
-///
-/// 一个 key 在端点服务期间是 `registered` 的，任务据此区分「这个后端没有反向
-/// 监听器」和「监听器在，但后端还没拨进来」。
+/// Manages available backend connections by endpoint.
 #[derive(Debug)]
 pub struct ReversePool {
     inner: Mutex<PoolInner>,
@@ -916,7 +875,7 @@ impl ReversePool {
         chosen
     }
 
-    /// 关闭并忘记一个后端的全部连接（对应 `drop`）。
+    /// Discards connections for a removed backend.
     pub async fn drop_slave(&self, slave_id: &str) {
         let sessions: Vec<Arc<ReverseSession>> = {
             let mut inner = self.lock();
@@ -938,7 +897,7 @@ impl ReversePool {
         self.notify.notify_waiters();
     }
 
-    /// 对应 `acquire`：借一条连接（带超时）。
+    /// Waits for a pooled connection until the acquisition deadline.
     pub async fn acquire(
         self: &Arc<Self>,
         slave_id: &str,
@@ -1105,7 +1064,7 @@ struct EndpointInner {
     control_links: ControlLinks,
 }
 
-/// 对应 `ReverseEndpoint`：一个反向后端的监听器。
+/// Listener accepting incoming reverse connections.
 pub struct ReverseEndpoint {
     pool: Arc<ReversePool>,
     inner: Mutex<EndpointInner>,
@@ -1160,7 +1119,7 @@ impl ReverseEndpoint {
         self.lock().config.clone()
     }
 
-    /// 对应 `start`：绑定端口并开始接受后端连接。
+    /// Starts accepting reverse backend connections.
     pub async fn start(&self, config: ReverseEndpointConfig) -> Result<u16, String> {
         if self.running() {
             return Err(format!("reverse endpoint for '{}' is already running", config.slave_id));
@@ -1243,10 +1202,7 @@ impl ReverseEndpoint {
         Ok(bound)
     }
 
-    /// 对应 `stop`：先停监听，再拆掉所有连接。
-    ///
-    /// 顺序是正确性要求：先关会话会让后端立刻重拨，而重拨落到还开着的监听器上
-    /// 会被接受然后卡在握手读里；先关监听器能把重拨变成「连接被拒绝」。
+    /// Stops the reverse listener.
     pub async fn stop(&self) {
         let (config, task, close_tx, control_links) = {
             let mut inner = self.lock();
@@ -1404,7 +1360,7 @@ fn close_frame(code: CloseCode) -> CloseFrame {
     }
 }
 
-/// 对应 `_reject`：先告诉对端原因，再关闭（关闭才是关键）。
+/// Rejects an incoming reverse connection.
 async fn reject<S>(ws: &mut WebSocketStream<S>, reason: &str)
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1413,7 +1369,7 @@ where
     let _ = ws.close(Some(close_frame(CloseCode::Normal))).await;
 }
 
-/// 对应 `_read_hello`：10 秒内必须收到合法 hello。
+/// Reads the initial handshake frame.
 async fn read_hello<S>(ws: &mut WebSocketStream<S>) -> Result<ReverseHello, ReverseDecodeError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1473,7 +1429,7 @@ where
     }
 }
 
-/// 对应 `_serve_control`：控制链不承载任务，只收发 scale 帧。
+/// Processes messages on the control connection.
 async fn serve_control<S>(
     mut ws: WebSocketStream<S>,
     hello: ReverseHello,
@@ -1680,7 +1636,7 @@ fn build_tls_acceptor(config: &ReverseEndpointConfig) -> Result<tokio_rustls::Tl
     let certs = load_pem_certs(&cert_path)?;
     let key = match key_path {
         Some(path) => load_pem_key(&path)?,
-        // 原版允许私钥内嵌在证书文件里
+        // A certificate file may also contain the private key.
         None => load_pem_key(&cert_path)?,
     };
     let server = rustls::ServerConfig::builder()
@@ -1714,16 +1670,13 @@ fn load_pem_key(path: &std::path::Path) -> Result<rustls::pki_types::PrivateKeyD
 // 全局池 / 端点编排
 // ---------------------------------------------------------------------------
 
-/// 对应 Python 模块级单例 `reverse_pool`。
+/// Returns the process-wide reverse connection pool.
 pub fn global_pool() -> &'static Arc<ReversePool> {
     static POOL: OnceLock<Arc<ReversePool>> = OnceLock::new();
     POOL.get_or_init(|| Arc::new(ReversePool::new(DEFAULT_REVERSE_POOL, None)))
 }
 
-/// 对应 `_collect_reverse_configs`：逐后端校验，一个后端的配置错误不影响其它后端。
-///
-/// 返回 `(可用配置, 每个问题一条消息, 有问题的 slave id)`。`rejected` 让调用方
-/// 能区分「后端被删了」（要停监听）与「后端现在配错了」（先留着别停）。
+/// Collects listener settings for configured reverse backends.
 pub fn collect_reverse_configs(
     slaves: &[MiaoSpeedSlave],
 ) -> (Vec<ReverseEndpointConfig>, Vec<String>, HashSet<String>) {
@@ -1823,8 +1776,7 @@ pub fn miaospeed_slaves_from_config(config: &crate::config::model::KoiConfig) ->
         .collect()
 }
 
-/// 对应 `reconcile_reverse_endpoints` + `shutdown_reverse_endpoints`：
-/// 让运行中的监听器跟着配置走。
+/// Keeps active reverse listeners in sync with configuration.
 #[derive(Debug, Default)]
 pub struct ReverseSupervisor {
     endpoints: Mutex<Vec<Arc<ReverseEndpoint>>>,
@@ -1844,7 +1796,7 @@ impl ReverseSupervisor {
         self.endpoints_lock().clone()
     }
 
-    /// 把监听器对齐到 `slaves`；返回每个「服务不了的后端」一条消息。
+    /// Updates active listeners after configuration changes.
     pub async fn refresh(&self, slaves: &[MiaoSpeedSlave]) -> Vec<String> {
         let _guard = self.lock.lock().await;
         let (configs, problems, rejected) = collect_reverse_configs(slaves);
@@ -1909,7 +1861,7 @@ impl ReverseSupervisor {
     }
 }
 
-/// 进程级 supervisor（对应原版 `Init.reverse_endpoints`）。
+/// Returns the shared reverse listener supervisor.
 pub fn global_supervisor() -> &'static Arc<ReverseSupervisor> {
     static SUPERVISOR: OnceLock<Arc<ReverseSupervisor>> = OnceLock::new();
     SUPERVISOR.get_or_init(|| Arc::new(ReverseSupervisor::new()))

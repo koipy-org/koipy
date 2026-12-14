@@ -1,11 +1,4 @@
-//! miaospeed 安装器与版本探测。
-//!
-//! 原版 `utils/tools/miaospeed_installer.py` 是空 stub（`install_miaospeed(): pass`），
-//! 没有可对齐的行为基线；这里是增强实现（需在报告中注明）：
-//! - 下载 miaospeed 发布二进制到 resources/（默认 GitHub latest，--url 可覆盖）
-//! - 目标已存在时默认拒绝覆盖（--force 才覆盖）
-//! - 默认 dry-run，--yes 才真正下载/写盘
-//! - `probe` 子命令运行 `miaospeed -v` 并解析版本号
+//! Installs Miaospeed and reports the installed version.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,7 +8,7 @@ use clap::Subcommand;
 
 use crate::util;
 
-/// TODO(upstream): 确认 AirportR/miaospeed 的 release 资产命名是否为 miaospeed-{os}-{arch}。
+/// URL template for platform-specific Miaospeed release assets.
 pub const MIAOSPEED_RELEASE_URL: &str = "https://github.com/AirportR/miaospeed/releases/latest/download/{}";
 
 pub const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
@@ -134,7 +127,7 @@ pub fn default_binary_name(platform: &str) -> anyhow::Result<String> {
     })
 }
 
-/// 资产命名里 darwin 也可能出现；与 util::platform_name 对齐后在此集中映射。
+/// Resolves the platform name used in release assets.
 fn platform_for_asset(platform: &str) -> anyhow::Result<&str> {
     match platform {
         "windows" | "linux" | "darwin" => Ok(platform),

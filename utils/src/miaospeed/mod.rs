@@ -1,8 +1,4 @@
-//! miaospeed 协议层，对应 Python `utils/types/miaospeed.py`、
-//! `bot/miaospeed/request.py` 的纯构造/签名部分与 `utils/transport.py`。
-//!
-//! 协议没有正式 schema，Python 源码是唯一权威；字段名与 JSON 顺序都按
-//! dataclass 声明顺序逐字段复刻，不能重排。
+//! Defines Miaospeed messages, request signing, and backend transports.
 
 pub mod reverse;
 pub mod reverse_pool;

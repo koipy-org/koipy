@@ -1,5 +1,4 @@
-//! 对应 Python `bot/miaospeed/results.py` 的 `BackendResultMerger` /
-//! `merge_geo_results`：多后端结果合并，保持参考节点行序。
+//! Combines backend results in reference node order.
 
 #![allow(non_snake_case)]
 
@@ -9,7 +8,7 @@ use super::super::miaospeed::results::{ResultKeys, STYLE_KEY};
 use super::super::miaospeed::task_types::TaskResult;
 use super::geo::{cleaning_geo_multi, normalize_proxy_type};
 
-/// 对应 `_metric_cell`。
+/// Returns the metric at a row and column or an empty string if missing.
 fn metric_cell(result: &TaskResult, column: &str, row: usize) -> Value {
     result
         .data
@@ -20,7 +19,7 @@ fn metric_cell(result: &TaskResult, column: &str, row: usize) -> Value {
         .unwrap_or(Value::String(String::new()))
 }
 
-/// 对应 `_style_cell`。
+/// Extracts the normalized background style for a result cell.
 fn style_cell(result: &TaskResult, column: &str, row: usize) -> Value {
     let Some(styles) = result.data.get(STYLE_KEY).and_then(Value::as_object) else {
         return json!({});
@@ -41,7 +40,7 @@ fn style_cell(result: &TaskResult, column: &str, row: usize) -> Value {
     }
 }
 
-/// 对应 `_aligned_rows`：参考行 → 结果行映射（支持重名节点）。
+/// Matches duplicate node names by occurrence in the reference list.
 fn aligned_rows(result: &TaskResult, reference_names: &[String], node_key: &str) -> Vec<Option<usize>> {
     let Some(result_names) = result.data.get(node_key).and_then(Value::as_array) else {
         return vec![None; reference_names.len()];
@@ -67,7 +66,7 @@ fn aligned_rows(result: &TaskResult, reference_names: &[String], node_key: &str)
         .collect()
 }
 
-/// 对应 `_task_timing`。
+/// Computes the time span from the earliest start to the latest finish.
 fn task_timing(results: &[TaskResult]) -> (f64, f64, f64) {
     let starts: Vec<f64> = results.iter().map(|r| r.startTime).filter(|t| *t != 0.0).collect();
     let ends: Vec<f64> = results.iter().map(|r| r.endTime).filter(|t| *t != 0.0).collect();
@@ -80,16 +79,14 @@ fn task_timing(results: &[TaskResult]) -> (f64, f64, f64) {
     (start, end, (end - start).max(0.0))
 }
 
-/// 对应 `BackendResultMerger`。
+/// Combines metrics and styles from multiple backends.
 #[derive(Debug)]
 pub struct BackendResultMerger {
     pub keys: ResultKeys,
 }
 
 impl BackendResultMerger {
-    /// 对应 `merge`：把多后端结果按参考节点行序合并为一张宽表。
-    ///
-    /// `results[r]` 与 `slave_names[r]` 一一对应；每行内按后端顺序展开。
+    /// Groups each node's metric values by backend in reference node order.
     // 行/列双下标是转置遍历（row 索引 aligned 的第二维），迭代器写法反而更绕。
     #[allow(clippy::needless_range_loop)]
     pub fn merge(
@@ -190,7 +187,7 @@ impl BackendResultMerger {
             }
         }
 
-        // 列序 = 各结果首次出现的矩阵顺序（原版如此，set 只用于去重）。
+        // Preserve the order in which metric columns first appear.
         let mut metric_columns: Vec<String> = Vec::new();
         let mut seen_metric: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut style_columns: Vec<String> = Vec::new();
@@ -264,7 +261,7 @@ impl BackendResultMerger {
         }
     }
 
-    /// 对应 `_empty_or_error_result`。
+    /// Builds a fallback result when no usable rows are available.
     fn empty_or_error_result(&self, results: &[TaskResult], slave_names: &[String]) -> TaskResult {
         let mut data = Map::new();
         data.insert("version".to_string(), Value::String("Multi-Client".to_string()));
@@ -293,7 +290,7 @@ impl BackendResultMerger {
         }
     }
 
-    /// 对应 `_merge_scalar_metadata`。
+    /// Combines scalar metadata from backend results.
     fn merge_scalar_metadata(
         &self,
         merged_data: &mut Map<String, Value>,
@@ -340,7 +337,7 @@ impl BackendResultMerger {
     }
 }
 
-/// 对应 `merge_geo_results`。
+/// Merges backend topology data into a single report.
 pub fn merge_geo_results(
     results: &[TaskResult],
     slave_names: &[String],
@@ -433,7 +430,6 @@ mod tests {
         assert_eq!(row0, vec![json!(100), json!(400)]);
         let row1 = delay[1].as_array().expect("行内数组").clone();
         assert_eq!(row1, vec![json!(200), json!(300)]);
-        // 类型取第一个非空后端的归一化类型（原版 normalize_proxy_type：vmess → Vmess）
         let types = merged
             .data
             .get("类型")

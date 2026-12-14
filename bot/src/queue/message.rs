@@ -1,5 +1,4 @@
-//! 消息删除/编辑队列（对应 Python `bot/queue/message.py`）。
-//! The queues coalesce updates by message and limit pending work.
+//! Queues scheduled Telegram message operations.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -12,11 +11,7 @@ use tokio::time::Instant;
 use crate::error::TelegramWaitKind;
 use crate::query::InlineButton;
 
-/// 删除请求：`(chat_id, msg_id, seconds, revoke)`。
-///
-/// `seconds` 是「消息发出多少秒后删除」（cron 以消息自身时间为基准判断）；
-/// `revoke` 对应原版 `revoke=True`（grammers 的 delete 总是双向删除，
-/// 该位仅保留语义标注）。
+/// Request to delete a message after a delay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteRequest {
     pub chat_id: i64,

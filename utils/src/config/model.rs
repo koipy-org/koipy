@@ -1,12 +1,4 @@
-//! `KoiConfig` 类型树，对应 Python 的 `utils/types/config.py`（44 个类 / 235 个字段）。
-//!
-//! 设计要点：
-//! - 字段名**逐字沿用 Python 的字段名**（含 camelCase），这样 serde 的键映射
-//!   与「已规范化的 YAML 键」天然一致，不需要为每个字段写 `#[serde(rename)]`。
-//! - `#[serde(default)]` + 手写 `Default`：缺字段时用 Python 的默认值填充，
-//!   与原版「先构造默认实例、再用存在的键覆盖」语义一致。
-//! - 原版 15 个类有自定义 `from_obj` 覆盖，这里用 [`post_load`] 在反序列化后
-//!   统一做修正，见文件末尾。
+//! Defines configuration sections and their validation and export rules.
 
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
@@ -94,13 +86,13 @@ cfg_struct! {
         enable: bool = false,
         mode: String = "builtin".to_string(),
         template: SubConverterTemplateCfg = SubConverterTemplateCfg::default(),
-        /// 原版是 `dict`，默认空字典；不能写成 `Null`（导出形态会不一致）。
+        /// Default settings serialized as an empty mapping when unset.
         defaults: Value = Value::Mapping(Mapping::new()),
     }
 }
 
 impl SubConverterCfg {
-    /// 对应 `SubConverterCFG.islocal()`。
+    /// Checks whether the built-in converter is selected.
     pub fn islocal(&self) -> bool {
         self.mode.to_lowercase() == "builtin"
     }
@@ -116,7 +108,7 @@ cfg_struct! {
 }
 
 impl AgeCfg {
-    /// 对应 `AgeCFG.effective_secret_key()`。
+    /// Trims surrounding whitespace from the age secret key.
     pub fn effective_secret_key(&self) -> String {
         self.secretKey.trim().to_string()
     }
@@ -182,7 +174,7 @@ cfg_struct! {
 }
 
 impl RuntimeCfg {
-    /// 对应 2.1.1 的 `RuntimeCFG.to_display(masked)`：字段名按声明顺序，None 跳过。
+    /// Formats runtime settings while masking the requested fields.
     pub fn to_display(&self, masked: &[&str]) -> String {
         let mut lines = Vec::new();
         let mut add = |name: &str, value: Option<String>| {
@@ -213,7 +205,7 @@ impl RuntimeCfg {
         format!("RuntimeCFG({})", lines.join("\n"))
     }
 
-    /// 对应 `RuntimeCFG.null()`：把全部字段置空，供 rule 级局部覆盖使用。
+    /// Creates an empty set of runtime overrides for a rule.
     pub fn null() -> Self {
         Self {
             pingURL: None,
@@ -245,7 +237,7 @@ pub const SORT_MAX_SPEED_R: &str = "最大速度降序";
 pub const SORT_RTT: &str = "RTT升序";
 pub const SORT_RTT_R: &str = "RTT降序";
 
-/// 对应 `SortType.SORT_STR_MAP`：把排序别名归一到中文常量。
+/// Resolves a sort order alias.
 pub fn sort_alias(raw: &str) -> Option<&'static str> {
     Some(match raw {
         "订阅原序" => SORT_ORIGIN,
@@ -275,7 +267,7 @@ pub const SPEED_FORMAT_BYTE_DECIMAL: &str = "byte/decimal";
 pub const SPEED_FORMAT_BIT_BINARY: &str = "bit/binary";
 pub const SPEED_FORMAT_BIT_DECIMAL: &str = "bit/decimal";
 
-/// 对应 `SpeedFormat.from_str`：非法值回退到 `byte/decimal`。
+/// Parses the speed display format.
 pub fn speed_format_from_str(raw: &str) -> &'static str {
     match raw {
         SPEED_FORMAT_BYTE_BINARY => SPEED_FORMAT_BYTE_BINARY,
@@ -285,11 +277,7 @@ pub fn speed_format_from_str(raw: &str) -> &'static str {
     }
 }
 
-/// 对应 `Color.from_obj` 对 `label` 的处理：int → float，float 原样；
-/// 其它类型（含字符串）保持默认值。
-///
-/// Python 里 `bool` 是 `int` 的子类，所以 `label: true` 会得到 `1.0`；
-/// 这里同样把布尔按 0/1 处理，避免出现「Python 认、Rust 报错」的输入。
+/// Deserializes a color label.
 fn de_color_label<'de, D>(deserializer: D) -> Result<f64, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -302,11 +290,7 @@ where
     })
 }
 
-/// 对应 `Color.from_obj` 对 `alpha` 的处理：float 截断成 int（向零取整），
-/// int 原样；其它类型保持默认值。
-///
-/// 这正是 GAP-003：`serde_yaml` 默认把 `alpha: 16.5` 反序列化成 `i64` 会直接失败，
-/// 而原版会截断成 16。
+/// Deserializes the opacity of a color.
 fn de_color_alpha<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -354,8 +338,7 @@ cfg_struct! {
         wait: Color = Color { value: "#dcc7e1".to_string(), end_color: "#dcc7e1".to_string(), ..Color::default() },
         ipriskLow: Color = Color::default(),
         ipriskMedium: Color = Color::default(),
-        // ⚠️ 原版 `ipriskHigh` / `ipriskVeryHigh` 用的是裸 `Color()`（value 为 #ffffff），
-        // 只有 `warn` 显式指定了 #fcc43c。这里必须逐字对齐。
+        // Only the warning level overrides the default risk color.
         ipriskHigh: Color = Color::default(),
         ipriskVeryHigh: Color = Color::default(),
         warn: Color = Color { value: "#fcc43c".to_string(), end_color: "#fcc43c".to_string(), ..Color::default() },
@@ -396,7 +379,7 @@ cfg_struct! {
 }
 
 impl Pixel {
-    /// 对应 `Pixel.__init__(pixel_threshold)`：解析 `WxH`，非法则保留默认。
+    /// Parses a width and height threshold or keeps the defaults on invalid input.
     pub fn from_threshold(raw: &str) -> Self {
         let mut pixel = Self::default();
         let Some((w, h)) = raw.split_once('x') else {
@@ -495,20 +478,18 @@ cfg_struct! {
         address: Option<String> = None,
         proxy: Option<String> = None,
         path: String = "/".to_string(),
-        /// 原版 `AiohttpWSSlave` 从 `Slave` 继承的 `option: SlaveOption`（空 dataclass）。
-        /// 它的 `from_obj` 不声明任何字段，所以**永远导出成 `{}`**，
-        /// 导出的 `slaves` 里必须保留这个键才能与原版一致（见 GAP-001）。
+        /// Backend options exported as an empty object.
         option: Value = Value::Mapping(Mapping::new()),
     }
 }
 
 impl MiaoSpeedSlave {
-    /// 对应 `MiaoSpeedSlave.is_reverse`（严格布尔判定）。
+    /// Checks whether the backend uses a reverse connection.
     pub fn is_reverse(&self) -> bool {
         self.reverse
     }
 
-    /// 对应 `MiaoSpeedSlave.transport_key()`。
+    /// Returns the key identifying this backend's transport.
     pub fn transport_key(&self) -> String {
         self.id
             .clone()
@@ -518,7 +499,7 @@ impl MiaoSpeedSlave {
             .to_string()
     }
 
-    /// 对应 `MiaoSpeedSlave.is_unsafe()`。
+    /// Checks whether the backend needs a transport security warning.
     pub fn is_unsafe(&self) -> bool {
         if self.is_reverse() {
             return !self.reverseTLS;
@@ -530,7 +511,7 @@ impl MiaoSpeedSlave {
         !self.tls || self.skipCertVerify
     }
 
-    /// 对应 `MiaoSpeedSlave.ready()`。
+    /// Checks that the required connection settings are present.
     pub fn ready(&self) -> bool {
         if self.is_reverse() {
             return !self.transport_key().is_empty() && self.token.as_deref().is_some_and(|t| !t.is_empty());
@@ -557,7 +538,7 @@ cfg_struct! {
     }
 }
 
-/// `slaves` 按 `type` 分派后的结果，对应原版的 `SLAVE_TYPE_REGISTRY`。
+/// Backend settings parsed according to the transport type.
 #[derive(Debug, Clone)]
 pub enum ParsedSlave {
     MiaoSpeed(Box<MiaoSpeedSlave>),
@@ -565,10 +546,7 @@ pub enum ParsedSlave {
 }
 
 impl SlaveConfig {
-    /// 对应 `SlaveConfig.convert()`：按 `type` 分派，未知类型跳过，同 `(id, type)` **逐字段合并**。
-    ///
-    /// 合并必须在「原始映射」这一层完成：原版对重复 id 走的是
-    /// `existing_slave.apply_patch(slave_c)`（局部覆盖），而不是整体替换。
+    /// Returns the configured backends in parsed form.
     pub fn parsed_slaves(&self) -> Vec<ParsedSlave> {
         let mut merged: Vec<Value> = Vec::new();
         if let Some(raw) = &self.slaves {
@@ -578,7 +556,7 @@ impl SlaveConfig {
     }
 }
 
-/// 按 `type` 把一个 slave 映射解析成对应的结构体；未知类型返回 `None`。
+/// Parses a backend entry according to its type.
 fn parse_slave(item: &Value) -> Option<ParsedSlave> {
     let map = item.as_mapping()?;
     let slave_type = map
@@ -592,7 +570,6 @@ fn parse_slave(item: &Value) -> Option<ParsedSlave> {
         "fulltclash" => serde_yaml::from_value::<AiohttpWsSlave>(item.clone())
             .ok()
             .map(|mut s| {
-                // 原版 `SlaveOption` 不声明字段，`option` 里的任何键都会被丢弃。
                 s.option = Value::Mapping(Mapping::new());
                 ParsedSlave::AiohttpWs(Box::new(s))
             }),
@@ -600,10 +577,7 @@ fn parse_slave(item: &Value) -> Option<ParsedSlave> {
     }
 }
 
-/// 把 `incoming` 里的 slave 条目按 `(id, type)` 合并进 `existing`。
-///
-/// 未知 `type`（不在 `SLAVE_TYPE_REGISTRY` 里）的条目直接跳过；
-/// 同 `(id, type)` 时逐字段覆盖（等价于原版的 `apply_patch`），否则追加。
+/// Merges known backend entries by ID and type with incoming fields taking precedence.
 fn merge_slave_entries(existing: &mut Vec<Value>, incoming: &[Value]) {
     for item in incoming {
         let Some(item_map) = item.as_mapping() else {
@@ -728,12 +702,12 @@ pub const LOG_CRITICAL: &str = "CRITICAL";
 
 pub const LOG_LEVELS: [&str; 6] = [LOG_DISABLE, LOG_DEBUG, LOG_INFO, LOG_WARNING, LOG_ERROR, LOG_CRITICAL];
 
-/// 对应 `LogLevel.is_valid_level`。
+/// Checks whether a log level is recognized.
 pub fn is_valid_log_level(level: &str) -> bool {
     LOG_LEVELS.contains(&level)
 }
 
-/// 对应 `LogLevel.get_level_no`；`DISABLE` 返回 `f64::INFINITY`。
+/// Returns the numeric severity for a log level.
 pub fn log_level_no(level: &str) -> Option<f64> {
     Some(match level {
         LOG_DISABLE => f64::INFINITY,
@@ -759,21 +733,19 @@ cfg_struct! {
         runtime: RuntimeCfg = RuntimeCfg::default(),
         slaveConfig: SlaveConfig = SlaveConfig::default(),
         translation: TranslationCfg = TranslationCfg::default(),
-        /// 原版是 `ScriptCFG`，但 `safe_copy()` 会把它整体置成 `None`，
-        /// 所以这里用 `Option`：`Some(默认)` 表示「配置里正常存在」。
+        /// Settings for configured test scripts.
         scriptConfig: Option<ScriptCfg> = Some(ScriptCfg::default()),
         image: ImageCfg = ImageCfg::default(),
         rules: Vec<Rule> = Vec::new(),
         log_level: String = LOG_INFO.to_string(),
         callbacks: CallbackCfg = CallbackCfg::default(),
-        /// 对应原版 `ConfigManager._raw_config`：**未改名的原始 YAML 映射**。
-        /// 只在导出（`retain_raw=true`）时用来回填未知顶层键，不参与序列化。
+        /// Raw settings retained for configuration edits.
         #[serde(skip)]
         raw_config: Option<Mapping> = None,
     }
 }
 
-/// `admin` / `user` 只接受 str 或 int，对应 `AdminList.from_obj`。
+/// Returns the numeric administrator IDs.
 pub fn admin_ids(values: &[Value]) -> Vec<String> {
     values
         .iter()
@@ -785,7 +757,7 @@ pub fn admin_ids(values: &[Value]) -> Vec<String> {
         .collect()
 }
 
-/// 把 YAML 值映射成 Python 的类型名，用于错误文本对齐。
+/// Formats a YAML value's type for error messages.
 fn python_type_name(value: &Value) -> &'static str {
     match value {
         Value::Null => "NoneType",
@@ -805,13 +777,12 @@ fn python_type_name(value: &Value) -> &'static str {
 }
 
 impl KoiConfig {
-    /// 从 YAML 文本加载。空文档按原版语义「跳过」（返回默认值，不报错）。
-    /// 从 YAML 文本加载（内存来源）。
+    /// Parses bot configuration from YAML text.
     pub fn from_yaml_str(text: &str) -> crate::Result<Self> {
         Self::from_yaml_str_named(text, "<memory>")
     }
 
-    /// 从 YAML 文本加载并指定来源；2.1.1 起解析错误带行列号与源码片段。
+    /// Parses a named YAML source and includes the error location and snippet on failure.
     pub fn from_yaml_str_named(text: &str, source: &str) -> crate::Result<Self> {
         let raw: Value = serde_yaml::from_str(text)
             .map_err(|err| crate::Error::ConfigParse(yaml_parse_error(&err, source, text)))?;
@@ -820,7 +791,7 @@ impl KoiConfig {
 
     /// 从已解析的 YAML 值加载。
     pub fn from_raw_value(raw: Value) -> crate::Result<Self> {
-        // OB-004：空文档不改任何字段。
+        // Leave existing settings untouched for an empty document.
         if raw.is_null() {
             return Ok(Self::default());
         }
@@ -830,7 +801,7 @@ impl KoiConfig {
                 python_type_name(&raw)
             )));
         };
-        // OB-003：`_raw_config` 最终保存的是**未改名的原始映射**。
+        // Preserve the original mapping before renaming its keys.
         let raw_map = raw_map.clone();
 
         let mut normalized = rename_to_internal_deep(&raw);
@@ -849,10 +820,7 @@ impl KoiConfig {
         Ok(config)
     }
 
-    /// 对应 `ConfigManager.raw()`：未改名的原始配置映射。
-    ///
-    /// 未从文件/字符串加载过（例如 `KoiConfig::default()`）时返回 `None`，
-    /// 对应原版 `_raw_config` 的「空映射」初值。
+    /// Returns the raw configuration mapping.
     pub fn raw_config(&self) -> Option<&Mapping> {
         self.raw_config.as_ref()
     }
@@ -863,24 +831,21 @@ impl KoiConfig {
         self.scriptConfig.as_ref().map_or(&[], |cfg| cfg.scripts.as_slice())
     }
 
-    /// 反序列化之后的修正步骤，覆盖原版各 `from_obj` 里的特殊处理。
+    /// Normalizes and validates settings after loading.
     fn post_load(&mut self, normalized: &Value) {
         self.bot.echoLimit = self.bot.echoLimit.clamp(f64::MIN, f64::MAX);
 
-        // RuntimeCFG.from_list：speedFiles 只保留 http 开头的字符串
+        // Keep only speed test URLs starting with `http`.
         if let Some(files) = &mut self.runtime.speedFiles {
             files.retain(|f| f.starts_with("http"));
         }
 
-        // MiaoSpeedOption.from_obj：dnsServer 只保留字符串
-        // （由 serde 保证，Vec<String> 已过滤）
-
-        // ScriptCFG.from_obj：按 rank 稳定排序
+        // Preserve configuration order among scripts of equal rank.
         if let Some(scripts) = &mut self.scriptConfig {
             scripts.scripts.sort_by_key(|s| s.rank);
         }
 
-        // Rule.from_obj：script 只保留字符串、slaveid 去重、runtime 从 null() 起算
+        // Remove empty scripts and duplicate backend IDs before applying runtime overrides.
         if let Value::Mapping(root) = normalized
             && let Some(Value::Sequence(rules)) = root.get(Value::String("rules".to_string()))
         {
@@ -899,20 +864,14 @@ impl KoiConfig {
             }
         }
 
-        // WebApiCFG.from_obj：历史键兼容 + 归一化
+        // Normalize older Web API field names.
         self.webapi.apply_legacy_keys(normalized);
 
-        // ImageCFG.from_obj：字体文件不存在时尝试 .ttf <-> .otf 互换（GAP-002）
+        // Try the alternate font extension when the configured file is missing.
         self.image.apply_font_fallback(normalized);
     }
 
-    /// 对应 `ConfigManager.to_dict(retain_raw)`：把实例转成原生映射。
-    ///
-    /// 两处与原版对齐的关键点：
-    /// - `slaves` 导出的是**解析后、字段补全**的结构体列表（原版 `asdict` 行为，GAP-001）。
-    /// - `retain_raw=true` 时，把 `_raw_config` 里**未出现在结果中的顶层键**回填进来。
-    ///   比较的是未改名的原始键名，所以原始文件里的 `log-level` 与内部的 `log_level`
-    ///   不相等，会被当成「未知键」再塞回来（OB-003，原版实际行为，默认复刻）。
+    /// Exports the configuration as a structured value.
     pub fn to_dict_value(&self, retain_raw: bool) -> crate::Result<Value> {
         let mut value = serde_yaml::to_value(self)?;
         let Value::Mapping(map) = &mut value else {
@@ -940,13 +899,12 @@ impl KoiConfig {
         Ok(value)
     }
 
-    /// 导出为 YAML 文本（对应原版 `to_yaml(stream, retain_raw=True, remove_none=True)`）。
+    /// Serializes the configuration as YAML.
     pub fn to_yaml_string(&self) -> crate::Result<String> {
         self.to_yaml_string_with(true, true)
     }
 
-    /// `to_yaml` 的完整形态。注意原版用的是**浅层** `rename_to_yaml`
-    /// （只递归映射、不递归列表），所以列表元素里的 `end_color` 这类键会原样保留。
+    /// Serializes configuration with the supplied export options.
     pub fn to_yaml_string_with(&self, retain_raw: bool, remove_none: bool) -> crate::Result<String> {
         let mut value = rename_to_yaml(&self.to_dict_value(retain_raw)?);
         if remove_none {
@@ -969,17 +927,7 @@ impl KoiConfig {
         Ok(to_compact_json(&value)?)
     }
 
-    /// 对应 `KoiConfig.apply_patch`：把**局部**数据应用到已存在的实例上。
-    ///
-    /// 语义与原版 `DictCFG.from_obj` 的净效果一致：
-    /// - 映射逐层合并（未出现的字段保持原值）；
-    /// - 序列整体替换；
-    /// - `slaveConfig.slaves` 例外：按 `(id, type)` 合并，同 id 同类型时逐字段覆盖；
-    /// - `webapi.allowOrigins` / `option.dnsServer` 的**空列表被忽略**
-    ///   （原版写的是 `if raw_v and isinstance(raw_v, list)`）。
-    ///
-    /// 与原版一致：应用后 `_raw_config` 被重置为当前实例的 `to_dict()`，
-    /// 因此**未知顶层键会丢失**。
+    /// Applies a partial update to the current configuration.
     pub fn apply_patch(&mut self, patch: &Value) -> crate::Result<()> {
         let mut normalized = rename_to_internal_deep(patch);
         if let Value::Mapping(map) = &mut normalized
@@ -998,9 +946,7 @@ impl KoiConfig {
         Ok(())
     }
 
-    /// 对应 `KoiConfig.safe_copy`：给 Web API / 回调用的脱敏副本。
-    ///
-    /// 逐项对齐原版，注意它**没有**清空 `license`。
+    /// Redacts sensitive settings for API and callback use while retaining the license.
     pub fn safe_copy(&self) -> Self {
         let mut copy = self.clone();
         copy.bot.bot_token = Some("***".to_string());
@@ -1049,18 +995,18 @@ impl KoiConfig {
     }
 }
 
-/// Python `str(bool)`。
+/// Formats a boolean as `True` or `False`.
 fn py_bool(value: bool) -> String {
     if value { "True" } else { "False" }.to_string()
 }
 
-/// Python `str(list[str])`。
+/// Formats a string list for diagnostic messages.
 fn py_str_list(values: &[String]) -> String {
     let items: Vec<String> = values.iter().map(|v| py_repr_str(v)).collect();
     format!("[{}]", items.join(", "))
 }
 
-/// Python `repr(str)` 的常用子集。
+/// Quotes and escapes a string for diagnostic messages.
 fn py_repr_str(value: &str) -> String {
     let escaped = value.replace('\\', "\\\\");
     if escaped.contains('\'') && !escaped.contains('"') {
@@ -1070,7 +1016,7 @@ fn py_repr_str(value: &str) -> String {
     }
 }
 
-/// 对应 2.1.1 的 `ConfigManager._raise_yaml_error`。
+/// Builds a configuration error with YAML source context.
 fn yaml_parse_error(err: &serde_yaml::Error, source: &str, content: &str) -> crate::error::ConfigParseError {
     let full = err.to_string();
     let message = full.split(" at line ").next().unwrap_or(&full).to_string();
@@ -1100,7 +1046,7 @@ fn yaml_parse_error(err: &serde_yaml::Error, source: &str, content: &str) -> cra
     }
 }
 
-/// 对应 2.1.1 的 `ConfigManager._yaml_snippet`。
+/// Extracts the YAML lines surrounding a parse error.
 fn yaml_snippet(content: &str, line: usize, column: usize, radius: usize) -> String {
     let mut lines: Vec<&str> = content.lines().collect();
     if lines.is_empty() {
@@ -1150,8 +1096,6 @@ fn merge_patch(base: &mut Value, patch: &Value) {
 
 /// 合并单个键；映射递归、其它类型直接覆盖。
 fn merge_entry(base_map: &mut Mapping, key: &Value, patch_value: &Value) {
-    // 原版 `WebApiCFG.from_obj` / `MiaoSpeedOption.from_obj` 里的
-    // `if raw_v and isinstance(raw_v, list)`：空列表被忽略，不覆盖旧值。
     if let Value::String(name) = key
         && matches!(name.as_str(), "allowOrigins" | "dnsServer")
         && matches!(patch_value, Value::Sequence(seq) if seq.is_empty())
@@ -1217,16 +1161,7 @@ fn merge_runtime(map: &serde_yaml::Mapping) -> Value {
 }
 
 impl ImageCfg {
-    /// 对应 `ImageCFG.from_obj` 的字体存在性回退（GAP-002）。
-    ///
-    /// 原版把 `font` 从映射里 `pop` 出来再判断：
-    /// - 路径存在 → 原样使用；
-    /// - 路径不存在且 `.ttf`/`.otf` 的同名替换存在 → 用替换项的**绝对路径**（正斜杠）；
-    /// - 都不满足（含未知后缀）→ `font` **保持默认值**（因为键已经被 pop 掉了）。
-    ///
-    /// ⚠️ 默认值的形态与原版不同：原版 `DEFAULT_FONT_PATH` 是 import 期的
-    /// cwd 绝对路径，这里是相对路径常量 `./resources/alibaba-Regular.otf`
-    /// （见 `docs/compat/known-issues.md` 的 AD-002）。
+    /// Selects a fallback font when the configured font is unavailable.
     fn apply_font_fallback(&mut self, normalized: &Value) {
         let Some(raw) = normalized
             .as_mapping()
@@ -1265,7 +1200,7 @@ impl ImageCfg {
     }
 }
 
-/// 对应 Python 的 `Path(...).absolute().as_posix()`：绝对化 + 正斜杠。
+/// Converts a path to an absolute path with forward slashes.
 fn absolute_posix(path: &std::path::Path) -> String {
     std::path::absolute(path)
         .unwrap_or_else(|_| path.to_path_buf())
@@ -1274,7 +1209,7 @@ fn absolute_posix(path: &std::path::Path) -> String {
 }
 
 impl WebApiCfg {
-    /// 对应 `WebApiCFG.from_obj` 的历史键兼容与字段归一化。
+    /// Normalizes older Web API settings to the current field names.
     fn apply_legacy_keys(&mut self, normalized: &Value) {
         let Some(map) = normalized
             .as_mapping()

@@ -1,4 +1,4 @@
-//! 对应 `utils/logo/sudoku.py`：旋转九宫格 + SUDOKU 文字 + 星星。
+//! Renders the Sudoku protocol logo.
 
 use std::path::Path;
 
@@ -111,12 +111,12 @@ pub fn draw(resources_dir: &Path, reverse: bool) -> Result<RgbaImage> {
         0,
     );
 
-    // 格线（PIL line 是覆盖带，这里用 fill_rect 近似）
+    // Draw the grid as filled strips.
     let line_w = (6.0 * scale) as i64;
     raster::fill_rect(&mut grid_img, off + cw, off, off + cw + line_w, off + cw * 2, white);
     raster::fill_rect(&mut grid_img, off, off + cw, off + cw * 2, off + cw + line_w, white);
 
-    // 旋转 5°（PIL BICUBIC expand；Rust 用 koi_draw 的双线性近似）
+    // Rotate the grid five degrees with bilinear interpolation.
     let grid_rotated = crate::export::koi_draw::rotate_bilinear(&grid_img, 5.0, image::Rgba([0, 0, 0, 0]));
 
     let (gx, gy) = (grid_rotated.width() as i64, grid_rotated.height() as i64);
@@ -139,7 +139,7 @@ pub fn draw(resources_dir: &Path, reverse: bool) -> Result<RgbaImage> {
     let ty = (height - h) / 2;
     let stroke_w = (4.0 * scale) as i64;
     let stroke = crate::export::color::getrgb("#FFB7C5")?;
-    // PIL stroke_width 的膨胀描边用环形偏移近似
+    // Approximate the outline with circular offsets.
     for dy in -stroke_w..=stroke_w {
         for dx in -stroke_w..=stroke_w {
             if dx * dx + dy * dy <= stroke_w * stroke_w {

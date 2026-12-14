@@ -1,9 +1,4 @@
-//! 临时 handler 到期移除队列（对应 Python `bot/queue/handler.py`）。
-//!
-//! 原版用 pyrogram 的动态 handler（如 `/set` 按钮后的 60 秒值等待），
-//! 注册进 HandlerQueue，到期由 cron 移除。Rust 侧更新循环没有动态 handler
-//! 机制，这里保留同样的「到期登记簿」语义：登记一个句柄 id 与到期时长，
-//! cron 取出已到期条目，由调用方执行实际的取消动作。
+//! Tracks temporary message handlers until they expire.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -13,7 +8,7 @@ use std::sync::Mutex;
 pub struct HandlerExpiryEntry {
     /// 逻辑句柄（例如会话 key / 监听器 id）。
     pub handle: String,
-    /// 分组（原版 handler group，保留语义）。
+    /// Group that owns the handler.
     pub group: i32,
     /// 登记后多少秒到期。
     pub seconds: u64,
@@ -32,7 +27,7 @@ impl HandlerExpiryQueue {
         Self::default()
     }
 
-    /// 登记一个到期句柄（原版 `put(h, group, second, submit_time)`）。
+    /// Registers a handler with an expiration time.
     pub fn put(&self, handle: impl Into<String>, group: i32, seconds: u64, submitted_at: i64) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.push_back(HandlerExpiryEntry {
@@ -58,7 +53,7 @@ impl HandlerExpiryQueue {
     }
 }
 
-/// 判定一条登记是否到期（原版 `cron_delete_handler` 的 `delta > second`）。
+/// Checks whether the handler's lifetime has elapsed.
 pub fn is_expired(entry: &HandlerExpiryEntry, now: i64) -> bool {
     now - entry.submitted_at > entry.seconds as i64
 }

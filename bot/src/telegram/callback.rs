@@ -1,9 +1,4 @@
-//! CallbackQuery 的执行层（TG-04 接线）：把 [`crate::query::router`] 的路由
-//! 决策作用到 grammers Client + [`AppState`] 上。
-//!
-//! 对应原版各 callback handler（`curd_callback` / `lang_callback` /
-//! `ScriptSelector.*` / `keyboard.close/cancel` 等）。离线部分（状态机、
-//! 按钮矩阵、编码）已在 `crate::query` 覆盖差分，这里只做 I/O 编排。
+//! Handles Telegram button presses and updates interactive messages.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,7 +28,7 @@ use crate::state::AppState;
 
 use super::ops::markup_from_buttons;
 
-/// lang 键缺失时使用的原版 dataclass 默认值。
+/// Supplies fallback text for missing language keys.
 macro_rules! lang_or {
     ($state:expr, $key:expr, $fallback:expr) => {
         $state
@@ -147,7 +142,6 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
             edit_script_selector(state, msg, &cache).await
         }
         (CallbackRoute::ScriptOkPage, Some(msg), Some(key)) => {
-            // 原版 `select_page_ok`：锁定当前页并显示「已完成本页提交」。
             let mut cache = state.selection_cache(key).unwrap_or_default();
             let page = cache.page.unwrap_or(1);
             cache.lock_page(page);
@@ -165,7 +159,6 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
                 .map_err(crate::Error::from)
         }
         (CallbackRoute::Sort { key: sort_key }, Some(msg), Some(key)) => {
-            // 原版 `SortSelector.accept`：写入排序后 **先看 invite**，再看有没有选中脚本。
             let mut cache = state.selection_cache(key).unwrap_or_default();
             if let Some(value) = sort_option_value(sort_key) {
                 cache.sort = Some(value.to_string());
@@ -182,7 +175,6 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
             }
         }
         (CallbackRoute::SlaveSelect { slave_id }, Some(msg), Some(key)) => {
-            // 原版 `SlaveSelector.accept`：设置单选后端后走共用推进逻辑。
             let mut cache = state.selection_cache(key).unwrap_or_default();
             cache.slave = Some(slave_id.clone());
             state.set_selection_cache(key, cache.clone());
@@ -218,7 +210,6 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
             edit_slave_multi_selector(state, msg, &cache).await
         }
         (CallbackRoute::SlaveMultiOk, Some(msg), Some(key)) => {
-            // 原版 `SlaveMultiSelector.ok`：多选校验后设置 slave="multi" 再推进。
             let mut cache = state.selection_cache(key).unwrap_or_default();
             let empty_alert = state.language().get("error_4").unwrap_or("").to_string();
             let mut warning = None;
@@ -236,8 +227,7 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
             advance_after_slave(client, state, msg, key, &cache).await
         }
         (CallbackRoute::Reverse, Some(msg), Some(key)) => {
-            // 原版 `editkeybord_reverse` 翻转消息键盘上内容按钮的 ✅/❌（不改缓存）。
-            // TODO: grammers 读不到消息的 inline keyboard，改为在缓存层翻转当前页脚本的勾选。
+            // Toggle selections in the cache because the message keyboard is unavailable.
             let mut cache = state.selection_cache(key).unwrap_or_default();
             let raw = script_names(&state.config());
             let page = cache.page.unwrap_or(1);
@@ -270,7 +260,6 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
         }
         (CallbackRoute::ScriptOk, Some(msg), Some(key)) => submit_from_cache(client, state, msg, key).await,
         (CallbackRoute::LicenseAbout, Some(_msg), _) => Ok(()),
-        // `/demo` 的示例图（对应原版 `demo.py::demo_callback`）。
         (CallbackRoute::DemoImage, Some(msg), _) => {
             let chat_id = msg.peer_id().bot_api_dialog_id_unchecked();
             let reply_to = msg.id();
@@ -303,10 +292,8 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
             });
             Ok(())
         }
-        // 实时渲染开关（对应 `bot/impl/query/realtime.py::change_realtime`）。
         (CallbackRoute::SpeedRealtimeToggle, Some(msg), _) => {
             let sender_id = query.sender_id().bare_id().unwrap_or_default();
-            // 原版只认 `CONFIG.user`（不含 admin），无权限时弹 alert 并中止。
             if !crate::filters::is_user_actor(&state.config().user, sender_id, None) {
                 let _ = query
                     .answer()
@@ -319,7 +306,6 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
             let target = crate::query::realtime_toggle_target(&String::from_utf8_lossy(query.data()));
             let lang = state.language();
             let buttons = crate::query::realtime_keyboard(target, &*lang);
-            // 记下开关状态：后续的进度编辑要沿用（原版是每次读消息上的按钮判断）。
             crate::query::set_realtime_enabled(
                 msg.peer_id().bot_api_dialog_id_unchecked(),
                 i64::from(msg.id()),
@@ -329,7 +315,6 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
                 .await
                 .map_err(crate::Error::from)
         }
-        // 停止测速（对应 `bot/impl/query/stopspeed.py::stop`）。
         (CallbackRoute::SpeedStop, Some(msg), _) => {
             // `resolve_conn_key`：先按消息目标键从任务会话仓库解析出 task_id，
             // 未命中时回退 `"{chat_id}:{message_id}"`（与连接注册键同形）。
@@ -342,16 +327,12 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
                 resolved_task_id.as_deref(),
                 &state.language(),
             );
-            // 原版 `status or str(lang.ws_conn_err5)`：取消成功时 status 为空串 → 「已取消」。
             let text = if outcome.status.is_empty() {
                 lang_or!(state, "ws_conn_err5", "❌测速任务已取消")
             } else {
                 outcome.status
             };
-            // 原版 `_publish_status`：在任务消息下 **回复** 状态文案（不编辑它）。
             let _ = msg.reply(parsed_input(state, &text)).await;
-            // 原版 `call.message.edit_reply_markup()`：去掉实时/停止按钮。
-            // grammers 无专用的「只改键盘」接口，用空 inline markup 重写同文本实现。
             if msg.reply_markup().is_some() {
                 let _ = msg
                     .edit(reedit_input(msg).reply_markup(ReplyMarkup::from_buttons(&[])))
@@ -385,16 +366,14 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
     Ok(false)
 }
 
-/// callback 目标键（原版 `gen_key(call.message.reply_to_message)` =
-/// `f"{chat.id}:{msg.id}"`；这里以按钮消息自身的回复目标为键，
-/// 无回复目标时退化为按钮消息本身）。
+/// Identifies the cached selection for a callback message.
 fn selection_cache_key(message: &grammers_client::message::Message) -> String {
     let chat_id = message.peer_id().bot_api_dialog_id_unchecked();
     let msg_id = message.reply_to_message_id().unwrap_or_else(|| message.id());
     format!("{chat_id}:{msg_id}")
 }
 
-/// 原版 `reload_cfg_page` 的确认页文本。
+/// Formats the configuration reload prompt.
 fn reload_page_text(state: &AppState) -> String {
     let lang = |k: &str| state.language().get(k).unwrap_or("").to_string();
     format!(
@@ -407,11 +386,7 @@ fn reload_page_text(state: &AppState) -> String {
     )
 }
 
-// ---------------------------------------------------------------------------
-// 规则设置（`rule.py::rule_callback` / `rule_new_callback`）
-// ---------------------------------------------------------------------------
-
-/// 规则输入等待窗口（原版 `tg_listen` 默认 60 秒）。
+/// Maximum wait for rule input.
 const RULE_INPUT_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn chat_kind_of(msg: &grammers_client::message::Message) -> ChatKind {
@@ -422,7 +397,7 @@ fn chat_kind_of(msg: &grammers_client::message::Message) -> ChatKind {
     }
 }
 
-/// 发提示并等待该会话的下一条消息（对应原版 `tg_listen`）。
+/// Waits for a text reply from the selected user.
 async fn listen_for_text(
     state: &Arc<AppState>,
     msg: &grammers_client::message::Message,
@@ -620,8 +595,7 @@ async fn rule_new_callback(
     Ok(())
 }
 
-/// 执行配置重载。`save=true` 对应原版 `CONFIG.reload(CONFIG_PATH, True)`
-/// （先落盘再读回）；`false` 为丢弃内存改动重新读文件。
+/// Reloads configuration from disk and optionally saves pending changes first.
 fn reload_config(state: &AppState, save: bool) -> bool {
     if save {
         let snapshot = (*state.config()).clone();
@@ -638,22 +612,16 @@ fn reload_config(state: &AppState, save: bool) -> bool {
             }
             Err(_) => false,
         },
-        // 没有配置路径时无文件可读——按原版「reload 失败」处理。
         None => false,
     }
 }
 
-// ---------------------------------------------------------------------------
-// 配置浏览（`/panel` → 「⚙️ 配置管理」）
-// 对应原版 `selector.py::ConfigSelector` + `curd.py` 的 `del_cfg_page` / `set_cfg_page`
-// ---------------------------------------------------------------------------
-
-/// 当前配置的**原始映射**（配置浏览全部基于它，对应原版 `CONFIG.raw()`）。
+/// Reads the raw configuration for interactive editing.
 fn raw_config(state: &Arc<AppState>) -> serde_yaml::Value {
     serde_yaml::Value::Mapping(state.config().raw_config().cloned().unwrap_or_default())
 }
 
-/// 把消息编辑成配置浏览页（原版 `edit_text(..., parse_mode=MARKDOWN)`）。
+/// Updates the displayed configuration page.
 async fn edit_config_page(
     state: &Arc<AppState>,
     msg: &grammers_client::message::Message,
@@ -664,10 +632,7 @@ async fn edit_config_page(
         .map_err(crate::Error::from)
 }
 
-/// 编辑成错误文案（原版 `err_text = lang.error + f" `{e}`"`）。
-///
-/// 已知差异：原版会带上 `call.message.reply_markup` 保留原键盘；grammers 读不到当前
-/// markup，这里退化为纯文本（该分支只在路径非法时触发）。
+/// Displays an error in the configuration editor.
 async fn edit_config_error(state: &Arc<AppState>, msg: &grammers_client::message::Message, err: &str) -> Result<()> {
     let text = format!("{}{}", lang_or!(state, "error", "❌发生错误:"), err);
     if text == msg.text() {
@@ -678,7 +643,7 @@ async fn edit_config_error(state: &Arc<AppState>, msg: &grammers_client::message
         .map_err(crate::Error::from)
 }
 
-/// `CfgPage`：配置浏览翻页（对应 `ConfigSelector.update_from_callback`）。
+/// Handles configuration page navigation.
 async fn cfg_page(state: &Arc<AppState>, msg: &grammers_client::message::Message, page: i64) -> Result<()> {
     let raw = raw_config(state);
     match crate::query::config_selector::page(&state.language(), &raw, msg.text(), page) {
@@ -687,7 +652,7 @@ async fn cfg_page(state: &Arc<AppState>, msg: &grammers_client::message::Message
     }
 }
 
-/// `CfgContent`：进入子项（对应 `ConfigSelector.accept`）。
+/// Opens a selected configuration entry.
 async fn cfg_content(state: &Arc<AppState>, msg: &grammers_client::message::Message, index: usize) -> Result<()> {
     let raw = raw_config(state);
     match crate::query::config_selector::accept(&state.language(), &raw, msg.text(), &index.to_string()) {
@@ -696,18 +661,17 @@ async fn cfg_content(state: &Arc<AppState>, msg: &grammers_client::message::Mess
     }
 }
 
-/// `CfgComeback`：返回上一级（对应 `ConfigSelector.come_back`）。
+/// Returns to the previous configuration level.
 async fn cfg_comeback(state: &Arc<AppState>, msg: &grammers_client::message::Message) -> Result<()> {
     let raw = raw_config(state);
     match crate::query::config_selector::come_back(&state.language(), &raw, msg.text()) {
         Ok(Some(page)) => edit_config_page(state, msg, &page).await,
-        // 已在根：原版直接 return，不动消息。
         Ok(None) => Ok(()),
         Err(err) => edit_config_error(state, msg, &err).await,
     }
 }
 
-/// `CfgDel`：删除当前配置项（对应 `curd.del_cfg_page`）。
+/// Handles a configuration deletion request.
 async fn cfg_del(state: &Arc<AppState>, msg: &grammers_client::message::Message) -> Result<()> {
     let lang = state.language();
     let Some(path) = crate::query::config_selector::delete_target(&lang, msg.text()) else {
@@ -720,10 +684,7 @@ async fn cfg_del(state: &Arc<AppState>, msg: &grammers_client::message::Message)
         .map_err(crate::Error::from)
 }
 
-/// `CfgEdit`：修改当前配置项（对应 `curd.set_cfg_page`）。
-///
-/// 发出 `set_value2` 提示后等待该会话的**下一条消息**（60 秒超时，`/cancel` 取消），
-/// 收到值后执行 `/set <path> <value>`（只改内存，落盘由「保存并重载」负责）。
+/// Prompts for a replacement configuration value.
 async fn cfg_edit(client: &Client, state: &Arc<AppState>, msg: &grammers_client::message::Message) -> Result<()> {
     let lang = state.language();
     let Some(path) = crate::query::config_selector::delete_target(&lang, msg.text()) else {
@@ -732,7 +693,6 @@ async fn cfg_edit(client: &Client, state: &Arc<AppState>, msg: &grammers_client:
     let chat_id = msg.peer_id().bot_api_dialog_id_unchecked();
     let receiver = state.register_pending_input(chat_id);
 
-    // 原版：`b = await call.message.reply(lang.set_value2)`（新消息，不是编辑原页）。
     let prompt = lang
         .get_or("set_value2", "⏳ 请在60秒内输入新的值，按 /cancel 取消")
         .to_string();
@@ -751,13 +711,11 @@ async fn cfg_edit(client: &Client, state: &Arc<AppState>, msg: &grammers_client:
     match outcome {
         Ok(Ok(value)) => {
             if value.trim() == "/cancel" {
-                // 原版：`await b.delete(revoke=True); return`（配置页保留）。
                 let _ = sent.delete().await;
                 return Ok(());
             }
             let text = crate::command::impls::crud::execute_cmd(state, &format!("/set {path} {value}"), true);
             let board = crate::query::config_selector::result_board(&lang);
-            // 原版：删掉配置页与提示消息，再新发一条结果。
             let _ = sent.delete().await;
             let _ = msg.delete().await;
             client
@@ -769,7 +727,6 @@ async fn cfg_edit(client: &Client, state: &Arc<AppState>, msg: &grammers_client:
                 .map_err(crate::Error::from)?;
             Ok(())
         }
-        // 超时（或等待通道被丢弃）：原版回复 `lang.timeout1`。
         _ => msg
             .edit(parsed_input(
                 state,
@@ -780,12 +737,11 @@ async fn cfg_edit(client: &Client, state: &Arc<AppState>, msg: &grammers_client:
     }
 }
 
-/// 原版 `lang_callback`：执行 `/set translation.lang <code>`、刷新语言包，/// 成功时附「重载配置」按钮。
+/// Applies a language choice from the keyboard.
 async fn lang_callback(state: &Arc<AppState>, message: &grammers_client::message::Message, code: &str) -> Result<()> {
     let cmd = format!("/set translation.lang {}", code);
     let mut text = crate::command::impls::crud::execute_cmd(state, &cmd, true);
 
-    // 刷新语言包（原版 refresh_lang 的逐字段覆盖语义）。
     let reloaded = super::refresh_language(state, code);
     let mut buttons: Option<Vec<Vec<InlineButton>>> = None;
     if reloaded {
@@ -813,7 +769,7 @@ async fn lang_callback(state: &Arc<AppState>, message: &grammers_client::message
     message.edit(input).await.map_err(crate::Error::from)
 }
 
-/// 重绘脚本选择器（对照 `ScriptSelector.update_from_callback`，文本保持不变）。
+/// Refreshes the script keyboard without replacing the message text.
 async fn edit_script_selector(
     state: &Arc<AppState>,
     msg: &grammers_client::message::Message,
@@ -827,7 +783,7 @@ async fn edit_script_selector(
         .map_err(crate::Error::from)
 }
 
-/// 显示脚本选择器初始页（对照 `ScriptSelector.update`；从排序页转入时用）。
+/// Opens the first page of script choices.
 async fn show_script_selector(
     state: &Arc<AppState>,
     msg: &grammers_client::message::Message,
@@ -841,7 +797,7 @@ async fn show_script_selector(
         .map_err(crate::Error::from)
 }
 
-/// 重绘多选后端选择器（对照 `SlaveMultiSelector.update_from_callback`）。
+/// Refreshes the multi-select backend keyboard.
 async fn edit_slave_multi_selector(
     state: &Arc<AppState>,
     msg: &grammers_client::message::Message,
@@ -857,11 +813,7 @@ async fn edit_slave_multi_selector(
         .map_err(crate::Error::from)
 }
 
-/// 选择器阶段结束后的邀请推进。
-///
-/// 对应原版三处回调里重复出现的
-/// `await call.message.delete(revoke=True); await Invite().invite(target)`：
-/// 删掉选择器消息，再回深链键盘并建会话。
+/// Continues an invitation after the selection step.
 async fn invite_after_selector(
     client: &Client,
     state: &Arc<AppState>,
@@ -913,10 +865,7 @@ fn invite_owner_id(cache: &SelectionCache, fallback: i64) -> i64 {
         .unwrap_or(fallback)
 }
 
-/// 把选择器缓存落到请求上：排序 → 测项 → 后端。
-///
-/// 对应原版 `ScriptSelector.ok` 里的 `sort_str` / `merge_items` / `set_slave` 三步。
-/// 邀请流程（`invite_pass`）也用同一套，避免两处漂移。
+/// Copies cached selections into a task request.
 pub(crate) fn apply_selection_cache(
     cache: &SelectionCache,
     request: &mut crate::miaospeed::task_types::TaskRequest,
@@ -941,8 +890,7 @@ pub(crate) fn apply_selection_cache(
     }
 }
 
-/// 选完后端后的共用推进（原版 `SlaveSelector.accept` / `SlaveMultiSelector.ok` 尾部）：
-/// 有排序且有选中脚本 → 提交；有排序无脚本 → 脚本页；无排序 → 排序页。
+/// Advances task setup after backend selection.
 async fn advance_after_slave(
     client: &Client,
     state: &Arc<AppState>,
@@ -954,7 +902,6 @@ async fn advance_after_slave(
         if !cache.selected.is_empty() {
             return submit_from_cache(client, state, msg, key).await;
         }
-        // 原版 `"invite" in msg_cache` → 删选择器消息 + `Invite().invite(target)`。
         if cache.invite {
             return invite_after_selector(client, state, msg, cache).await;
         }
@@ -968,7 +915,7 @@ async fn advance_after_slave(
     }
 }
 
-/// 脚本预设（原版 `ScriptPresetController.apply_items`）：合并选中项后直接提交。
+/// Applies preset test items and submits the task.
 async fn apply_preset_and_submit(
     client: &Client,
     state: &Arc<AppState>,
@@ -992,9 +939,7 @@ async fn apply_preset_and_submit(
     submit_from_cache(client, state, msg, key).await
 }
 
-/// 提交入口（原版 `ScriptSelector.ok` → `submit.submit_chat`）：
-/// 用缓存里的请求合并排序/测项/后端 → 删除选择器消息 → 发回执（含实时/停止键盘）→
-/// 起后台任务编辑回执。
+/// Submits the task stored in the selection cache.
 async fn submit_from_cache(
     client: &Client,
     state: &Arc<AppState>,
@@ -1021,7 +966,6 @@ async fn submit_from_cache(
         return Ok(());
     }
 
-    // 删除选择器消息（原版 `call.message.delete(revoke=True)`）。
     let _ = msg.delete().await;
 
     let chat_id = msg.peer_id().bot_api_dialog_id_unchecked();
@@ -1056,7 +1000,7 @@ fn script_page_slice(raw: &[String], page: i64) -> Vec<String> {
     raw.get(start..end).map(<[String]>::to_vec).unwrap_or_default()
 }
 
-/// Python `str(set)` 的近似（排序后渲染；原版集合迭代序不定）。
+/// Formats a set of values for display.
 fn python_set_repr(set: &std::collections::BTreeSet<String>) -> String {
     if set.is_empty() {
         return "set()".to_string();
@@ -1065,17 +1009,13 @@ fn python_set_repr(set: &std::collections::BTreeSet<String>) -> String {
     format!("{{{inner}}}")
 }
 
-/// 编辑/发送文本时同样按 `app.parse_mode` 解析
-/// （原版 `call.message.edit_text(...)` / `send_message(...)` 都走全局 parse_mode）。
+/// Parses outgoing text with the configured message mode.
 fn parsed_input(state: &AppState, text: &str) -> InputMessage {
     let (plain, entities) = crate::telegram::parse_plain(text, crate::telegram::resolve_parse_mode(&state.config()));
     InputMessage::new().text(plain).fmt_entities(entities)
 }
 
-/// 原样重写当前消息的文本：**保留已有实体**。
-///
-/// grammers 没有「只改键盘」的接口，只能用「同文本 + 空 markup」重写；
-/// 若把 `msg.text()` 当纯文本发出去，原有的等宽/加粗就丢了。
+/// Updates the input prompt for another edit.
 fn reedit_input(msg: &grammers_client::message::Message) -> InputMessage {
     InputMessage::new()
         .text(msg.text().to_string())

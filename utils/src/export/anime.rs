@@ -1,8 +1,4 @@
-//! 动画视频导出：对应 `utils/export.py::KoiAnimeDraw`。
-//!
-//! 帧渲染复用 [`KoiDraw::render_frame`]（`frame_index >= 0` 时正文逐字符
-//! 上彩虹色），ffmpeg 子进程用 `tokio::process::Command` 以 rawvideo 管道
-//! 喂帧，命令行参数与 ffmpeg-python 生成的 argv 一致。
+//! Renders report frames and encodes them as video.
 
 use std::path::{Path, PathBuf};
 
@@ -14,7 +10,7 @@ use crate::Result;
 use crate::export::koi_draw::KoiDraw;
 use crate::export::{finalize_tail, next_export_time, sanitize_file_stem};
 
-/// 对应 `KoiAnimeDraw`（`is_anime` 恒为 True，高度判断在原版已被注释）。
+/// Draws animated task reports.
 #[derive(Debug)]
 pub struct KoiAnimeDraw {
     inner: KoiDraw,
@@ -33,8 +29,7 @@ impl KoiAnimeDraw {
         true
     }
 
-    /// 对应每帧 `super().draw(inmemory=True, frame_index=...)` 的像素产物：
-    /// 渲染 → 水印 → convert("RGB") → invert/quantize 尾处理 → RGB24 字节。
+    /// Renders one watermarked frame as RGB24 bytes.
     pub fn render_frame_bytes(&self, frame_index: i64) -> Result<(u32, u32, Vec<u8>)> {
         let mut canvas = self.inner.render_frame(frame_index)?;
         finalize_tail(&mut canvas, self.inner.cfg.image.invert, self.inner.cfg.image.compress);
@@ -43,10 +38,7 @@ impl KoiAnimeDraw {
         Ok((w, h, rgb.into_raw()))
     }
 
-    /// 对应 `KoiAnimeDraw.draw(frames, fps)`：逐帧写 ffmpeg stdin，产出 MP4。
-    ///
-    /// 返回 `(视频路径, 首帧尺寸)`。真实编码需要环境里有 ffmpeg；本机无 ffmpeg
-    /// 时返回与原版一致的错误文案。
+    /// Encodes the report frames into a video.
     pub async fn draw_video(&self, output_dir: &Path, frames: u32, fps: u32) -> Result<(PathBuf, (u32, u32))> {
         let video_name = format!(
             "{}-{}.mp4",
@@ -82,20 +74,17 @@ impl KoiAnimeDraw {
                         .await
                         .map_err(|e| crate::Error::draw(format!("写入 ffmpeg 帧数据失败: {e}")))?;
                 }
-                // 对应 `raise KoiError(lang.KoiError_1)`
                 None => return Err(crate::Error::draw("FFmpeg 进程未正确启动")),
             }
         }
 
         match (child, stdin) {
-            // 对应 `process.stdin.close(); process.wait()`
             (Some(mut c), Some(mut si)) => {
                 si.shutdown()
                     .await
                     .map_err(|e| crate::Error::draw(format!("关闭 ffmpeg stdin 失败: {e}")))?;
                 let _ = c.wait().await;
             }
-            // 对应 `raise KoiError("没有可绘制的帧或 FFmpeg 进程未能启动。")`
             _ => {
                 return Err(crate::Error::draw("没有可绘制的帧或 FFmpeg 进程未能启动。"));
             }
@@ -147,13 +136,7 @@ impl KoiAnimeDraw {
     }
 }
 
-/// 对应 ffmpeg-python
-/// `input('pipe:', format='rawvideo', pix_fmt='rgb24', s='WxH', r=fps)
-///  .output(path, vcodec='libx264', preset='veryfast', crf=23,
-///          pix_fmt='yuv420p', y='-y', vf='scale=trunc(iw/2)*2:trunc(ih/2)*2')`
-/// 编译出的 argv（不含 `ffmpeg` 程序名本身）。
-///
-/// 注意 `y='-y'` 在 ffmpeg-python 里展开为 `-y -y`（重复的全局覆盖），忠实复刻。
+/// Builds the FFmpeg arguments for the output video.
 pub fn build_ffmpeg_args(width: u32, height: u32, fps: u32, video_path: &Path) -> Vec<String> {
     vec![
         "-f".into(),

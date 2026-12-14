@@ -1,14 +1,4 @@
-//! Clash 清洗、订阅转换 URL 拼接与任务结果清洗，对应 Python 的 `utils/cleaner.py`。
-//!
-//! 范围说明：
-//! - [`clash`]：`ClashCleaner` + `ArgCleaner`；
-//! - [`result`]：`ResultCleaner` 的任务结果路径（`start`/`sort`/`padding`/
-//!   `format_size`/`calc_used`/`koipy_summary`/`normalize_proxy_type`）。
-//!   `cleaning_geo*` / `ip_mask` 因依赖后端调度结构，落在 `bot/src/backend/geo.rs`。
-//! - `unzip` 在原仓库无任何调用方（死代码），未移植。
-//!
-//! `subconverter` / `substore` 是远程 HTTP 服务：这里只移植 URL / 参数构造与
-//! 模式选择的纯函数部分，HTTP 请求留给订阅拉取层（SUB-01）。
+//! Parses command arguments and builds subscription conversion URLs.
 
 pub mod clash;
 pub mod result;
@@ -27,12 +17,12 @@ use crate::config::{SubConverterCfg, sort_alias};
 
 // ---------------------------------------------------------------- ArgCleaner
 
-/// 对应 `ArgCleaner`。原版把 `string` 挂在实例上，这里直接用自由函数。
+/// Extracts arguments from command text.
 #[derive(Debug)]
 pub struct ArgCleaner;
 
 impl ArgCleaner {
-    /// 对应 `ArgCleaner.getarg`。
+    /// Splits command text into arguments using the given separator.
     pub fn getarg(string: Option<&str>, sep: &str) -> Vec<String> {
         match string {
             None => Vec::new(),
@@ -45,7 +35,7 @@ impl ArgCleaner {
         }
     }
 
-    /// 对应 `ArgCleaner.getall`。
+    /// Collects the command arguments.
     pub fn getall(instance_string: Option<&str>, string: Option<&str>) -> Option<Vec<String>> {
         let source = match string {
             Some(s) => s,
@@ -61,7 +51,7 @@ impl ArgCleaner {
         )
     }
 
-    /// 对应 `ArgCleaner.remove_standalone_mention`。
+    /// Removes a standalone bot mention from the command.
     pub fn remove_standalone_mention(text: Option<&str>, username: Option<&str>) -> Option<Vec<String>> {
         Self::remove_standalone_mentions(text, username.as_slice())
     }
@@ -96,13 +86,12 @@ impl ArgCleaner {
 fn url_pattern() -> &'static Regex {
     static URL_PATTERN: OnceLock<Regex> = OnceLock::new();
     URL_PATTERN.get_or_init(|| {
-        // 对应 URL_PATTERN = https?://(?:[a-zA-Z]|\d|[$-_@.&+]|[!*,]|[\w\u4e00-\u9fa5])+
         Regex::new(r"https?://(?:[a-zA-Z]|\d|[$-_@.&+]|[!*,]|[\w\x{4e00}-\x{9fa5}])+")
             .expect("URL_PATTERN 是静态正则，必须可编译")
     })
 }
 
-/// 对应 `parse_url`：确保返回 HTTP 订阅地址。
+/// Resolves an HTTP subscription URL.
 pub fn parse_url(string: &str, subcvtconf: Option<&SubConverterCfg>) -> Option<String> {
     if string.is_empty() {
         return None;
@@ -140,13 +129,12 @@ fn sha1_hex(data: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// 对应 `parse_site`：把订阅地址解析成用于展示的站点名。
+/// Extracts a display name from a subscription address.
 pub fn parse_site(suburl: &str) -> String {
     if suburl.is_empty() {
         return String::new();
     }
     let Some(m) = url_pattern().find(suburl) else {
-        // 对应 except IndexError 分支
         let args = ArgCleaner::getarg(Some(suburl), " ");
         let protocol_link = if args.len() > 1 {
             args[1].clone()
@@ -174,7 +162,7 @@ pub fn parse_site(suburl: &str) -> String {
     }
 }
 
-/// Python `urlparse(url).netloc`：scheme 之后的 authority（原样大小写与 userinfo）。
+/// Extracts the URL authority while preserving case and user information.
 pub(crate) fn netloc_of(url: &str) -> String {
     let after_scheme = match url.find("://") {
         Some(idx) => &url[idx + 3..],
@@ -186,11 +174,7 @@ pub(crate) fn netloc_of(url: &str) -> String {
 
 // ---------------------------------------------------------------- parse_command_option
 
-/// 对应 `parse_command_option`：解析指令中的 `?k=v&k=v` 选项段。
-///
-/// 返回 `serde_json::Value::Object`（workspace 已开 `preserve_order`），
-/// 值类型与 Python 一致：thread/duration 是 int、realtime/nocvt 是 bool、
-/// script 是 list、其余是 str / list[str]。
+/// Parses options attached to a command.
 pub fn parse_command_option(command: &str) -> serde_json::Value {
     const MATCH_OPTION: &[&str] = &[
         "s", "slave", "r", "rule", "sort", "thread", "t", "include", "exclude", "duration", "d", "script", "output",
@@ -259,7 +243,7 @@ pub fn parse_command_option(command: &str) -> serde_json::Value {
             let scripts: Vec<serde_json::Value> = value.split(',').map(|s| json!(s)).collect();
             command_option.insert("script".to_string(), serde_json::Value::Array(scripts));
         } else if key == "sort" {
-            // 原版：sort 值不在 SORT_STR_MAP 时会落到 match_option 分支，原样保留
+            // Keep unrecognized sort values unchanged.
             if let Some(alias) = sort_alias(&value.to_lowercase()) {
                 command_option.insert("sort".to_string(), json!(alias));
             } else {
@@ -298,7 +282,7 @@ fn defaults_of(subcvtconf: &SubConverterCfg) -> Mapping {
     }
 }
 
-/// 对应 `_pick_default`：按 5 种键名变体查找第一个非空值。
+/// Chooses a configured value or its default.
 fn pick_default(defaults: &Mapping, key: &str, fallback: &str) -> Value {
     let capitalize = |s: &str| -> String {
         let mut chars = s.chars();
@@ -323,7 +307,6 @@ fn pick_default(defaults: &Mapping, key: &str, fallback: &str) -> Value {
     ];
     for candidate in &candidates {
         if let Some(value) = defaults.get(Value::String(candidate.clone())) {
-            // Python 判断是 `value is not None and value != ""`：0 / false 都算有效。
             let valid = !matches!(value, Value::Null) && !matches!(value, Value::String(s) if s.is_empty());
             if valid {
                 return value.clone();
@@ -333,7 +316,7 @@ fn pick_default(defaults: &Mapping, key: &str, fallback: &str) -> Value {
     Value::String(fallback.to_string())
 }
 
-/// 对应 `_resolve_mode`。
+/// Resolves the subscription conversion mode.
 fn resolve_mode(subcvtconf: &SubConverterCfg) -> String {
     let mode = subcvtconf.mode.trim();
     if !mode.is_empty() {
@@ -342,7 +325,7 @@ fn resolve_mode(subcvtconf: &SubConverterCfg) -> String {
     "subconverter".to_string()
 }
 
-/// 对应 `_resolve_host_port`。
+/// Determines the converter host and port.
 fn resolve_host_port(subcvtconf: &SubConverterCfg, defaults: &Mapping) -> (String, String) {
     let mode = resolve_mode(subcvtconf);
     let default_host = "127.0.0.1";
@@ -358,7 +341,7 @@ fn resolve_host_port(subcvtconf: &SubConverterCfg, defaults: &Mapping) -> (Strin
     (host, port)
 }
 
-/// 对应 `_resolve_scheme`。
+/// Selects the URL scheme for the converter.
 fn resolve_scheme(subcvtconf: &SubConverterCfg, defaults: &Mapping) -> String {
     let template_backend = subcvtconf.template.backend.as_str();
     let parsed = crate::subconvet::util::urlsplit(template_backend);
@@ -368,7 +351,7 @@ fn resolve_scheme(subcvtconf: &SubConverterCfg, defaults: &Mapping) -> String {
     py_value_string(&pick_default(defaults, "scheme", "http"))
 }
 
-/// 对应 `_resolve_target`。
+/// Determines the requested subscription format.
 fn resolve_target(subcvtconf: &SubConverterCfg, defaults: &Mapping) -> String {
     let mode = resolve_mode(subcvtconf);
     let template_backend = subcvtconf.template.backend.as_str();
@@ -384,7 +367,7 @@ fn py_value_string(value: &Value) -> String {
     crate::subconvet::producers::py_str(value)
 }
 
-/// 对应 `_register_placeholder`。
+/// Registers a value for substitution in the URL template.
 fn register_placeholder(placeholders: &mut Vec<(String, String)>, key: &str, value: Option<&Value>) {
     if key.is_empty() {
         return;
@@ -409,8 +392,6 @@ fn register_placeholder(placeholders: &mut Vec<(String, String)>, key: &str, val
         }
     };
 
-    // Python 用 set 存变体（顺序不确定）；这里用固定顺序，值全部相同，
-    // 只有当占位符键互为前缀子串时才会影响替换结果（实测模板不会出现该形态）。
     let mut variants: Vec<String> = vec![
         key.to_string(),
         key.to_lowercase(),
@@ -437,7 +418,6 @@ fn register_placeholder(placeholders: &mut Vec<(String, String)>, key: &str, val
 }
 
 fn percent_encode_utf8(value: &str) -> String {
-    // Python `urllib.parse.quote(value, encoding="utf-8")`：safe='/'。
     const SET: &AsciiSet = &percent_encoding::NON_ALPHANUMERIC
         .remove(b'-')
         .remove(b'_')
@@ -447,7 +427,7 @@ fn percent_encode_utf8(value: &str) -> String {
     utf8_percent_encode(value, SET).to_string()
 }
 
-/// 对应 `_build_placeholders`。
+/// Collects placeholder values for a conversion request.
 fn build_placeholders(suburl: &str, subcvtconf: &SubConverterCfg) -> Vec<(String, String)> {
     let defaults = defaults_of(subcvtconf);
     let (host, port) = resolve_host_port(subcvtconf, &defaults);
@@ -488,7 +468,7 @@ fn build_placeholders(suburl: &str, subcvtconf: &SubConverterCfg) -> Vec<(String
     out
 }
 
-/// 对应 `_render_backend_template`。
+/// Expands the converter URL template.
 fn render_backend_template(suburl: &str, subcvtconf: &SubConverterCfg) -> String {
     let template = subcvtconf.template.backend.as_str();
     if template.trim().is_empty() {
@@ -502,7 +482,7 @@ fn render_backend_template(suburl: &str, subcvtconf: &SubConverterCfg) -> String
     rendered
 }
 
-/// 对应 `protocol_join`。
+/// Builds a conversion URL for a protocol link when conversion is enabled.
 pub fn protocol_join(protocol_link: &str, subcvtconf: &SubConverterCfg) -> String {
     if protocol_link.is_empty() {
         return String::new();
@@ -524,7 +504,7 @@ pub fn protocol_join(protocol_link: &str, subcvtconf: &SubConverterCfg) -> Strin
     render_backend_template(protocol_link, subcvtconf)
 }
 
-/// 对应 `sub_convert`：订阅转换 URL 拼接（builtin / subconverter / substore 三种模式）。
+/// Builds a subscription conversion request URL.
 pub fn sub_convert(suburl: &str, subcvtconf: &SubConverterCfg) -> String {
     if suburl.is_empty() {
         return String::new();
@@ -563,7 +543,7 @@ fn hide_patterns() -> &'static (Regex, Regex, Regex) {
     })
 }
 
-/// 对应 `hide_sensitive_address`：隐藏字符串中的域名、IPv4 和 IPv6 地址。
+/// Masks sensitive parts of an address for display.
 pub fn hide_sensitive_address(text: &str) -> String {
     let (ipv4, ipv6, domain) = hide_patterns();
     let text = ipv4.replace_all(text, "***").to_string();
@@ -571,7 +551,7 @@ pub fn hide_sensitive_address(text: &str) -> String {
     domain.replace_all(&text, "***").to_string()
 }
 
-/// 对应 `is_valid_path`。
+/// Accepts absolute paths or relative paths with valid components.
 pub fn is_valid_path(path_string: &str) -> bool {
     let path = std::path::Path::new(path_string);
     if path.is_absolute() {
@@ -583,7 +563,7 @@ pub fn is_valid_path(path_string: &str) -> bool {
     })
 }
 
-/// 近似 Python `str.isidentifier()`（XID 语义用 Unicode 字母/数字近似）。
+/// Checks whether a path component is a valid identifier.
 fn is_python_identifier(s: &str) -> bool {
     let mut chars = s.chars();
     match chars.next() {
@@ -649,7 +629,6 @@ mod tests {
         assert_eq!(option.get("sort"), Some(&json!("HTTP升序")));
         assert_eq!(option.get("slave"), Some(&json!("1")));
         assert_eq!(option.get("include"), Some(&json!("HK")));
-        // Python 侧 "x" 不在 match_option 里，会被丢弃
         assert_eq!(option.get("x"), None);
         let slaves = option.get("slaves").and_then(|v| v.as_array()).unwrap();
         assert_eq!(slaves.len(), 2);
@@ -666,7 +645,6 @@ mod tests {
     #[test]
     fn is_valid_path_semantics() {
         assert!(is_valid_path("C:\\x\\sub.yaml"));
-        // Python 侧 "sub.yaml".isidentifier() 为 False（点号不在标识符字符集里）
         assert!(!is_valid_path("sub.yaml"));
         assert!(is_valid_path("sub_yaml"));
         assert!(is_valid_path("."));

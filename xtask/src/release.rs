@@ -1,12 +1,4 @@
-//! 发布辅助：Telegram 发布播报与 changelog。
-//!
-//! 移植自 `utils/tools/release.py`（Git 跟踪基线）。边界划分：
-//! - 构建/打包/上传 GitHub Release 由 release-pack 子命令与
-//!   `.github/workflows/release.yml`（CI）承担，这里不重复；
-//! - 这里只移植 CI 覆盖不到的部分：向 Telegram 频道发发布播报（changelog 文本 + 归档文档 + 置顶）。
-//!
-//! 加固（有意偏离）：走 Telegram Bot API 而非 MTProto 客户端；默认 dry-run，
-//! 实际发送需要 --yes；artifact 缺失时跳过并告警，原版会发占位文档，这里不再复刻。
+//! Generates release notes and publishes Telegram announcements.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,7 +8,7 @@ use clap::Subcommand;
 
 use crate::util;
 
-/// 与原版 release.py 的产物表对齐（CI 产物命名一致）。
+/// Expected release artifacts for supported platforms.
 pub const RELEASE_ARTIFACTS: &[&str] = &[
     "koipy-linux-amd64",
     "koipy-windows-amd64",
@@ -51,7 +43,7 @@ pub enum ReleaseAction {
         #[arg(long)]
         yes: bool,
     },
-    /// 打印最近两个 tag 之间的 commit 列表（原版 get_commits_between_last_two_tags）。
+    /// 列出最近两个标签之间的提交。
     Notes {
         /// 仓库路径，默认当前目录。
         #[arg(long, default_value = ".")]
@@ -137,8 +129,7 @@ pub fn run(action: ReleaseAction) -> anyhow::Result<()> {
     }
 }
 
-/// 对齐原版 part1 的播报文本：首行是 `🔔Koipy v{ver} 发布包`，随后拼 CHANGELOG 第 2 行起的内容。
-/// Python 侧是 `"".join(texts[1:])`（保留每行行尾换行），等价于「第一个 \n 之后的原文」。
+/// Formats the changelog for a Telegram announcement.
 pub fn build_changelog_message(version: &str, changelog_text: &str) -> String {
     let rest = match changelog_text.split_once('\n') {
         Some((_, rest)) => rest.to_string(),
@@ -147,7 +138,7 @@ pub fn build_changelog_message(version: &str, changelog_text: &str) -> String {
     format!("🔔Koipy v{version} 发布包\n⬆️更新日志: \n\n{rest}")
 }
 
-/// 在归档目录里找与产物表对应的文件（koipy-<target>-v*.{zip,tar.gz}）。
+/// Finds the expected release artifacts in the archive directory.
 pub fn collect_artifacts(artifacts_dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
     for target in RELEASE_ARTIFACTS {
@@ -281,7 +272,6 @@ mod tests {
     fn changelog_message_matches_python_join() {
         let changelog = "## v2.0.2\n- fix a\n- fix b\n";
         let msg = build_changelog_message("2.0.2", changelog);
-        // Python "".join(texts[1:]) 保留行尾换行
         assert_eq!(msg, "🔔Koipy v2.0.2 发布包\n⬆️更新日志: \n\n- fix a\n- fix b\n");
     }
 

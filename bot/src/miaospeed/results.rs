@@ -1,7 +1,4 @@
-//! 对应 Python `bot/miaospeed/results.py` 的 `ResultAccumulator` 部分：
-//! 协议响应 → 表格数据（列名 → 行值列表）的转换。
-//!
-//! 多后端合并（`BackendResultMerger`）在 [`crate::backend::merge`]。
+//! Accumulates backend frames and converts them into report data.
 
 use std::collections::HashMap;
 
@@ -16,11 +13,10 @@ use koipy_core::miaospeed::{
 use super::domain::BackendError;
 use super::task_types::SlaveRuntimeOption;
 
-/// 对应 `ColorResolver.STYLE_KEY`。
+/// Key for per-cell styles in the result table.
 pub const STYLE_KEY: &str = "_cell_styles";
 
-/// 结果表需要的语言键集合（对应原版 `lang.Export_*` 属性访问）。
-/// 值取自当前语言包；缺键时回落 Python `Translation` 的默认值。
+/// Column names used to assemble task results.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResultKeys {
     pub node_name: String,
@@ -122,7 +118,7 @@ impl ResultKeys {
     }
 }
 
-/// 对应 `decode_matrix_payload`：解出对象形态的 payload，非对象返回空。
+/// Decodes measurement data from a matrix payload.
 pub fn decode_matrix_payload(payload: Option<&str>) -> Result<Map<String, Value>, BackendError> {
     let Some(payload) = payload else {
         return Ok(Map::new());
@@ -149,13 +145,13 @@ fn joined_values(value: &Value) -> String {
     }
 }
 
-/// 对应 `ResultAccumulator`。
+/// Collects partial results until the backend finishes.
 #[derive(Debug)]
 pub struct ResultAccumulator {
     request: ProtocolRequest,
     nodes: Vec<Value>,
     keys: ResultKeys,
-    /// 对应 `progress_data`：进度帧逐条累积。
+    /// Accumulates data from a progress frame.
     pub progress_data: Map<String, Value>,
     positions: HashMap<String, Vec<usize>>,
     progress_rows: Vec<Option<usize>>,
@@ -196,7 +192,7 @@ impl ResultAccumulator {
         self
     }
 
-    /// 对应 task 层 `contain_geo()` 的判定结果。
+    /// Enables topology processing with the supplied runtime settings.
     pub fn set_geo(&mut self, runtime: SlaveRuntimeOption) {
         self.geo = true;
         self.geo_runtime = runtime;
@@ -217,10 +213,7 @@ impl ResultAccumulator {
         info
     }
 
-    /// 当前进度表的**快照**（不消费内部状态），供实时渲染使用。
-    ///
-    /// 对应原版 `RealtimeRenderer._clean_result(client, request)` 里读
-    /// `client.accumulator.progress_data` 的那一步。
+    /// Captures the current result without consuming accumulated data.
     pub fn snapshot(&self) -> Map<String, Value> {
         self.progress_data.clone()
     }
@@ -230,7 +223,7 @@ impl ResultAccumulator {
         self.final_data.take().unwrap_or_default()
     }
 
-    /// 对应 `convert_result`：Result 帧 → 完整表格。
+    /// Converts completed measurements into a task result.
     pub fn convert_result(&mut self, response: &SlaveResponse) -> Map<String, Value> {
         let mut info = self.empty_result();
         let slots = self.sort_slots(&response.Result.Results);
@@ -254,7 +247,7 @@ impl ResultAccumulator {
         info
     }
 
-    /// 对应 `convert_progress`。
+    /// Converts a progress update into partial result data.
     pub fn convert_progress(&mut self, response: &SlaveResponse) -> &Map<String, Value> {
         let record = &response.Progress.Record;
         let Some(position) = self.progress_position(record) else {
@@ -335,7 +328,7 @@ impl ResultAccumulator {
         true
     }
 
-    /// 对应 `convert_geo_result`：委托给 `backend::geo::cleaning_geo`。
+    /// Builds a result from topology measurements.
     pub fn convert_geo_result(&mut self, data: &Value) {
         let raw_slots = data
             .get("Result")
@@ -355,14 +348,12 @@ impl ResultAccumulator {
         self.final_data = Some(info);
     }
 
-    /// 对应 `apply_matrices`。
+    /// Applies measurement matrices to the result columns.
     pub fn apply_matrices(&mut self, info: &mut Map<String, Value>, matrices: &[MatrixResponse]) {
         for matrix in matrices {
             let payload = match decode_matrix_payload(matrix.Payload.as_deref()) {
                 Ok(p) => p,
                 Err(err) => {
-                    // 原版会向调用链抛协议错误；这里按告警吞掉单个坏帧，
-                    // 保持其余矩阵可用（与 service 层的错误兜底语义一致）。
                     tracing::warn!("invalid matrix payload: {err}");
                     continue;
                 }
@@ -501,7 +492,7 @@ impl ResultAccumulator {
         self.keys.http_s_delay.clone()
     }
 
-    /// 对应 `_sort_slots`：按参考节点名的出现顺序对齐槽位。
+    /// Orders slots by occurrence of each reference node name.
     fn sort_slots(&self, slots: &[SlaveEntrySlot]) -> Vec<SlaveEntrySlot> {
         let mut order: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
         for (index, node) in self.nodes.iter().enumerate() {
@@ -621,7 +612,7 @@ fn payload_str(payload: &Map<String, Value>, key: &str) -> String {
     payload.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
-/// 对应 `ColorResolver.extract_script_style`：仅取 Background 色。
+/// Extracts cell styling from a script result.
 pub fn extract_script_style(payload: &Map<String, Value>) -> Map<String, Value> {
     let mut style = Map::new();
     let Some(bg) = payload
@@ -638,8 +629,7 @@ pub fn extract_script_style(payload: &Map<String, Value>) -> Map<String, Value> 
     style
 }
 
-/// 对应 `ColorResolver.normalize_color`：CSV RGB → hex，其余交给
-/// localization 的 PIL 对齐解析器。
+/// Normalizes a color value for report rendering.
 pub fn normalize_color(raw: &str) -> Option<String> {
     let text = raw.trim();
     if text.is_empty() {
@@ -682,7 +672,7 @@ fn parse_csv_rgb(text: &str) -> Option<String> {
     Some(format!("#{:02x}{:02x}{:02x}", values[0], values[1], values[2]))
 }
 
-/// 对应 `ColorResolver.append_style_cell`。
+/// Appends a style entry for one result cell.
 pub fn append_style_cell(info: &mut Map<String, Value>, key: &str, style: Map<String, Value>) {
     let style_map = info
         .entry(STYLE_KEY.to_string())

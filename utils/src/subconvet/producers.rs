@@ -1,8 +1,4 @@
-//! 订阅产出，对应 Python 的 `utils/subconvet/producers.py`。
-//!
-//! 注意：本模块的 `_normalize_proxy` 与 `parsers.py` 的同名函数**不是**同一个函数
-//! —— producers 版会补默认 `name`，且列表内的空映射/空序列会被保留
-//! （`util::normalize_proxy` 对应 parsers 版，别混用）。
+//! Serializes normalized proxies in the selected subscription format.
 
 use serde_json::json;
 use serde_yaml::{Mapping, Value};
@@ -14,7 +10,7 @@ use crate::subconvet::SubConvertError;
 pub const CLASHMETA_TARGETS: &[&str] = &["clash", "clashmeta", "clash.meta", "meta", "mihomo", "stash"];
 pub const JSON_TARGETS: &[&str] = &["json", "plain json", "plainjson"];
 
-/// 对应 `normalize_target`。
+/// Resolves output format aliases.
 pub fn normalize_target(target: Option<&str>) -> String {
     target.unwrap_or("ClashMeta").trim().to_string()
 }
@@ -24,7 +20,7 @@ fn matches(targets: &[&str], target: Option<&str>) -> bool {
     targets.iter().any(|t| *t == normalized.to_lowercase())
 }
 
-/// 对应 `producers._normalize_proxy`（producers 版）。
+/// Normalizes a proxy for export.
 pub fn producer_normalize_proxy(proxy: &Mapping) -> Mapping {
     let mut item = proxy.clone();
 
@@ -39,7 +35,6 @@ pub fn producer_normalize_proxy(proxy: &Mapping) -> Mapping {
         && let Some(converted) = python_int(&port)
     {
         set(&mut item, "port", Value::from(converted));
-        // Python 的 `except (TypeError, ValueError): pass` —— 转换失败保持原值。
     }
 
     let name_empty = match get(&item, "name") {
@@ -82,7 +77,7 @@ fn set(proxy: &mut Mapping, key: &str, value: Value) {
     proxy.insert(Value::String(key.to_string()), value);
 }
 
-/// Python `int(value)` 的等价转换（失败返回 None）。
+/// Converts a value to an integer for export.
 fn python_int(value: &Value) -> Option<i64> {
     match value {
         Value::Bool(true) => Some(1),
@@ -93,7 +88,7 @@ fn python_int(value: &Value) -> Option<i64> {
     }
 }
 
-/// Python `str()` 语义。
+/// Formats a value as subscription text.
 pub fn py_str(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -129,11 +124,11 @@ pub fn py_str(value: &Value) -> String {
     }
 }
 
-/// Python `repr()` 的近似：字符串带单引号，容器递归。
+/// Formats a value as a quoted literal.
 fn py_repr(value: &Value) -> String {
     match value {
         Value::String(s) => {
-            // Python repr 对字符串优先用单引号；含 ' 且不含 " 时用双引号。
+            // Prefer single quotes unless double quotes avoid an escape.
             if s.contains('\'') && !s.contains('"') {
                 format!("\"{s}\"")
             } else {
@@ -144,7 +139,7 @@ fn py_repr(value: &Value) -> String {
     }
 }
 
-/// 对应 `_compact`：映射丢 None/""/[]/{}；序列丢 None/""（保留空映射/空序列元素）。
+/// Compacts a proxy entry for export.
 fn compact(value: &Value) -> Value {
     match value {
         Value::Mapping(map) => {
@@ -183,7 +178,7 @@ fn normalize_proxies(proxies: &[Mapping]) -> Vec<Mapping> {
     proxies.iter().map(producer_normalize_proxy).collect()
 }
 
-/// 对应 `"\n".join(str(line) for line in comments)`。
+/// Formats the comments that precede exported proxies.
 fn comment_lines(value: &Value) -> Vec<String> {
     match value {
         Value::Sequence(seq) => seq.iter().map(py_str).collect(),
@@ -193,7 +188,7 @@ fn comment_lines(value: &Value) -> Vec<String> {
     }
 }
 
-/// 对应 `ClashMetaProducer.produce`。
+/// Renders a Clash Meta subscription.
 pub fn produce_clashmeta(proxies: &[Mapping], metadata: Option<&Mapping>) -> String {
     let mut payload = metadata.cloned().unwrap_or_default();
     let comments = payload.remove(Value::String("_comments".to_string()));
@@ -212,12 +207,11 @@ pub fn produce_clashmeta(proxies: &[Mapping], metadata: Option<&Mapping>) -> Str
     if lines.is_empty() {
         text
     } else {
-        // 只有写在文档正文之前，YAML 注释才不会被后续解析吞掉。
         format!("{}\n{}", lines.join("\n"), text)
     }
 }
 
-/// 把 `serde_yaml::Value` 转成 `serde_json::Value`（用于 JSON 产出与差分）。
+/// Converts a subscription value to JSON.
 pub fn value_to_json(value: &Value) -> serde_json::Value {
     match value {
         Value::Null => serde_json::Value::Null,
@@ -248,7 +242,7 @@ pub fn value_to_json(value: &Value) -> serde_json::Value {
     }
 }
 
-/// 对应 `JsonProducer.produce`（`json.dumps(..., ensure_ascii=False, indent=2)`）。
+/// Renders a JSON subscription.
 pub fn produce_json(proxies: &[Mapping]) -> String {
     let arr: Vec<serde_json::Value> = normalize_proxies(proxies)
         .iter()
@@ -257,7 +251,7 @@ pub fn produce_json(proxies: &[Mapping]) -> String {
     serde_json::to_string_pretty(&serde_json::Value::Array(arr)).unwrap_or_default()
 }
 
-/// 对应 `ProducerRegistry.produce`。
+/// Selects the exporter for the requested target.
 pub fn produce(
     proxies: &[Mapping],
     target: Option<&str>,

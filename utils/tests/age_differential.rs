@@ -1,5 +1,4 @@
-//! SEC-01 差分测试：用官方 `age` crate 加密，用移植实现解密，
-//! 验证 against 参考实现（等价于 Python oracle，但更强：直接对齐 age 规范）。
+//! Checks age decryption with encrypted test data.
 #![cfg_attr(test, allow(clippy::panic))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

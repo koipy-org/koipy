@@ -1,8 +1,4 @@
-//! 版本管理：单一来源 = workspace Cargo.toml 的 `[workspace.package].version`。
-//!
-//! 替代原版 `utils/tools/get_koipy_version.py`（从 `utils.__version__` 剥离后缀写 version.txt）
-//! 与 `patch.py` 的版本注入。有意偏离：不再维护 version.txt / pyproject 双源，
-//! 「改版本」就是改 workspace Cargo.toml。
+//! Reads and updates the package version in the workspace manifest.
 
 use clap::Subcommand;
 use std::fs;
@@ -49,7 +45,7 @@ pub fn run(action: Option<VersionAction>) -> anyhow::Result<()> {
     }
 }
 
-/// 剥离预发布后缀：`2.0.2-dev` -> `2.0.2`（对齐原版 `__version__.split("-")[0]`）。
+/// Strips the prerelease suffix from a version string.
 pub fn strip_pre_release(v: &str) -> &str {
     v.split('-').next().unwrap_or(v)
 }

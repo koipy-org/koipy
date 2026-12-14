@@ -1,13 +1,4 @@
-//! 配置浏览选择器（对应 Python `selector.py::ConfigSelector`）。
-//!
-//! 只做**纯逻辑**：路径提取、路径显示文本、条目渲染、分页键盘、进入子项、返回上一级。
-//! 真正的 `edit_text` I/O 在 telegram 层（`callback.rs`），与其它选择器一致。
-//!
-//! 原版的非显而易见行为都如实复刻：
-//! - `path_extract` 先按 `PATH_PATTERN`（整段即路径）匹配，否则按 `lang.cfg1` 前缀切分；
-//! - 「返回上一层」是把消息文本改成父路径后**重新走一遍 accept**（索引不匹配 →
-//!   渲染整层），因此父层总是回到**第 1 页**；
-//! - 叶子项的键盘固定是 `[修改配置] / [删除配置] / [返回上一层, 关闭]`。
+//! Builds paginated keyboards for browsing and editing configuration.
 
 use serde_yaml::Value;
 
@@ -17,10 +8,10 @@ use koipy_core::parser::{YamlPathHandler, detect_type, validate_path};
 use super::api::Api;
 use super::keyboard::{ConfigButtonLabel, InlineButton, PageLang, page_frame};
 
-/// 每页行数 / 列数（对应 `ConfigSelector.row` / `column`）。
+/// Rows per configuration page.
 pub const ROW: usize = 5;
 pub const COLUMN: usize = 2;
-/// 内容 callback 的分隔符（对应 `ConfigSelector.split`）。
+/// Separator used in configuration callbacks.
 pub const SPLIT: &str = "?c=";
 
 /// 一页配置浏览内容（文本 + 键盘）。
@@ -34,13 +25,9 @@ fn t(lang: &LanguagePack, key: &str, fallback: &str) -> String {
     lang.get_or(key, fallback).to_string()
 }
 
-/// 对应 `ConfigSelector.path_extract`。
-///
-/// 先按 `PATH_PATTERN`（整段就是路径，`^...$` 锚定、**不做 trim**）判定；
-/// 否则按 `lang.cfg1`（`路径： `）切分，取其后第一行并 strip。
+/// Extracts the configuration path from the displayed message.
 pub fn path_extract(lang: &LanguagePack, text: &str) -> Option<String> {
-    // 对应 `re.search(r'^[$]...$', text)`：整段是路径，或路径 + 单个结尾换行
-    // （Python 的 `$` 允许匹配末尾换行之前）。
+    // Allow a single trailing newline after a configuration path.
     if validate_path(text).is_ok() {
         return Some(text.to_string());
     }
@@ -62,7 +49,7 @@ pub fn path_extract(lang: &LanguagePack, text: &str) -> Option<String> {
     }
 }
 
-/// 对应 `_build_path_text`。
+/// Formats the current path for display.
 pub fn build_path_text(lang: &LanguagePack, path: &str) -> String {
     format!(
         "{}{}{}\n{}`/get {path}`\n{}`/set {path} <value>`",
@@ -74,7 +61,7 @@ pub fn build_path_text(lang: &LanguagePack, path: &str) -> String {
     )
 }
 
-/// 对应 `_render_items`：把当前层渲染成按钮标签（callback 仍按下标）。
+/// Builds labels for the entries at the current path.
 pub fn render_items(parsed: &Value) -> Vec<String> {
     match parsed {
         Value::Sequence(items) => items
@@ -111,7 +98,7 @@ fn del_button(lang: &LanguagePack) -> InlineButton {
     InlineButton::localized(&t(lang, "b_del_conf", "🗑️删除配置"), Api::CFG_DEL)
 }
 
-/// `[返回预览, 重载确认]`（对应 `del_cfg_page` / `set_cfg_page` 的收尾键盘）。
+/// Builds a keyboard for the configuration result.
 pub fn result_board(lang: &LanguagePack) -> Vec<Vec<InlineButton>> {
     vec![vec![
         comeback2_button(lang),
@@ -125,7 +112,7 @@ fn value_at(raw: &Value, path: &str) -> Result<Value, String> {
     handler.get_value(path).cloned().map_err(|e| e.to_string())
 }
 
-/// 分页键盘（内容按钮 + `Close`），对应 `update_from_callback` / `send_value` 的 list/dict 分支。
+/// Builds a keyboard for a list of settings.
 fn list_board(lang: &LanguagePack, parsed: &Value, page: i64, with_comeback: bool) -> Vec<Vec<InlineButton>> {
     let ct = render_items(parsed);
     let call_content: Vec<String> = (0..ct.len()).map(|i| i.to_string()).collect();
@@ -149,7 +136,7 @@ fn list_board(lang: &LanguagePack, parsed: &Value, page: i64, with_comeback: boo
     board
 }
 
-/// 渲染一个值（对应 `send_value`）：列表/字典 → 翻页；标量 → 叶子页。
+/// Formats a configuration value for display.
 fn render_value(lang: &LanguagePack, value: &Value, path: &str) -> ConfigPage {
     let text = build_path_text(lang, path);
     if matches!(value, Value::Sequence(_) | Value::Mapping(_)) {
@@ -175,7 +162,7 @@ fn render_value(lang: &LanguagePack, value: &Value, path: &str) -> ConfigPage {
     }
 }
 
-/// Python `str(value)`（叶子项的 `f"{_v}"`）。
+/// Converts a configuration value to text.
 fn py_str(value: &Value) -> String {
     match value {
         Value::Null => "None".to_string(),
@@ -189,10 +176,7 @@ fn py_str(value: &Value) -> String {
     }
 }
 
-/// 配置浏览翻页（对应 `update_from_callback`）。
-///
-/// `page_num == 1` 且消息文本含 `lang.panel`（即从 `/panel` 进来的第一跳）时从根开始；
-/// 否则从当前消息文本里提取路径。
+/// Opens the root from the panel or pages through the current path.
 pub fn page(lang: &LanguagePack, raw: &Value, message_text: &str, page_num: i64) -> Result<ConfigPage, String> {
     let panel = t(lang, "panel", "");
     let path = if page_num == 1 && !panel.is_empty() && message_text.contains(panel.as_str()) {
@@ -210,7 +194,7 @@ pub fn page(lang: &LanguagePack, raw: &Value, message_text: &str, page_num: i64)
     })
 }
 
-/// 进入某个内容项（对应 `accept`）。
+/// Opens the selected configuration entry.
 pub fn accept(lang: &LanguagePack, raw: &Value, message_text: &str, idx: &str) -> Result<ConfigPage, String> {
     let path = path_extract(lang, message_text).unwrap_or_else(|| YamlPathHandler::ROOT_PATH.to_string());
     let parsed = value_at(raw, &path)?;
@@ -238,9 +222,7 @@ pub fn accept(lang: &LanguagePack, raw: &Value, message_text: &str, idx: &str) -
     }
 }
 
-/// 返回上一级（对应 `come_back`）。
-///
-/// 已在根（`$.`）时返回 `Ok(None)`（原版直接 return，不改消息）。
+/// Navigates back to the parent configuration page.
 pub fn come_back(lang: &LanguagePack, raw: &Value, message_text: &str) -> Result<Option<ConfigPage>, String> {
     let Some(path) = path_extract(lang, message_text) else {
         return Ok(None);
@@ -248,7 +230,6 @@ pub fn come_back(lang: &LanguagePack, raw: &Value, message_text: &str) -> Result
     if path == YamlPathHandler::ROOT_PATH {
         return Ok(None);
     }
-    // 校验路径有效（原版在这里会抛 YAMLPathError 并编辑错误文案）。
     value_at(raw, &path)?;
     let mut parent = path
         .rsplit_once('.')
@@ -261,7 +242,7 @@ pub fn come_back(lang: &LanguagePack, raw: &Value, message_text: &str) -> Result
     Ok(Some(render_value(lang, &value, &parent)))
 }
 
-/// `/del` 的路径（对应 `del_cfg_page`）：从消息文本里取当前路径。
+/// Resolves the configuration entry selected for deletion.
 pub fn delete_target(lang: &LanguagePack, message_text: &str) -> Option<String> {
     path_extract(lang, message_text)
 }
@@ -284,9 +265,7 @@ mod tests {
     fn path_extract_prefers_whole_text_then_prefix() {
         let lang = builtin_language();
         assert_eq!(path_extract(&lang, "$.slaveConfig").as_deref(), Some("$.slaveConfig"));
-        // 正则锚定 `^...$` 且不 trim：带前后空白的整段**不**算路径（原版如此）
         assert_eq!(path_extract(&lang, "  $.a.b  "), None);
-        // 末尾单个换行允许（Python `$` 的语义）
         assert_eq!(path_extract(&lang, "$.a.b\n").as_deref(), Some("$.a.b"));
 
         let text = build_path_text(&lang, "$.slaveConfig");
@@ -343,7 +322,6 @@ mod tests {
         let lang = builtin_language();
         let leaf_text = build_path_text(&lang, "$.slaveConfig.slaves[0]");
         let parent = come_back(&lang, &raw(), &leaf_text).expect("应成功").expect("应有父层");
-        // 原版 `path.rsplit(".", 1)[0]`：列表元素的「上一层」是它所属的映射（跳过列表名）。
         assert!(parent.text.contains("$.slaveConfig\n"), "实际: {}", parent.text);
         // 父层有 ComeBack + Close
         assert_eq!(parent.board.last().unwrap().len(), 2);

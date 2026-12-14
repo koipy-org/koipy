@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! DRAW-04 渲染结构断言：logo 绘制 / draw_type 集成 / 动画帧。
-//! HANDOFF §7：栅格自绘不与 PIL 像素级比对，断言结构不变量。
+//! Checks the structure of rendered logos and media.
 
 use std::path::PathBuf;
 
@@ -85,7 +84,6 @@ fn asset_logos_are_non_empty() {
     let wg = koipy_core::logo::wireguard::draw(&dir, None).unwrap();
     assert!(count_non_transparent(&vmess) > 100);
     assert!(count_non_transparent(&wg) > 100);
-    // 缺失资源文件时报原版文案
     let empty = std::path::Path::new("/");
     let err = koipy_core::logo::vmess::draw(empty, None).unwrap_err().to_string();
     assert!(err.contains("Vmess logo not found"), "{err}");
@@ -153,7 +151,6 @@ fn anime_frame_bytes_are_rgb24() {
 
 #[test]
 fn video_errors_when_ffmpeg_missing() {
-    // 本机无 ffmpeg：spawn 失败应返回原版同文案错误；若环境装了 ffmpeg 则跳过
     if which_ffmpeg() {
         return;
     }

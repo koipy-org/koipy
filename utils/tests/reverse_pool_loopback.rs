@@ -1,13 +1,4 @@
-//! 反向连接池回环测试（MS-05）。
-//!
-//! 扮演「miaospeed 后端」：主动拨入本侧的反向端点 → 发 `ReverseHello` →
-//! 收 `ReverseAck` → 之后就是一条标准 msr-v1 连接。断言：
-//!
-//! - 签名正确才被接受，错误签名/重放被拒绝并收到 `ReverseError`；
-//! - 任务能从池里借到连接、收发帧，归还后**复用同一条**（后端只看到一次握手）；
-//! - 端点 `stop()` 会关掉池里的连接。
-//!
-//! 全部走 `127.0.0.1` 随机端口，不依赖真实后端。
+//! Exercises the reverse connection pool with a local test backend.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

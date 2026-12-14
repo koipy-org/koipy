@@ -1,13 +1,4 @@
-//! 栅格画布：对应 PIL `Image` + `ImageDraw` + `pilmoji/RainbowDraw.text` 的绘图原语。
-//!
-//! 语义对齐点：
-//! - `color_block`：Python `Image.new('RGBA', size, rgba[:3])` —— **alpha 被丢弃**，实际不透明。
-//! - `c_block_grad`：逐行线性渐变，带 `c.alpha`。
-//! - `ImageDraw.line(width=w)`：以线段为中心的横向覆盖带（实测 w=3 → c-1..c+1，w=2 → c..c+1）。
-//! - `paste(..., mask)`：按 alpha 混合 RGB，目标像素 alpha 不变。
-//! - `Image.alpha_composite`：标准 SrcOver（含 alpha 通道）。
-//! - 文本：默认锚点 `la`（y 为 ascender 顶），这里用 baseline = y + ascent。
-//! - emoji：`RainbowDraw.text` 逐 node 推进，emoji 宽度 = `int(scale * font.size)`。
+//! Provides image compositing, shapes, and text for report rendering.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -20,12 +11,7 @@ use crate::Result;
 use crate::export::emoji::{EmojiSource, to_nodes};
 use crate::export::font::{KoiFont, TextMeter};
 
-/// 进程级图片资源缓存：路径 → 解码后的原图 + 按尺寸记忆化的缩放副本。
-///
-/// `RainbowDraw.text` 的 emoji 与 `_draw_stack` 的栈图标原先每遇到一个节点
-/// 都重新 open/decode/resize 同一张 PNG；结果只由 (路径, 目标尺寸) 决定。
-/// 只缓存**成功解码**的结果：资源包（Twemoji）首次运行尚未下载完成时，
-/// 后续仍会重新尝试，不会被空结果卡住。
+/// Caches decoded images by path and resized copies by dimensions.
 static IMAGE_ASSETS: OnceLock<Mutex<HashMap<PathBuf, Arc<ImageAsset>>>> = OnceLock::new();
 
 /// 一张已解码资源；`variants` 按目标尺寸记忆化缩放结果。
@@ -60,7 +46,7 @@ pub(crate) fn image_asset(path: &Path) -> Option<Arc<ImageAsset>> {
     Some(asset)
 }
 
-/// 取（并缓存）按 CatmullRom 缩放后的副本，语义与原先每次 resize 一致。
+/// Retrieves a resized copy of a drawing asset.
 pub(crate) fn resized_asset(asset: &Arc<ImageAsset>, w: u32, h: u32) -> Arc<RgbaImage> {
     let key = (w.max(1), h.max(1));
     {
@@ -80,10 +66,10 @@ pub(crate) fn resized_asset(asset: &Arc<ImageAsset>, w: u32, h: u32) -> Arc<Rgba
     resized
 }
 
-/// 文本绘制的 emoji 相关选项（`RainbowDraw.text` 的参数面）。
+/// Emoji rendering options for text on the canvas.
 #[derive(Debug, Clone)]
 pub struct TextOpts<'a> {
-    /// emoji 源；为 None 时不做 emoji 替换（对应普通 `ImageDraw.text`）。
+    /// Resolves the emoji provider for drawing text.
     pub emoji_source: Option<&'a EmojiSource>,
     /// `emoji_position_offset`。
     pub emoji_offset: (i64, i64),
@@ -144,8 +130,7 @@ fn row_mut(img: &mut RgbaImage, y: u32, x0: usize, x1: usize) -> &mut [u8] {
     &mut raw[y as usize * stride + x0 * 4..y as usize * stride + x1 * 4]
 }
 
-/// 对应 `RainbowDraw._get_frame_color`：HSV → RGB 的彩虹帧色。
-/// 全程 f64，与 Python `colorsys.hsv_to_rgb` 逐位一致（差分锚定）。
+/// Computes the rainbow color for an animation frame.
 pub fn frame_color(frame_idx: i64, chr_idx: usize) -> [u8; 3] {
     let hue_offset = (frame_idx * 6 - chr_idx as i64 * 30).rem_euclid(360);
     let hue = hue_offset as f64 / 360.0;
@@ -198,10 +183,7 @@ impl Canvas {
         self.img
     }
 
-    /// 对应 `Image.paste(img, pos)`（不带掩码，直接覆盖，含 alpha）。
-    ///
-    /// 按行 `copy_from_slice` 批量写，避免逐像素 `get_pixel`/`put_pixel` 的
-    /// 双重边界检查；像素结果与逐像素版本完全相同。
+    /// Pastes an image at the specified position.
     pub fn paste(&mut self, src: &RgbaImage, x: i64, y: i64) {
         let (dw, dh) = (self.img.width() as i64, self.img.height() as i64);
         let (sw, sh) = (src.width() as i64, src.height() as i64);
@@ -217,7 +199,7 @@ impl Canvas {
         }
     }
 
-    /// 对应 `Image.paste(img, pos, mask=img)`：RGB 按 alpha 混合，目标 alpha 不变。
+    /// Blends source colors using the image mask while preserving destination alpha.
     pub fn paste_masked(&mut self, src: &RgbaImage, x: i64, y: i64) {
         let (dw, dh) = (self.img.width() as i64, self.img.height() as i64);
         let (sw, sh) = (src.width() as i64, src.height() as i64);
@@ -243,12 +225,12 @@ impl Canvas {
         }
     }
 
-    /// 对应 `Image.alpha_composite(im, dest=(x, y))`：标准 SrcOver。
+    /// Composites an image over the canvas using alpha blending.
     pub fn alpha_composite(&mut self, src: &RgbaImage, x: i64, y: i64) {
         image::imageops::overlay(&mut self.img, src, x, y);
     }
 
-    /// 纯色矩形（对应 `Image.new('RGBA', size, rgb)` 的填充）。
+    /// Fills a rectangular region.
     pub fn fill_rect(&mut self, x: i64, y: i64, w: i64, h: i64, rgb: [u8; 3], alpha: u8) {
         let (dw, dh) = (self.img.width() as i64, self.img.height() as i64);
         let Some((x0, x1, y0, y1)) = clip_rect(dw, dh, w, h, x, y) else {
@@ -269,7 +251,7 @@ impl Canvas {
         }
     }
 
-    /// 对应 `ImageDraw.line(p1, p2, fill, width)` 的横/竖线（宽线覆盖带对齐 PIL）。
+    /// Draws a line between two points.
     pub fn line(&mut self, x1: i64, y1: i64, x2: i64, y2: i64, width: i64, rgb: [u8; 3]) {
         let width = width.max(1);
         if y1 == y2 {
@@ -284,7 +266,6 @@ impl Canvas {
             let (ya, yb) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
             self.fill_rect(lo, ya, hi - lo + 1, yb - ya + 1, rgb, 255);
         } else {
-            // 斜线在 export.py 中不存在；给一个简单插值实现兜底。
             let steps = (x2 - x1).abs().max((y2 - y1).abs()).max(1);
             for i in 0..=steps {
                 let x = x1 + (x2 - x1) * i / steps;
@@ -305,19 +286,14 @@ impl Canvas {
             .put_pixel(x as u32, y as u32, Rgba([rgb[0], rgb[1], rgb[2], alpha]));
     }
 
-    /// 对应 `DrawUtils.color_block`：纯色块。
-    ///
-    /// ⚠️ 原版实现是 `rgba = getrgb(c.value) + (c.alpha,); rgba = rgba[:3]`，
-    /// 再 `Image.new('RGBA', size, rgba)` —— **alpha 被截掉后默认 255**，
-    /// 也就是说关掉渐变时色块是**不透明**的。这里必须逐字复刻，不能拿 `c.alpha`。
+    /// Creates a solid color block.
     pub fn color_block(w: i64, h: i64, rgb: [u8; 3]) -> RgbaImage {
         let w = w.max(0) as u32;
         let h = h.max(0) as u32;
         RgbaImage::from_pixel(w, h, Rgba([rgb[0], rgb[1], rgb[2], 255]))
     }
 
-    /// 对应 `DrawUtils.c_block_grad(size, c, enable_grad)`：
-    /// `image.endColorsSwitch` 为 false 时退化成纯色块（`color_block`）。
+    /// Creates a gradient or an opaque solid block when gradients are disabled.
     pub fn c_block_grad(w: i64, h: i64, start: [u8; 3], end: [u8; 3], alpha: u8, enable_grad: bool) -> RgbaImage {
         if !enable_grad {
             return Self::color_block(w, h, start);
@@ -325,12 +301,7 @@ impl Canvas {
         Self::gradient_block(w, h, start, end, alpha)
     }
 
-    /// 色块绘制（对应 `c_block_grad` + `alpha_composite` 的组合）。
-    ///
-    /// `enable_grad=false` 时 `c_block_grad` 退化成 alpha=255 的纯色块，而
-    /// `imageops::overlay` 对不透明源等价于直接覆盖（其 `blend` 公式在 fg_a=1
-    /// 时输出恒等于源像素）。因此纯色路径直接批量填充，跳过整张 RgbaImage
-    /// 的分配与逐像素混合；渐变路径保持原样。
+    /// Composites a colored block onto the canvas.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_block(
         &mut self,
@@ -374,9 +345,7 @@ impl Canvas {
         img
     }
 
-    /// 对应 `RainbowDraw.text`（含 emoji 行内混排与彩虹帧色）。
-    ///
-    /// `x`/`y` 为 PIL `la` 锚点坐标（y 是 ascender 顶）。
+    /// Draws text on the canvas.
     pub fn draw_text(&mut self, x: i64, y: i64, text: &str, fill: [u8; 3], font: &KoiFont, opts: &TextOpts) {
         let scaled = font.scaled();
         let ascent = scaled.ascent();
@@ -410,7 +379,6 @@ impl Canvas {
                 }
 
                 let Some(path) = stream_path else {
-                    // 找不到图片资源：原样绘制文本（原版行为）。
                     self.draw_str(pen_x, pen_y, &node.content, fill, font, ascent);
                     pen_x += node_spacing + text_width;
                     continue;
@@ -430,7 +398,7 @@ impl Canvas {
 
                 let (ox, oy) = opts.emoji_offset;
                 if opts.invert_emoji {
-                    // 反色只作用于本次粘贴的副本，不能污染共享缓存。
+                    // Invert a copy to avoid changing the cached image.
                     let mut inverted = bitmap.as_ref().clone();
                     for px in inverted.pixels_mut() {
                         px.0[0] = 255 - px.0[0];
@@ -447,7 +415,7 @@ impl Canvas {
         }
     }
 
-    /// 普通 `ImageDraw.text`：不做 emoji 处理，整串绘制。
+    /// Draws the entire string without splitting out emoji.
     pub fn draw_str(&mut self, x: i64, y: i64, text: &str, fill: [u8; 3], font: &KoiFont, ascent: f32) {
         let scaled = font.scaled();
         let mut pen_x = x as f32;
@@ -475,19 +443,14 @@ impl Canvas {
                     for (dc, fc) in d.0.iter_mut().take(3).zip(fill.iter()) {
                         *dc = blend_channel(*dc, *fc, cov);
                     }
-                    // PIL 文本走 paste(mask)：目标 alpha 不变
+                    // Preserve the destination alpha while blending glyphs.
                 });
             }
             pen_x += scaled.h_advance(gid);
         }
     }
 
-    /// 对应 PIL `ImageDraw.text((x, y), text, fill=rgba)` **画在透明底上**的效果。
-    ///
-    /// 与 [`Canvas::draw_str`] 的区别：那个只改 RGB（等价 PIL 的 `paste(mask)`，
-    /// 目标 alpha 不变），画在 alpha 全 0 的透明底上等于什么都没画。
-    /// PIL 的 `text` 在 RGBA 图上会按 `ink_alpha × 覆盖率` 写入 alpha 通道
-    /// （实测：`fill=(0,0,0,32)` → alpha 最大值 32，边缘更小），水印必须走这条路径。
+    /// Draws a string using an RGBA color.
     pub fn draw_str_rgba(&mut self, x: i64, y: i64, text: &str, fill: [u8; 3], alpha: u8, font: &KoiFont, ascent: f32) {
         let scaled = font.scaled();
         let mut pen_x = x as f32;
@@ -535,7 +498,7 @@ impl Canvas {
         self.draw_str(x, y, &ch.to_string(), fill, font, ascent);
     }
 
-    /// 对应 `Image.convert("RGB")`：丢弃 alpha（不做合成）。
+    /// Converts the canvas to RGB pixels.
     pub fn to_rgb(self) -> image::RgbImage {
         let rgba = self.img;
         let (w, h) = rgba.dimensions();
@@ -552,7 +515,7 @@ impl Canvas {
         out
     }
 
-    /// 对应 `ImageOps.invert`（RGB 域：255 - c）。
+    /// Inverts the RGB channels.
     pub fn invert_rgb(&mut self) {
         let raw: &mut [u8] = &mut self.img;
         for p in raw.as_chunks_mut::<4>().0 {
@@ -562,8 +525,7 @@ impl Canvas {
         }
     }
 
-    /// 对应 `img.quantize(256, kmeans=1)`：调色板压缩。
-    /// PIL 用 k-means，这里用 NeuQuant，属已批准差异候选。
+    /// Reduces the image palette to 256 colors.
     pub fn quantize_256(&mut self) {
         let mut rgba = std::mem::take(&mut self.img);
         let (w, h) = rgba.dimensions();
@@ -640,12 +602,11 @@ mod tests {
         assert_eq!(b.get_pixel(5, 99).0[0], 99); // 100 * 99/100
     }
 
-    /// `image.endColorsSwitch=false` 时必须退化成纯色块（原版 `c_block_grad` 的早退分支）。
+    /// Checks that disabling gradients produces an opaque solid block.
     #[test]
     fn c_block_grad_disabled_is_solid_and_opaque() {
         let b = Canvas::c_block_grad(10, 50, [10, 20, 30], [200, 100, 50], 64, false);
         for y in 0..50 {
-            // 纯色：整块都是 value 色，且**不透明**（原版 `rgba[:3]` 丢掉了 alpha）。
             assert_eq!(b.get_pixel(3, y).0, [10, 20, 30, 255], "y={y}");
         }
     }
@@ -672,9 +633,7 @@ mod tests {
         assert_eq!(max_alpha, 32, "alpha 应等于传入值（PIL: fill alpha × 覆盖率）");
     }
 
-    /// 回归（FIX-009）：字号按 PIL 的 em 语义缩放后，`draw_str` 的墨迹位置应与
-    /// PIL `ImageDraw.text((10, 10), "测试ABC", font=truetype(f, 38))` 一致
-    /// （PIL 实测墨迹 bbox `(11, 20, 155, 55)`；容差 2px 给 FreeType 取整差异）。
+    /// Checks glyph placement with a two-pixel tolerance for font rasterization.
     #[test]
     fn text_ink_position_matches_pil() {
         let mut c = Canvas::new(400, 200, [0, 0, 0, 0]);

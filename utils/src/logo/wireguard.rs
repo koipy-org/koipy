@@ -1,4 +1,4 @@
-//! 对应 `utils/logo/wireguard.py`：加载 Wireguard.png 资源 + ensure_contrast。
+//! Renders the WireGuard protocol logo.
 
 use std::path::Path;
 

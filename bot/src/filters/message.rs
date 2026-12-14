@@ -1,17 +1,10 @@
-//! 其余过滤器纯函数，对应 `filters.py` 的 `length_filter` / `self_filter` /
-//! `group_filter` / `callback_master`，以及 `impl/command/leave.py` 的防拉群判定。
-//!
-//! 只移植可以独立成立的判定逻辑；涉及 Telegram 交互的部分（回复、退群、
-//! callback answer）由调用方执行，owner 解析依赖任务会话库的部分留给 TG-04。
+//! Filters messages, group invitations, and keyboard interactions.
 
 use serde_yaml::Value;
 
 use crate::command::MessageContext;
 
-/// 消息长度过滤器，对应 `length_filter`。
-///
-/// `-1` 表示未设置；`length`（精确长度）指定时 `min`/`max` 不生效。
-/// 原版在 `min_length > max_length` 时抛 `ValueError`，这里在构造时返回错误。
+/// Checks an exact message length or a range when no exact length is set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LengthFilter {
     length: i64,
@@ -53,15 +46,10 @@ pub fn is_self(ctx: &MessageContext, bot_id: i64) -> bool {
     ctx.sender_id == Some(bot_id)
 }
 
-/// 原版 `callback_master` 拒绝操作时的 alert 文案。
+/// Reply shown when a user cannot operate a keyboard.
 pub const CALLBACK_DENY_TEXT: &str = "不要乱动别人的操作哟👻";
 
-/// 内联键盘操作权限（对应 `callback_master`）。
-///
-/// `strict` 由调用方在创建时合并 `CONFIG.bot.strictMode`（原版
-/// `strict = strict or CONFIG.bot.strictMode`）。master 名单 =
-/// （非严格模式时的 user_list）+ admin + 消息所有者（owner 解析由调用方完成，
-/// 原版走 `TASK_SESSION_REPO`，属于 TG-04）。
+/// Checks whether the actor may use the inline keyboard.
 pub fn callback_master_allows(
     user_list: &[Value],
     strict: bool,
@@ -81,17 +69,7 @@ pub fn callback_master_allows(
     crate::filters::is_actor_in(&master, actor_id, username)
 }
 
-/// 群组白名单过滤器（对应 `group_filter`，用于 invite 群组覆写）。
-///
-/// 原版条件（按序）：
-/// 1. `msg.external_reply` 为空 —— 本函数不判定，调用侧自行排除（Rust 侧
-///    `MessageContext` 尚无该字段）；
-/// 2. `chat_id < 0`（群组/频道）；
-/// 3. `msg.date.year == now().year` —— 原版用**消息日期的年份**与当前年份比较，
-///    跨年的群白名单消息会被静默忽略，属原版怪癖，照搬；
-/// 4. `chat_id in group_id`（原始 int 相等，数字字符串不命中）；
-/// 5. 有 cmd 白名单时 `msg.command[0] in cmd`；无白名单时**返回 False**
-///    （原版 `if flt.cmd: ... return False`）。
+/// Checks whether a group can invoke the command.
 pub fn group_filter_allows(
     invite_group: &[Value],
     cmd_whitelist: &[&str],
@@ -113,12 +91,7 @@ pub fn group_filter_allows(
     }
 }
 
-/// 防拉群判定（对应 `leave.py::join_chat_notify`）：
-/// bot 被拉进群时，`antiGroup` 开启且**拉人者不在 admin 原始列表里**则应退群。
-///
-/// 注意原版用的是 `ID not in CONFIG.admin` 的**原始相等**（int 对 int），
-/// 不走 `_split_actor_config` 的数字字符串兼容 —— 配置里写 `"123"` 挡不住
-/// ID 为 123 的拉人者，属原版怪癖，照搬。
+/// Determines whether the bot should leave a newly joined group.
 pub fn anti_group_should_leave(anti_group: bool, added_by: i64, admin: &[Value]) -> bool {
     if !anti_group {
         return false;
@@ -164,7 +137,7 @@ mod tests {
     #[test]
     fn length_filter_rejects_inverted_range() {
         assert!(LengthFilter::new(-1, 5, 2).is_err());
-        // 指定精确长度时不校验 min/max（原版只在 length == -1 时检查）
+        // An exact length overrides both range limits.
         assert!(LengthFilter::new(1, 5, 2).is_ok());
     }
 
@@ -216,9 +189,7 @@ mod tests {
             2026,
             2026
         ));
-        // 无命令（原版 msg.command[0] 会抛异常，等价 False）
         assert!(!group_filter_allows(&group, &["invite"], -100123, None, 2026, 2026));
-        // 空白名单（原版 if flt.cmd 不成立 → return False）
         assert!(!group_filter_allows(&group, &[], -100123, Some("invite"), 2026, 2026));
     }
 
@@ -228,7 +199,6 @@ mod tests {
         assert!(anti_group_should_leave(true, 7, &admin));
         assert!(!anti_group_should_leave(true, 42, &admin));
         assert!(!anti_group_should_leave(false, 7, &admin));
-        // 原版怪癖：数字字符串形式的 admin 不挡 int 拉人者
         let str_admin = vec![Value::String("42".to_string())];
         assert!(anti_group_should_leave(true, 42, &str_admin));
     }
@@ -245,7 +215,6 @@ mod tests {
         // 严格：user_list 失效，只剩 admin + owner
         assert!(!callback_master_allows(&user, true, &admin, Some(7), Some(100), None));
         assert!(callback_master_allows(&user, true, &admin, Some(7), Some(7), None));
-        // user_list 为空且非严格：只剩 admin（原版 if flt.user_list and not flt.strict）
         assert!(!callback_master_allows(&[], false, &admin, None, Some(100), None));
     }
 

@@ -1,10 +1,4 @@
-//! 本地化标记解析，对应 Python 的 `utils/localization/parser.py`。
-//!
-//! 支持的行内标记：
-//! - `{c:<color>}` / `{color:<color>}` 开启一个颜色 span，`{}` 关闭（栈式）。
-//! - `{tg_e}` ... `{}` 内容为纯数字时生成一个自定义 emoji span。
-//! - 未知标记原样保留（含「无配对关闭标签」时整段回填的行为）。
-//! - 位置占位符 `%1`..`%n`、转义 `%%`，越界时原样保留。
+//! Resolves formatting tags and placeholders in localized text.
 
 use super::color;
 
@@ -54,7 +48,7 @@ impl LocMetadata {
         &self.text
     }
 
-    /// 第一个语义色，对应原版 `semantic_color`。
+    /// Resolves a semantic color name.
     pub fn semantic_color(&self) -> Option<&str> {
         self.spans
             .iter()
@@ -63,7 +57,7 @@ impl LocMetadata {
             .map(|c| c.value.as_str())
     }
 
-    /// 按钮样式，对应原版 `button_style`。
+    /// Determines the style of a localized button.
     pub fn button_style(&self) -> Option<&str> {
         self.semantic_color()
     }
@@ -175,7 +169,7 @@ impl LocParser {
             .map(|(i, _)| i)
     }
 
-    /// 查找下一个「空标签」`{}` 的 `(起始, 结束+1)`，对应 `_find_next_close`。
+    /// Finds the next closing tag in the input.
     fn find_next_close(&self, start: usize) -> Option<(usize, usize)> {
         let mut index = start;
         while index < self.chars.len() {
@@ -251,9 +245,7 @@ fn append_raw_text(spans: &mut Vec<LocSpan>, text: &str, color: Option<LocColor>
     });
 }
 
-/// 位置占位符替换，对应 `_format_args`。
-///
-/// 规则：`%%` → `%`；`%1`..`%n` → 对应参数；索引越界或非法（如 `%0`、单独的 `%`）原样保留。
+/// Substitutes arguments into a localized template.
 pub fn format_args(text: &str, args: &[String]) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());

@@ -1,13 +1,4 @@
-//! 邀请（invite）流程的会话与上下文缓存，对应 Python `bot/cache_invite.py`。
-//!
-//! 原版用 pyrogram 的 `Message` 对象做「被邀请人原消息 / bot 消息」的句柄；
-//! Rust 侧统一用 [`MessageHandle`]（chat_id + message_id 的寻址句柄）替代 ——
-//! 缓存的消费者只需要能定位到那条消息去编辑/删除，这与本仓库既有的
-//! 「消息 = (chat_id, message_id)」表示一致（见 `miaospeed::progress`）。
-//!
-//! 身份语义：原版 `put_invite_session` / `pop_invite_session_if_current` 用
-//! `is` 比较对象身份。Rust 侧会话以 `Arc<Mutex<InviteSession>>` 共享，用
-//! `Arc::ptr_eq` 复刻「同一对象」的判定。
+//! Manages invitation sessions and their message context.
 
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +9,7 @@ use crate::command::ChatKind;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InviteOrigin {
     pub chat_id: i64,
-    /// 任务目标消息（原版 `target = reply_to_message or message`）。
+    /// Message targeted by the invitation.
     pub message_id: i32,
     /// 原始指令消息（选择器缓存键）。
     pub command_message_id: i32,
@@ -58,7 +49,7 @@ impl InviteOrigin {
         )
     }
 
-    /// 超级群内部 ID（Python `get_channel_id`）。
+    /// Returns the internal group ID used in private message links.
     pub fn internal_channel_id(&self) -> Option<i64> {
         if self.chat_kind != ChatKind::Channel || !(-2_000_000_000_000..=-1_000_000_000_000).contains(&self.chat_id) {
             return None;
@@ -66,7 +57,7 @@ impl InviteOrigin {
         Some(-1_000_000_000_000 - self.chat_id)
     }
 
-    /// 对应 pyrogram `Message.link`；私聊 / 无用户名的普通群返回 `None`。
+    /// Builds a Telegram link to the target message.
     pub fn message_link(&self) -> Option<String> {
         if self.chat_kind == ChatKind::Private {
             return None;
@@ -85,7 +76,7 @@ impl InviteOrigin {
             .map(|id| format!("https://t.me/c/{id}{suffix}"))
     }
 
-    /// 「返回原对话」按钮链接（原版：公开群用群用户名，否则用消息链接）。
+    /// Builds a return link using the public username or internal group ID.
     pub fn back_url(&self) -> Option<String> {
         if self.chat_kind == ChatKind::Private {
             return None;
@@ -106,8 +97,7 @@ impl InviteOrigin {
     }
 }
 
-/// 邀请等待队列里传递的输入，对应原版 `asyncio.Queue` 中的
-/// `(data, include_text, exclude_text, raw)` 四元组。
+/// Input received while waiting for an invitee.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InviteInput {
     pub data: InvitePayload,
@@ -125,10 +115,10 @@ pub enum InvitePayload {
     Urls(Vec<String>),
 }
 
-/// 邀请会话等待队列的发送端（原版 `session.queue`）。
+/// Sends input to a waiting invitation session.
 pub type InviteQueueSender = tokio::sync::mpsc::UnboundedSender<InviteInput>;
 
-/// 对应 Python `InviteSession`。
+/// Tracks messages and pending input for an invitation.
 #[derive(Debug)]
 pub struct InviteSession {
     pub user_id: String,
@@ -139,7 +129,7 @@ pub struct InviteSession {
     pub success_msg: Option<MessageHandle>,
     pub queue: Option<InviteQueueSender>,
     pub state: String,
-    /// 创建时刻（wall clock 秒，对应原版 `field(default_factory=time.time)`）。
+    /// Session creation time in Unix seconds.
     pub created_at: f64,
 }
 
@@ -159,7 +149,7 @@ impl InviteSession {
         }
     }
 
-    /// 对应 `cleanup`：清空全部消息句柄与队列，状态置为 `"closed"`。
+    /// Releases message handles and the input queue.
     pub fn cleanup(&mut self) {
         self.source_msg = None;
         self.origin = None;
@@ -181,7 +171,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// 对应 `cleanup_invite_caches`：清理三张邀请相关缓存，返回各自清理数量。
+/// Cleans up invitation caches and reports how many entries each removed.
 pub fn cleanup_invite_caches(caches: &ProcessCaches) -> (usize, usize, usize) {
     let invite = lock(&caches.invite).cleanup();
     let bot_message = lock(&caches.bot_message).cleanup();
@@ -189,7 +179,7 @@ pub fn cleanup_invite_caches(caches: &ProcessCaches) -> (usize, usize, usize) {
     (invite, bot_message, session)
 }
 
-/// 对应 `put_invite_context`：统一写入 invite 关联上下文。
+/// Stores the message context needed to resume an invitation.
 pub fn put_invite_context(
     caches: &ProcessCaches,
     cache_key: &str,
@@ -201,7 +191,7 @@ pub fn put_invite_context(
     lock(&caches.bot_message).insert(invite_key.to_string(), bot_msg);
 }
 
-/// 对应 `pop_invite_context`：统一弹出 invite 关联上下文。
+/// Removes and returns the saved invitation context.
 pub fn pop_invite_context(
     caches: &ProcessCaches,
     cache_key: &str,
@@ -212,7 +202,7 @@ pub fn pop_invite_context(
     (source, bot)
 }
 
-/// 对应 `put_invite_session`：写入会话；若该用户已有**不同**的旧会话，先 `cleanup` 旧会话。
+/// Registers a pending invitation session.
 pub fn put_invite_session(
     caches: &ProcessCaches,
     user_id: &str,
@@ -229,12 +219,12 @@ pub fn put_invite_session(
     session
 }
 
-/// 对应 `get_invite_session`。
+/// Looks up a pending invitation session.
 pub fn get_invite_session(caches: &ProcessCaches, user_id: &str) -> Option<Arc<Mutex<InviteSession>>> {
     lock(&caches.invite_session).get(&user_id.to_string()).cloned()
 }
 
-/// 对应 `pop_invite_session`：弹出会话（若存在）并 `cleanup`。
+/// Removes and returns an invitation session.
 pub fn pop_invite_session(caches: &ProcessCaches, user_id: &str) -> Option<Arc<Mutex<InviteSession>>> {
     let session = lock(&caches.invite_session).pop(&user_id.to_string());
     if let Some(session) = &session {
@@ -246,7 +236,7 @@ pub fn pop_invite_session(caches: &ProcessCaches, user_id: &str) -> Option<Arc<M
     session
 }
 
-/// 对应 `pop_invite_session_if_current`：仅当缓存中当前会话**就是** `session` 时才弹出。
+/// Removes a session only if a newer one has not replaced it.
 pub fn pop_invite_session_if_current(
     caches: &ProcessCaches,
     user_id: &str,
@@ -350,7 +340,7 @@ mod tests {
         assert_eq!(cleanup_invite_caches(&caches), (0, 0, 0));
     }
 
-    /// 返回链接与 pyrogram `Message.link` 保持一致。
+    /// Checks return links for public and private chats.
     #[test]
     fn invite_origin_links_match_pyrogram() {
         let private = InviteOrigin::new(42, 7, 8, ChatKind::Private, None, None);

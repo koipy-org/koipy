@@ -1,12 +1,4 @@
-//! 三个启动期后台任务，对应原版 `bot/init/init_bot.py::main` 里
-//! `BACKGROUND_TASKS.create(...)` 的三项：
-//!
-//! - [`sync_bot_commands`] ← `bot/init/loader.py::sync_bot_commands` → `test.py::pin_cmd`
-//! - [`log_latency`] ← `bot/init/init_bot.py::log_latency`
-//! - [`init_sub_blacklist`] ← `bot/init/init.py::Init.init_sub_blacklist`
-//!
-//! 三者都是**一次性**任务（不是循环），由 [`crate::background::BackgroundTaskManager`]
-//! 托管，进程退出时统一取消。
+//! Initializes bot commands, latency logging, and subscription blocklists.
 
 use std::time::Instant;
 
@@ -17,10 +9,7 @@ use koipy_core::collector::blacklist::{BlacklistCollector, sub_domain_black_list
 use koipy_core::config::KoiConfig;
 use koipy_core::localization::LanguagePack;
 
-/// 对应 `test.py::pin_cmd`：把配置里的自定义指令同步到 Telegram 的 bot 命令菜单。
-///
-/// `autoResetCommands` 为 `true` 时忽略 TG 上已有的命令列表（从空表开始），
-/// 否则先 `bots.getBotCommands` 取回现有列表再按 `pin` 增删。
+/// Updates the Telegram command list from configuration.
 pub async fn sync_bot_commands(client: &Client, config: &KoiConfig, lang: &LanguagePack) {
     if config.bot.bypassMode {
         tracing::debug!("{}", lang.get_or("bypass", ""));
@@ -44,14 +33,12 @@ pub async fn sync_bot_commands(client: &Client, config: &KoiConfig, lang: &Langu
         }
     };
 
-    // 原版：`if not CONFIG.bot.commands: return`（在 `setcmd` 日志之前）。
     if config.bot.commands.is_empty() {
         return;
     }
     tracing::info!("{}", lang.get_or("setcmd", ""));
 
     let mut cmd_lists = config.bot.commands.clone();
-    // 原版 `cmd_lists.sort(key=lambda x: x.name)`（排序失败时只记日志继续）。
     cmd_lists.sort_by(|a, b| a.name.cmp(&b.name));
 
     for item in &cmd_lists {
@@ -76,7 +63,6 @@ pub async fn sync_bot_commands(client: &Client, config: &KoiConfig, lang: &Langu
                 botcmds.push(tl::enums::BotCommand::Command(target));
             }
         } else {
-            // 原版 `botcmds.remove(bcmd)`（找不到就忽略）；`retain` 等价。
             botcmds.retain(|existing| !same(existing));
         }
     }
@@ -95,10 +81,7 @@ pub async fn sync_bot_commands(client: &Client, config: &KoiConfig, lang: &Langu
     tracing::debug!("{}{botcmds:?}", lang.get_or("setcmd2", ""));
 }
 
-/// 对应 `init_bot.py::log_latency`：发一次 `Ping` 并记录往返耗时。
-///
-/// 已知差异：原版日志带 `DC{dc_id}`，但 grammers 的 `Client` 不公开 session
-/// （`ClientInner` 是 `pub(crate)`），取不到 DC id，这里只记耗时。
+/// Logs the round-trip time of a Telegram ping.
 pub async fn log_latency(client: &Client) {
     let started = Instant::now();
     match client.invoke(&tl::functions::Ping { ping_id: 0 }).await {
@@ -110,10 +93,7 @@ pub async fn log_latency(client: &Client) {
     }
 }
 
-/// 对应 `init.py::Init.init_sub_blacklist`：拉取订阅黑名单并写进进程级黑名单。
-///
-/// 原版的判断是「列表非空**且**第一项为真值」——首项取不到（None/空串）时不更新，
-/// 域名侧还会额外回一条 `init2` 警告。
+/// Loads subscription blocklists into the shared cache.
 pub async fn init_sub_blacklist(config: &KoiConfig, lang: &LanguagePack) {
     let collector = BlacklistCollector::new(
         config.bot.inviteBlacklistURL.as_ref().map(|v| yaml_strings(v)),
@@ -139,18 +119,17 @@ pub async fn init_sub_blacklist(config: &KoiConfig, lang: &LanguagePack) {
             .update(domains.iter().flatten());
         tracing::info!("{}{:?}", lang.get_or("init3", ""), collector.remote_url2);
     } else {
-        // 原版这个 `else` 只跟第二个 `if` 配对。
         tracing::warn!("{}", lang.get_or("init2", ""));
     }
 }
 
-/// 对应原版 `if urllist and urllist[0]`：列表非空且首项非空。
+/// Checks whether the first blocklist entry is usable.
 fn first_is_usable(list: &[Option<String>]) -> bool {
     list.first()
         .is_some_and(|item| item.as_ref().is_some_and(|text| !text.is_empty()))
 }
 
-/// `Option<Vec<Value>>` → `Vec<String>`（只取字符串项，对应原版 `isinstance(url, str)`）。
+/// Extracts strings from an optional YAML list.
 fn yaml_strings(values: &[serde_yaml::Value]) -> Vec<String> {
     values
         .iter()
@@ -171,7 +150,6 @@ mod tests {
         assert!(!first_is_usable(&[None]));
         assert!(!first_is_usable(&[Some(String::new())]));
         assert!(first_is_usable(&[Some("a.com".to_string())]));
-        // 只看首项，后续项不参与判断
         assert!(!first_is_usable(&[None, Some("a.com".to_string())]));
     }
 

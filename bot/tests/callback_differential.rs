@@ -1,8 +1,4 @@
-//! TG-04 callback 编解码 / page_frame / ConfigButtonLabel 的 Python 差分测试。
-//!
-//! 基线由 `tests/oracle/callback_oracle.py` 在 `$KOIPY_PY` 下用它的
-//! `.venv` 生成，落到 `tests/fixtures/callback_baseline.json`。
-//! 本测试逐用例比对 Rust 实现的输出；`input_sha256` 防止 fixture 漂移导致假绿。
+//! Checks callback encoding and routing against saved examples.
 
 #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
@@ -127,7 +123,7 @@ fn differential_build() {
             "/api/rule",
             &[("name", Some("foo")), ("page", Some("2"))],
         ),
-        // Python 侧 None 值被过滤，但 params 非空仍保留 `?`
+        // A nonempty parameter list retains the query delimiter even if all values are absent.
         ("build_none_value", "/api/rule", &[("name", None)]),
         ("build_space", "/api/rule", &[("name", Some("a b"))]),
         ("build_unicode", "/api/rule", &[("name", Some("中文规则"))]),
@@ -530,8 +526,7 @@ fn differential_sort_catalog() {
     }
 }
 
-/// 64 字节溢出的双向行为：编码超长 → 按钮被丢弃（pf_overflow 用例已覆盖），
-/// 且 callback 数据本体保留原样（不截断，对应原版行为）。
+/// Checks that oversized callbacks are omitted from buttons without truncating their payloads.
 #[test]
 fn overflow_behavior_is_replicated() {
     let long = "x".repeat(80);
@@ -540,7 +535,7 @@ fn overflow_behavior_is_replicated() {
     assert!(data.chars().count() > 64);
 }
 
-/// 双向一致：Rust 编码的 URI 能被 Rust 的 parse 还原。
+/// Checks that callback data survives encoding and parsing.
 #[test]
 fn roundtrip() {
     for (api, params) in [

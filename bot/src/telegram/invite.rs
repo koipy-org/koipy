@@ -1,13 +1,4 @@
-//! 邀请测试（对应原版 `bot/impl/command/invite.py`）。
-//!
-//! 两个入口：
-//! - 被邀请方点深链 → `/start <key>_<type>_<params...>` → [`run_invite_pass`]
-//! - 被邀请方随后发订阅 → [`deliver_invite_input`] 把它塞进 `session.queue`
-//!
-//! **等待通道的选择**：用每会话一条 mpsc（[`crate::cache_invite::InviteSession::queue`]），
-//! 不用 `AppState::pending_input`。两者查找都是 O(1)，但 `pending_input` 是按 `chat_id`
-//! 全局登记的「下一条消息」钩子，会和 `/panel` 的配置编辑抢同一条消息；`InviteSession.queue`
-//! 按会话隔离、生命周期跟着会话走，而且 `cache_invite.rs` 已经按原版 1:1 移植好了。
+//! Handles invitation links and collects subscriptions from invitees.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,8 +22,7 @@ use crate::telegram::ops::TelegramOps;
 // `edit_message_text` / `delete_message` 是 `MessageOps` 的 trait 方法。
 use crate::queue::MessageOps as _;
 
-/// 邀请等待窗口：原版 `invite_pass` 的 `timeout_value` 与 `get_url_from_invite`
-/// 的 `_INVITE_WAITING_TIME` 都是 60。
+/// Maximum wait for an invitation response in seconds.
 pub const INVITE_WAITING_SECS: u64 = 60;
 
 /// 被邀请方消息的处理结果。
@@ -53,10 +43,10 @@ pub struct InviteDocument {
     pub bytes: Vec<u8>,
 }
 
-/// 2.1.1 的 `RUNTIME_URL_FIELDS`：邀请展示里需要脱敏的 runtime 字段。
+/// Runtime URL fields to mask in invitation summaries.
 const RUNTIME_URL_FIELDS: &[&str] = &["pingURL", "speedFiles"];
 
-/// 对应 `Rule.invite_print`：四行规则摘要，runtime 里的 URL 字段用 `***` 遮蔽。
+/// Formats a four-line rule summary with runtime URLs masked.
 pub fn invite_rule_print(rule: &Rule) -> String {
     let runtime = match &rule.runtime {
         Some(value) => serde_yaml::from_value::<RuntimeCfg>(value.clone()).map_or_else(
@@ -73,15 +63,13 @@ pub fn invite_rule_print(rule: &Rule) -> String {
     )
 }
 
-/// 对应 Python `str(list[str])`。
+/// Formats list values for the invitation summary.
 fn py_list(values: &[String]) -> String {
     let items: Vec<String> = values.iter().map(|v| format!("'{v}'")).collect();
     format!("[{}]", items.join(", "))
 }
 
-/// 对应 `task.py::process_rule` 里与邀请相关的那部分：
-/// `rule.script` → 已选脚本，`rule.runtime` → 合并进请求 runtime，
-/// `rule.slaveid` → 命中配置的后端 id。
+/// Applies the selected rule to an invitation task.
 fn apply_rule(
     entry: &mut crate::query::SelectionCache,
     request: &mut crate::miaospeed::task_types::TaskRequest,
@@ -112,9 +100,7 @@ fn apply_rule(
     }
 }
 
-/// 对应 `invite.py::invite_pass`：校验深链 → 回提示 → 等被邀请方发订阅 → 交棒提交。
-///
-/// 由 `/start <深链>` 触发（原版 `loader.py:189` 把 `/start` 直接转给 `invite_pass`）。
+/// Processes an invitee's start link.
 #[allow(clippy::too_many_lines)]
 pub async fn run_invite_pass(client: Client, state: Arc<AppState>, chat_id: i64, message_id: i32, params: String) {
     let mut ops = TelegramOps::new(client.clone(), crate::telegram::resolve_parse_mode(&state.config()));
@@ -123,7 +109,6 @@ pub async fn run_invite_pass(client: Client, state: Arc<AppState>, chat_id: i64,
 
     cleanup_invite_caches(&PROCESS_CACHES);
 
-    // 私聊里 chat_id 就是 user_id（原版 `get_tgid(message)`）。
     let uid = chat_id.to_string();
     let subtext: Vec<String> = params
         .split('_')
@@ -185,7 +170,6 @@ pub async fn run_invite_pass(client: Client, state: Arc<AppState>, chat_id: i64,
         return;
     };
 
-    // 选择器缓存的请求（原版 `SLAVE_REQ_CACHE.pop(msg_key)` + `ACCEPT_CACHE.get(msg_key)`）。
     let msg_key = format!("{}:{}", origin.chat_id, origin.command_message_id);
     let mut entry = state.selection_cache(&msg_key).unwrap_or_default();
     let mut request = entry.request.clone().unwrap_or_default();
@@ -215,13 +199,12 @@ pub async fn run_invite_pass(client: Client, state: Arc<AppState>, chat_id: i64,
             apply_rule(&mut entry, &mut request, rule, &config);
         }
     }
-    // 原版：`selected` 只在本轮算，最后与缓存的 `selected` 取并集。
+    // Combine the current selection with previously saved items.
     let mut selected = std::collections::BTreeSet::new();
     if entry.selected.is_empty() {
         selected = invite_item_selection(&subtext[1], &script_names(&config), &config.rules);
     }
 
-    // 提示文案（原版 `s_text`）。
     let prompt = format!(
         "{}\n{} {}{rule_str} \n\n{}{INVITE_WAITING_SECS}{}",
         text("invite_6", "✅身份验证成功"),
@@ -234,7 +217,6 @@ pub async fn run_invite_pass(client: Client, state: Arc<AppState>, chat_id: i64,
         return;
     };
 
-    // 登记等待队列（原版 `session.queue = asyncio.Queue(1)`）。
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<InviteInput>();
     {
         let mut guard = session.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -247,7 +229,6 @@ pub async fn run_invite_pass(client: Client, state: Arc<AppState>, chat_id: i64,
     }
     put_invite_session(&PROCESS_CACHES, &uid, Arc::clone(&session));
 
-    // 邀请方那条消息改成「等待上传订阅」（原版 `bot_mes.edit_text(...invite_10)`）。
     let _ = ops
         .edit_message_text(
             bot_msg.chat_id,
@@ -265,7 +246,6 @@ pub async fn run_invite_pass(client: Client, state: Arc<AppState>, chat_id: i64,
 
     let received = tokio::time::timeout(Duration::from_secs(INVITE_WAITING_SECS), rx.recv()).await;
 
-    // 无论成败都要摘会话、清缓存（原版 `finally`）。
     pop_invite_session_if_current(&PROCESS_CACHES, &uid, &session);
     cleanup_invite_caches(&PROCESS_CACHES);
 
@@ -353,7 +333,6 @@ pub async fn run_invite_pass(client: Client, state: Arc<AppState>, chat_id: i64,
     request.task.chatID = Some(origin.chat_id);
     state.remove_selection_cache(&msg_key);
 
-    // 任务回执发回原会话（原版 `submit_chat` 用 `mes` 作 reply 目标）。
     let lang = state.language();
     let receipt_text = crate::query::submission_text(&lang, &request);
     let receipt_buttons = crate::query::submission_keyboard(&lang, &request);
@@ -371,14 +350,10 @@ pub async fn run_invite_pass(client: Client, state: Arc<AppState>, chat_id: i64,
         return;
     };
 
-    // 交棒：原版 `ScriptSelector.accept` → `ok` → 提交。这里用「执行已构造请求」
-    // 那条通路（`run_selected_task_job` 吃现成的 `TaskRequest`，不会重新规划）。
     crate::telegram::run_selected_task_job(client, state, origin.chat_id, receipt_id, request).await;
 }
 
-/// 对应 `invite.py::get_url_from_invite`：把被邀请方发的订阅交给等待中的会话。
-///
-/// `document` 是被邀请方上传的订阅文档字节（没有则为 `None`）。
+/// Delivers the invitee's subscription URL or document to the waiting session.
 pub fn deliver_invite_input(
     state: &AppState,
     chat_id: i64,
@@ -442,7 +417,7 @@ pub fn deliver_invite_input(
     InviteDelivery::Delivered
 }
 
-/// 对应 `check.py::is_in_blacklist`：URL 直接命中，或它的域名命中黑名单域名。
+/// Checks whether a subscription is blocked.
 fn is_in_blacklist(url: &str) -> bool {
     if koipy_core::collector::blacklist::sub_url_black_list()
         .read()
@@ -466,10 +441,7 @@ fn is_in_blacklist(url: &str) -> bool {
         })
 }
 
-/// `urlparse(url).netloc` 的等价近似：`://` 之后、第一个 `/`/`?`/`#` 之前，去掉 userinfo。
-///
-/// 没有 scheme 时 Python 的 `netloc` 是空串，这里照搬（黑名单里的裸域名靠
-/// [`is_in_blacklist`] 的第二条比较命中）。
+/// Extracts the domain from a subscription URL.
 fn url_domain(url: &str) -> String {
     let Some((_, rest)) = url.split_once("://") else {
         return String::new();
@@ -478,7 +450,7 @@ fn url_domain(url: &str) -> String {
     host.rsplit('@').next().unwrap_or(host).to_lowercase()
 }
 
-/// 邀请方入口参数（原版 `Invite.invite(target)` 里的 `target`）。
+/// Destination message for the invitation.
 #[derive(Debug, Clone)]
 pub struct InviteTarget {
     pub target_chat_id: i64,
@@ -492,9 +464,7 @@ pub struct InviteTarget {
     pub topic_id: Option<i32>,
 }
 
-/// 对应 `selector.py::Invite.invite`：回深链键盘 + 建立邀请会话。
-///
-/// 拿不到 bot 用户名时静默返回（原版 `if self.username:` 才继续发）。
+/// Starts an invitation and waits for the invitee's response.
 pub async fn start_invite(client: &Client, state: &Arc<AppState>, target: InviteTarget) -> crate::error::Result<()> {
     cleanup_invite_caches(&PROCESS_CACHES);
     let username = state.bot_username();
@@ -632,7 +602,6 @@ mod tests {
         );
         assert!(!invite_waiting_for(uid));
 
-        // 进入等待态但没有队列 → 回 invite_11（原版 `temp_queue is None`）。
         session.lock().unwrap().state = "waiting".to_string();
         assert!(invite_waiting_for(uid));
         assert_eq!(
@@ -720,7 +689,7 @@ mod tests {
         let _ = crate::cache_invite::pop_invite_session(&PROCESS_CACHES, &uid.to_string());
     }
 
-    /// 空文档按原版回 `subget_err`。
+    /// Checks the error reported for an empty subscription file.
     #[test]
     fn deliver_empty_document_reports_error() {
         let state = AppState::new(
@@ -754,7 +723,7 @@ mod tests {
         let _ = crate::cache_invite::pop_invite_session(&PROCESS_CACHES, &uid.to_string());
     }
 
-    /// 2.1.1：邀请规则展示必须遮蔽 pingURL / speedFiles。
+    /// Checks that invitation summaries mask ping and speed test URLs.
     #[test]
     fn invite_rule_print_masks_runtime_urls() {
         let runtime: serde_yaml::Value = serde_yaml::from_str(
@@ -779,7 +748,7 @@ mod tests {
         assert!(!text.contains("secret.example"), "URL 泄漏: {text}");
     }
 
-    /// runtime 缺省时按 Python `str(None)` 输出。
+    /// Checks the invitation summary when runtime options are absent.
     #[test]
     fn invite_rule_print_none_runtime() {
         let rule = Rule {

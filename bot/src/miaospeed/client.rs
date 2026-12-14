@@ -1,7 +1,4 @@
-//! 对应 Python `bot/miaospeed/client.py`：单后端 WebSocket 协议客户端。
-//!
-//! 生命周期：拨号 → 签名 → 下发请求 JSON → 流式接收（Result/Error/Progress）。
-//! A session ends when it finishes, is cancelled, or stops producing node results.
+//! Runs Miaospeed backend requests and reports connection progress.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,13 +17,13 @@ use super::request::DEFAULT_BUILD_TOKEN;
 use super::results::ResultAccumulator;
 use super::task_types::{SlaveRuntimeOption, TaskResult};
 
-/// ping 等结果帧的读超时上限（原版 `_PING_READ_TIMEOUT`）。
+/// Maximum wait for a ping response.
 pub const PING_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Minimum time allowed between node results.
 pub const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// 对应 `ProgressObserver` 的共享句柄。
+/// Shared observer for backend progress events.
 pub type SharedObserver = Arc<dyn ProgressObserver>;
 
 /// 客户端所需的本地化文案访问器（避免 client 直接依赖 AppState）。
@@ -46,7 +43,7 @@ enum FrameAction {
     Complete,
 }
 
-/// 对应 `MiaoSpeedClient`。
+/// Communicates with a Miaospeed backend during a task.
 #[derive(Debug)]
 pub struct MiaoSpeedClient {
     pub slave: MiaoSpeedSlave,
@@ -58,17 +55,14 @@ pub struct MiaoSpeedClient {
     pub token: String,
     pub ssl_type: SslType,
     pub accumulator: ResultAccumulator,
-    /// 进度节流状态（对应 `last_progress` / `realtime_flag` / `realtime_flag2`）。
+    /// Most recent progress update from the backend.
     pub last_progress: Instant,
     pub realtime_flag: bool,
     pub realtime_flag2: bool,
     transport: MiaoSpeedTransport,
 }
 
-/// Python `data.get(key)` 的真值语义：`null`/空串/空容器/0/False 为假。
-///
-/// 后端会在 Progress 帧里带 `"Result": null`、在正常帧里带 `"Error": ""`，
-/// 用「键存在」判断会把它们误判成最终结果/错误（原版是 `if data.get(...)`）。
+/// Checks whether a response field contains a nonempty or nonzero value.
 fn truthy_field(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> bool {
     match obj.get(key) {
         None | Some(serde_json::Value::Null) => false,
@@ -81,10 +75,7 @@ fn truthy_field(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> 
 }
 
 impl MiaoSpeedClient {
-    /// 对应 `__init__`。
-    ///
-    /// slave 的 http 代理拨号当前未支持（`dial_ws` 无代理通道），与原版的
-    /// 差异记录在交付报告。
+    /// Creates a client for a backend task.
     pub fn new(
         slave: MiaoSpeedSlave,
         mut request: ProtocolRequest,
@@ -110,7 +101,6 @@ impl MiaoSpeedClient {
                 .collect();
         }
         let transport = create_miaospeed_transport(&slave).map_err(|e| BackendError::Configuration(e.to_string()))?;
-        // SSLType 由 TLS 配置决定（对应 `_resolve_ssl_type`）。
         let (tls, skip_verify) = match &transport {
             MiaoSpeedTransport::Ws(t) => (t.tls_config.tls, t.tls_config.skip_cert_verify),
             MiaoSpeedTransport::Reverse(t) => {
@@ -149,12 +139,12 @@ impl MiaoSpeedClient {
         })
     }
 
-    /// geo 任务标记（对应 task 层 `contain_geo()` 判定后的分支）。
+    /// Enables topology processing with the supplied runtime settings.
     pub fn set_geo(&mut self, runtime: &SlaveRuntimeOption) {
         self.accumulator.set_geo(runtime.clone());
     }
 
-    /// 对应 `hash_miaospeed`。
+    /// Computes the digest used in Miaospeed requests.
     pub fn hash_miaospeed(&self, token: &str, request: &str) -> String {
         let request_json = self.request.to_json();
         koipy_core::miaospeed::hash_ms(
@@ -164,16 +154,14 @@ impl MiaoSpeedClient {
         )
     }
 
-    /// 对应 `sign_request`：原地签名，返回 Challenge。
+    /// Signs a request for the selected backend.
     pub fn sign_request(&mut self) -> String {
         let signed = self.request.signed(&self.token, &self.buildtoken);
         self.request = signed;
         self.request.Challenge.clone()
     }
 
-    /// 对应 `start`：完整执行一次任务并返回 `TaskResult`。
-    ///
-    /// 错误不外抛，写入 `result.data["error"]`（文案与原版一致）。
+    /// Starts the task and processes backend responses.
     pub async fn start(
         &mut self,
         task_key: &str,
@@ -374,7 +362,7 @@ impl MiaoSpeedClient {
         }
     }
 
-    /// 对应 `ping`：测延迟与版本；任何失败都返回 `(0, "N/A")`。
+    /// Measures round-trip latency and reads the backend version.
     pub async fn ping(&self) -> (i64, String) {
         let mut version = "N/A".to_string();
         let headers = vec![("User-Agent".to_string(), koipy_core::miaospeed::default_user_agent())];
@@ -387,8 +375,7 @@ impl MiaoSpeedClient {
         if socket.send_text(signed.to_json()).await.is_err() {
             return (0, version);
         }
-        // 读到 Result 或超时为止：进度帧会先于结果到达，反向连接回池后
-        // 在途结果不能被当作下一个任务的应答（原版同注释）。
+        // Read through progress frames so the next pooled task cannot receive this result.
         let deadline = Instant::now() + PING_READ_TIMEOUT;
         let mut data: Option<serde_json::Value> = None;
         while Instant::now() < deadline {
@@ -425,7 +412,7 @@ impl MiaoSpeedClient {
         (started.elapsed().as_millis() as i64, version)
     }
 
-    /// 对应 `isalive`：Ping 有延迟即认为存活。
+    /// Checks whether the backend connection is alive.
     pub async fn is_alive(slave: &MiaoSpeedSlave) -> bool {
         let request = ProtocolRequest {
             Options: SlaveRequestOptions {
@@ -513,8 +500,7 @@ mod dispatch_tests {
             .clone()
     }
 
-    /// 后端 Progress 帧会带 `"Result": null`、正常帧带 `"Error": ""`：
-    /// 必须按 Python 真值语义判定，否则会误判成最终结果/错误。
+    /// Checks how empty and zero values are interpreted.
     #[test]
     fn truthiness_matches_python() {
         let progress = obj(r#"{"ID":"x","Result":null,"Error":"","Progress":{"Index":0}}"#);

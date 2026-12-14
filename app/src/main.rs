@@ -1,8 +1,4 @@
-//! koipy 可执行入口：依赖装配与生命周期管理。
-//!
-//! 原版 `main.py` 在 import 期就有大量全局副作用（`bot/init/init.py` 里直接
-//! 构造 `Client`、读配置、建目录）。这里改成显式 lifecycle：
-//! 解析 CLI -> 定位配置与资源 -> 初始化日志 -> 构造 `AppState` -> 运行 -> 优雅退出。
+//! Initializes the bot and manages its runtime and shutdown.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,8 +12,7 @@ use tracing::{info, warn};
 #[derive(Debug, Parser)]
 #[command(name = "koipy", version = koipy_core::VERSION, about = "koipy bot")]
 struct Cli {
-    /// 配置文件路径。默认按原版顺序查找：
-    /// config.yaml -> config.yaml.backup -> config.yml -> (KOIPY_LICENSE + KOIPY_BOT_TOKEN)。
+    /// 配置文件路径。默认查找顺序为 config.yaml -> config.yaml.backup -> config.yml -> (KOIPY_LICENSE + KOIPY_BOT_TOKEN)。
     #[arg(long, short = 'c', env = "KOIPY_CONFIG")]
     config: Option<PathBuf>,
 
@@ -75,7 +70,7 @@ async fn real_main() -> anyhow::Result<()> {
         Some(path) => load_file(path)?,
         None => load_from_dir(&data_dir)?,
     };
-    // OPS-01：日志同时落 `logs/`（`/log` 指令读取该目录），guard 必须活到进程结束。
+    // Keep the log writer alive until shutdown so queued records are flushed.
     let _log_guard = koipy_bot::ops::init_logging(&data_dir, &loaded.config.log_level);
     info!(version = koipy_core::VERSION, dir = %data_dir.display(), "koipy 启动中");
     info!(source = %loaded.source, "配置已加载");
@@ -115,8 +110,6 @@ async fn real_main() -> anyhow::Result<()> {
         }
     }
 
-    // 后台任务管理器（对应原版 `bot/init/background.py::BackgroundTaskManager`）：
-    // 统一托管后台循环（Web API 等），进程退出时 `cancel_all` 干净收尾。
     let background = koipy_bot::background::BackgroundTaskManager::new();
 
     // 关闭广播：Ctrl+C 后通知 Web API 与 Telegram 循环一起收尾。
@@ -128,13 +121,10 @@ async fn real_main() -> anyhow::Result<()> {
         }
     });
 
-    // born：admin 为空时，首条私聊消息会被初始化为管理员（原版启动期 handler）。
     if koipy_bot::command::impls::born::born_armed(&state.config()) {
         warn!("管理员列表为空：私聊发送任意消息即可被初始化为管理员（born）");
     }
 
-    // MS-05 反向端点（对应原版 `Init.init_reverse_endpoints`）：
-    // 让 `reverse: true` 的后端能拨进来，并在配置重载后重新对齐监听器。
     {
         let supervisor = std::sync::Arc::clone(koipy_core::miaospeed::global_supervisor());
         for error in supervisor.refresh_from_config(&state.config()).await {
@@ -145,7 +135,7 @@ async fn real_main() -> anyhow::Result<()> {
         state.on_reload(Arc::new(move || {
             let supervisor = Arc::clone(&hook_supervisor);
             let config = hook_state.config();
-            // 钩子是同步的：异步的对齐动作交给运行时（配置层不感知 async）。
+            // Schedule asynchronous updates outside the synchronous configuration hook.
             tokio::spawn(async move {
                 for error in supervisor.refresh_from_config(&config).await {
                     tracing::error!(error = %error, "反向端点刷新失败");
@@ -157,8 +147,7 @@ async fn real_main() -> anyhow::Result<()> {
 
     koipy_bot::ops::print_startup_banner(&data_dir, &loaded.source.to_string(), true);
 
-    // emoji 资源包（对应原版 `Init.init_emoji`）：打包产物不含 `resources/emoji`，
-    // 首次启动时按需下载解压。只在 `image.emoji.enable` 且源是 Twemoji 本地源时才需要。
+    // Download missing assets only for the local Twemoji provider.
     if loaded.config.image.emoji.enable && loaded.config.image.emoji.source == "TwemojiLocalSource" {
         koipy_core::export::emoji::ensure_twemoji(&resources_dir, loaded.config.network.httpProxy.as_deref()).await;
     }

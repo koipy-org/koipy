@@ -1,20 +1,4 @@
-//! PyYAML `yaml.safe_dump` 的字节级对齐实现。
-//!
-//! 只覆盖本项目用到的子集：块级映射/序列、空集合的 flow 形态（`{}` / `[]`）、
-//! 纯量（字符串 / 布尔 / 整数 / 浮点 / null）、无锚点无别名无标签。
-//!
-//! 对齐目标（`yaml 6.0.2`，`best_indent=2`、`best_width=80`、`best_line_break='\n'`）：
-//! - `safe_dump(payload, allow_unicode=True, sort_keys=False)`（ClashMeta 产出）
-//! - `safe_dump(self.yaml, encoding='utf-8')`（`ClashCleaner.save`，即
-//!   `allow_unicode=False` + `sort_keys=True`）
-//!
-//! 关键语义（读自 venv 里的 `yaml/emitter.py` / `serializer.py` / `resolver.py`）：
-//! - 纯量风格由 `analyze_scalar` + `choose_scalar_style` 决定：plain → 单引号 → 双引号。
-//! - plain 还要求「字符串解析出的隐式标签 == str」，所以 `"true"` / `"8080"` /
-//!   `"2024-06-17"` 这类字符串会被加引号（YAML 1.1 resolver 语义）。
-//! - 长纯量在空白处按 `best_width=80` 折行，续行缩进为当前缩进 + 2。
-//! - 映射值里的序列不额外缩进（`indentless`）：
-//!   `key:\n- item`。
+//! Emits YAML for exported subscriptions.
 
 use serde_yaml::{Mapping, Sequence, Value};
 
@@ -33,7 +17,7 @@ impl Default for YamlDumpOptions {
     }
 }
 
-/// 对应 `yaml.safe_dump(value, allow_unicode=..., sort_keys=...)`。
+/// Serializes a subscription as YAML.
 pub fn dump(value: &Value, options: YamlDumpOptions) -> String {
     let mut emitter = Emitter {
         out: String::new(),
@@ -205,7 +189,7 @@ impl Emitter {
     }
 
     fn write_plain(&mut self, text: &str, split: bool, root: bool) {
-        let _ = root; // 对应 open_ended 标记；单文档场景无输出差异。
+        let _ = root;
         if text.is_empty() {
             return;
         }
@@ -234,8 +218,6 @@ impl Emitter {
                     start = end;
                 }
             } else if _breaks {
-                // 对应 write_plain 的 breaks 分支；plain 不会用于含换行的文本，
-                // 但为保持与 PyYAML 逐语句一致仍完整移植。
                 if ch.is_none_or(|c| !is_break(c)) {
                     if chars[start] == '\n' {
                         self.write_line_break();
@@ -299,7 +281,6 @@ impl Emitter {
                         if *br == '\n' {
                             self.write_line_break();
                         } else {
-                            // 对应 write_line_break(br)：非 \n 的换行符原样写出。
                             self.out.push(*br);
                             self.whitespace = true;
                             self.indention = true;
@@ -423,7 +404,7 @@ struct ScalarAnalysis {
     allow_single_quoted: bool,
 }
 
-/// 对应 `Emitter.analyze_scalar`。
+/// Checks which YAML scalar styles can represent a value.
 fn analyze_scalar(scalar: &str, allow_unicode: bool) -> ScalarAnalysis {
     if scalar.is_empty() {
         return ScalarAnalysis {
@@ -590,10 +571,7 @@ fn analyze_scalar(scalar: &str, allow_unicode: bool) -> ScalarAnalysis {
     }
 }
 
-/// 对应 `Emitter.choose_scalar_style`（`event.style=None`、flow_level 恒为 0）。
-///
-/// `implicit0`：字符串只有在「按 YAML 1.1 resolver 解不出别的标签」时才允许 plain；
-/// 非字符串纯量的文本（`true` / `8080` / `null` / `.inf`…）总是解析回自己的标签。
+/// Selects quoting for a YAML scalar.
 fn choose_scalar_style(text: &str, analysis: &ScalarAnalysis, simple_key_context: bool, is_str: bool) -> char {
     let implicit0 = !is_str || resolves_to_str(text);
     if implicit0 && !(simple_key_context && (analysis.empty || analysis.multiline)) && analysis.allow_block_plain {
@@ -611,7 +589,7 @@ fn is_string(value: &Value) -> bool {
 
 // ---------------------------------------------------------------- 纯量文本化
 
-/// 把 `Value` 转成 PyYAML representer 会写出的纯量文本。
+/// Formats a scalar value as YAML text.
 pub fn scalar_text(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
@@ -631,7 +609,7 @@ pub fn scalar_text(value: &Value) -> String {
     }
 }
 
-/// 对应 `SafeRepresenter.represent_float` 使用的 Python `repr`。
+/// Formats floating-point values for YAML output.
 pub fn py_float_repr(f: f64) -> String {
     if f.is_nan() {
         return ".nan".to_string();
@@ -676,7 +654,7 @@ const INT_RE: &str = r"^(?:[-+]?0b[0-1_]+|[-+]?0[0-7_]+|[-+]?(?:0|[1-9][0-9_]*)|
 const NULL_RE: &str = r"^(?:~|null|Null|NULL| )$";
 const TIMESTAMP_RE: &str = r"^(?:[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]|[0-9][0-9][0-9][0-9]-[0-9][0-9]?-[0-9][0-9]?(?:[Tt]|[ \t]+)[0-9][0-9]?:[0-9][0-9]:[0-9][0-9](?:\.[0-9]*)?(?:[ \t]*(?:Z|[-+][0-9][0-9]?(?::[0-9][0-9])?))?)$";
 
-/// 对应 `Resolver.resolve`：字符串按 YAML 1.1 规则解析出的隐式标签。
+/// Infers the implicit YAML type of a scalar.
 fn resolve_implicit_tag(text: &str) -> &'static str {
     if text.is_empty() {
         return "null";

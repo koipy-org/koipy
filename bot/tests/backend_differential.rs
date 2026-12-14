@@ -1,8 +1,4 @@
-//! MS-03/MS-04 后端编排层与 Python 基线的差分断言。
-//!
-//! 基线由 `tests/oracle/backend_oracle.py` 在原仓库（`$KOIPY_PY`）的
-//! venv 里生成到 `tests/fixtures/backend_baseline.json`。重新生成命令见
-//! 该脚本头注释。
+//! Checks backend result merging and geographic reports against saved examples.
 
 #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
@@ -105,7 +101,6 @@ fn matrix_cases() {
 fn resolve_runtime_defaults_case() {
     let base = baseline();
     let runtime = SlaveRuntimeOption::default();
-    // 与 oracle 侧显式构造的 defaults 一致（不依赖仓库 config.yaml）。
     let defaults = RuntimeCfg {
         ipstack: Some(true),
         entrance: Some(true),
@@ -240,14 +235,12 @@ fn normalize_proxy_type_case() {
         "",
         "N/A",
     ];
-    // None 与 "N/A" 不同：Python None → str(None or "") → ""；此处直接对齐语料。
     let corpus: Vec<Value> = types
         .iter()
         .map(|t| normalize_proxy_type(&Value::String(t.to_string())))
         .map(Value::String)
         .collect();
     let expected: Vec<Value> = case(&base, "normalize_proxy_type").as_array().expect("数组").clone();
-    // Python 语料最后一个是 None → ""；Rust 用空串等价替换。
     let actual: Vec<Value> = types
         .iter()
         .map(|t| {
@@ -269,7 +262,7 @@ fn normalize_proxy_type_case() {
 #[test]
 fn ip_mask_case() {
     let base = baseline();
-    // 2.1.1 起 ip_mask 只有 (ip_str, mask_level)，IPv6 固定打码末尾 4 组。
+    // IPv6 masking always hides the final four groups.
     let ips = [
         "1.2.3.4",
         "2001:db8::1",
@@ -358,9 +351,7 @@ fn cleaning_geo_case() {
     assert_case(&base, "cleaning_geo", Value::Object(cleaned));
 }
 
-/// KI-002 回归：`CN<后缀>` 入口曾把「地区」追加两次，使该列比其他列长 1，
-/// 随后按下标重建入口表时整列错位一格（表现为某个 SG 入口显示成 CN）。
-/// 注意：差分基线只用 `USCommercial` / `JP`，覆盖不到这条路径，所以单独断言。
+/// Checks that Chinese entry regions stay aligned with their rows.
 #[test]
 fn cleaning_geo_cn_entrance_keeps_region_aligned() {
     let k = koipy_bot::miaospeed::results::ResultKeys::from_pack(&builtin_language());

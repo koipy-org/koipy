@@ -1,4 +1,4 @@
-//! 临时调试用：把 Rust 侧导出结果 dump 成文件，便于和 Python 基线做结构 diff。
+//! Dumps exported settings for manual inspection.
 #![allow(clippy::panic)]
 
 use koipy_core::config::model::KoiConfig;

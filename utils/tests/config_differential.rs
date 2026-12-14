@@ -1,16 +1,4 @@
-//! 配置规范化的 Python/Rust 差分测试。
-//!
-//! 基线由 `tests/oracle/config_normalize_oracle.py` 在 Python 侧生成
-//! （见 `MIGRATION_PLAN.md` Phase 0 的 Python oracle 要求）。
-//! 这里把 Rust 实现的结果与基线做**逐字节**比较。
-//!
-//! 基线重新生成方式：
-//! ```text
-//! cd $KOIPY_PY
-//! cp $KOIPY_RUST\tests\oracle\config_normalize_oracle.py .
-//! ./.venv/Scripts/python.exe config_normalize_oracle.py > \
-//!   $KOIPY_RUST\tests\fixtures\config_normalize_baseline.json
-//! ```
+//! Checks configuration normalization against saved settings.
 #![allow(clippy::panic)] // 测试里用 panic! 表达断言失败是合理的
 
 use koipy_core::config::{
@@ -45,7 +33,6 @@ fn canonical(value: &Value) -> String {
 
 #[test]
 fn example_config_matches_the_baseline_input_hash() {
-    // 防止 config.example.yaml 改了但基线没重新生成，导致差分测试变成假绿。
     let actual = format!("{:x}", Sha256::digest(EXAMPLE.as_bytes()));
     let expected = baseline_field("input_sha256");
     assert_eq!(
@@ -118,7 +105,7 @@ fn deep_rename_to_yaml_matches_python() {
 
 #[test]
 fn shallow_and_deep_differ_only_inside_sequences() {
-    // 固化 OB-001：浅层改名不会碰序列里的键，深度改名会。
+    // Only recursive renaming changes keys inside sequences.
     let source = serde_yaml::from_str("rules:\n  - rule-name: x\n").unwrap_or_else(|e| panic!("{e}"));
     let shallow = canonical(&rename_to_internal(&source));
     let deep = canonical(&rename_to_internal_deep(&source));

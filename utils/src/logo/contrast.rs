@@ -1,4 +1,4 @@
-//! 对比度工具：对应 `utils/logo/contrast.py`。
+//! Keeps protocol logos visible against different backgrounds.
 
 use image::{Rgba, RgbaImage};
 
@@ -10,12 +10,12 @@ fn luminance(rgb: [u8; 3]) -> f64 {
     0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64
 }
 
-/// 对应 `is_light_color`。
+/// Checks whether a color has high luminance.
 pub fn is_light_color(color: &str) -> Result<bool> {
     Ok(luminance(getrgb(color)?) > 128.0)
 }
 
-/// 对应 `pick_contrast_color`。
+/// Chooses a contrasting foreground for the background.
 pub fn pick_contrast_color(background: &str, light: &str, dark: &str) -> Result<String> {
     if is_light_color(background)? {
         Ok(dark.to_string())
@@ -24,7 +24,7 @@ pub fn pick_contrast_color(background: &str, light: &str, dark: &str) -> Result<
     }
 }
 
-/// 对应 `pick_contrast_color_safe`：背景缺失或非法时回退 `default`。
+/// Falls back to the default color for missing or invalid backgrounds.
 pub fn pick_contrast_color_safe(background: Option<&str>, default: &str, light: &str, dark: &str) -> String {
     let Some(bg) = background else {
         return default.to_string();
@@ -35,7 +35,7 @@ pub fn pick_contrast_color_safe(background: Option<&str>, default: &str, light: 
     pick_contrast_color(bg, light, dark).unwrap_or_else(|_| default.to_string())
 }
 
-/// 对应 `_average_logo_luminance`：alpha 加权平均亮度。
+/// Calculates the average brightness of a logo.
 fn average_logo_luminance(img: &RgbaImage) -> f64 {
     let mut total_luminance = 0.0f64;
     let mut total_alpha = 0i64;
@@ -59,7 +59,7 @@ fn has_low_contrast(img: &RgbaImage, background: &str, min_delta: f64) -> Result
     Ok((bg_luminance - fg_luminance).abs() < min_delta)
 }
 
-/// 对应 `add_contrast_outline`：给 logo 加与背景亮度相反的描边。
+/// Adds an outline to separate the logo from its background.
 pub fn add_contrast_outline(img: &RgbaImage, background: &str) -> Result<RgbaImage> {
     let rgba = img.clone();
     let alpha = rgba.pixels().map(|p| p.0[3]).collect::<Vec<u8>>();
@@ -84,13 +84,13 @@ pub fn add_contrast_outline(img: &RgbaImage, background: &str) -> Result<RgbaIma
     for (i, p) in outline.pixels_mut().enumerate() {
         p.0[3] = outline_alpha[i];
     }
-    // Image.alpha_composite(outline, rgba)：logo 在描边之上
+    // Place the logo on top of its outline.
     let mut base = outline;
     image::imageops::overlay(&mut base, &rgba, 0, 0);
     Ok(base)
 }
 
-/// 对应 `ensure_contrast`：低对比时加描边。
+/// Improves visibility when logo contrast is low.
 pub fn ensure_contrast(img: &RgbaImage, background: Option<&str>) -> Result<RgbaImage> {
     let rgba = img.clone();
     let Some(bg) = background else {

@@ -1,9 +1,4 @@
-//! 命令解析、注册与分发。
-//!
-//! 设计取舍（相对原版的一处优化）：**命令处理函数是纯函数** ——
-//! 签名是 `fn(&MessageContext, &AppState) -> Vec<Action>`，内部不做任何 I/O，
-//! 只产出「要发什么」。真正的网络发送由 telegram 层执行。
-//! 这样每条命令都能在没有网络、没有 Telegram 账号的情况下单测。
+//! Parses incoming commands and dispatches them according to access rules.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -17,7 +12,7 @@ use crate::state::AppState;
 pub mod builtin;
 pub mod impls;
 
-/// 会话类型。群组里默认不响应未 @ 的指令（对应原版的隐私模式要求）。
+/// Conversation type used for command routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatKind {
     Private,
@@ -36,8 +31,7 @@ impl ChatKind {
 pub struct MessageContext {
     pub chat_id: i64,
     pub sender_id: Option<i64>,
-    /// 发送者 username（不含 @）。grammers 离线拿不到 peer 的 username，
-    /// 当前恒为 `None`（见 GAP：按用户名授权暂不生效，ID 授权不受影响）。
+    /// Sender's Telegram username, when available.
     pub sender_username: Option<String>,
     pub message_id: i32,
     pub text: String,
@@ -47,10 +41,7 @@ pub struct MessageContext {
     pub reply_to_sender_id: Option<i64>,
     /// 本条消息是否是「回复 bot 自己发的消息」。
     pub replies_to_bot: bool,
-    /// 被回复消息的文本（原版 `guess_text` 的兜底来源，任务类指令缺 URL 时使用）。
-    ///
-    /// 与 pyrogram 的预填不同，grammers 需要一次 `get_reply()` RPC 才能拿到，
-    /// 因此由 telegram 层按需填充；纯离线场景恒为 `None`。
+    /// Text of the message being replied to.
     pub reply_text: Option<String>,
 }
 
@@ -63,17 +54,11 @@ pub struct Invocation {
     pub target: Option<String>,
     /// 按空白切分后的参数。
     pub args: Vec<String>,
-    /// 未切分的原始参数（保留换行与空格），对应原版对多行参数的处理。
+    /// Unsplit arguments with whitespace and line breaks preserved.
     pub raw_args: String,
 }
 
-/// 解析 `/name[@target][?选项] [args]`。不是指令则返回 `None`。
-///
-/// 与原版过滤器（`bot/myfilters/filters.py`）一致：先按空白切出命令令牌，
-/// 再**先按 `?` 去掉选项段、后按 `@` 拆出 target**，剩下部分才是指令名。
-/// 因此 `/test`、`/test@bot`、`/test?slave=local`、`/test@bot?slave=local`
-/// 都解析为同一个指令名（选项段由 `parse_command_option` 另行解析）。
-/// 指令名只允许字母、数字、下划线。
+/// Parses a command name, optional bot mention, and arguments.
 pub fn parse_invocation(text: &str) -> Option<Invocation> {
     let trimmed = text.trim_start();
     let rest = trimmed.strip_prefix('/')?;
@@ -84,7 +69,6 @@ pub fn parse_invocation(text: &str) -> Option<Invocation> {
         return None;
     }
 
-    // 对应原版：`from_cmd.split("?")[0].split("@")[0]`。
     let name_and_target = head.split('?').next().unwrap_or(head);
     let (name, target) = match name_and_target.split_once('@') {
         Some((name, target)) => (name, Some(target.to_ascii_lowercase())),
@@ -129,25 +113,19 @@ pub enum Action {
         text: String,
         format: Format,
     },
-    /// 以 Telegram **rich message** 回复（服务端解析的块级排版）。
-    ///
-    /// `markdown` 是 rich markdown 源码（标题 / 列表 / 表格 / 分隔线 / 折叠块），
-    /// 由服务端解析成 `RichBlock*`；它与全局 `parse_mode` 的 pyrogram MARKDOWN
-    /// 方言**不是同一套**，不能混用，也不要交给 `build_input` 解析。
-    /// `fallback` 是服务端或客户端不支持 `inputRichMessageMarkdown` 时
-    /// 以普通消息回复的纯文本（不含 rich 标记）。
+    /// Sends a reply with Telegram formatting.
     ReplyRich {
         markdown: String,
         fallback: String,
         buttons: Vec<Vec<InlineButton>>,
     },
-    /// 带内联键盘的回复（TG-04 按钮）。
+    /// Sends a reply with an inline keyboard.
     ReplyKeyboard {
         text: String,
         format: Format,
         buttons: Vec<Vec<InlineButton>>,
     },
-    /// 回复后 `delete_after_secs` 秒自动删除（TG-05 消息生命周期）。
+    /// Schedules a reply for deletion after a delay.
     ReplyEphemeral {
         text: String,
         format: Format,
@@ -172,29 +150,23 @@ pub enum Action {
     SubmitPreparedTask {
         request: Box<crate::miaospeed::task_types::TaskRequest>,
     },
-    /// `/start <深链参数>`：邀请验证（原版 `invite.py::invite_pass`）。
-    ///
-    /// 需要等被邀请方在 60 秒内发订阅，是**异步**流程，由 telegram 层就地执行。
+    /// Validates an invitation from a start link.
     InvitePass {
         params: String,
     },
-    /// 邀请方入口：把深链键盘回给目标、并建立邀请会话
-    /// （原版 `selector.py::Invite.invite`）。
+    /// Sends the invitation keyboard and starts waiting for a response.
     InviteStart {
-        /// 深链回复的目标消息（原版 `target = reply_to_message or message`）。
+        /// Chat that receives the invitation link.
         target_chat_id: i64,
         target_message_id: i32,
         /// 被邀请方用户 ID（邀请会话按此建键）。
         target_user_id: i64,
-        /// 邀请方（原版 `get_tgid(target)`）。
+        /// Identifier of the user issuing the invitation.
         owner_id: i64,
-        /// 邀请方显示名（原版 `from_user.first_name` / `sender_chat.title`）。
+        /// Display name of the inviter.
         owner_name: String,
     },
-    /// 以图片/文件形式发送（DRAW-03 `/checkslaves` 的报告图）。
-    ///
-    /// `force_document` 由渲染时的 `image.pixelThreshold` 决定
-    /// （`koipy_core::export::requires_document`）。
+    /// Sends an image as a photo or document.
     SendImage {
         data: Vec<u8>,
         name: String,
@@ -202,30 +174,16 @@ pub enum Action {
         delete_after_secs: Option<u64>,
         force_document: bool,
     },
-    /// 回复文本（若有）后退出/重启进程，对应原版 `/killme` `/restart`。
-    ///
-    /// 与原版差异：原版 restart 会 `os.execlp` 重新拉起自身；Rust 侧当前只做
-    /// 优雅退出（TODO: 重新执行由 supervisor/xtask 承担）。
+    /// Stops the bot after sending any final reply.
     Shutdown {
         text: Option<(String, Format)>,
         restart: bool,
     },
-    /// 退出指定群组/频道（`/leave`），对应原版 `client.leave_chat(chat_id)`。
+    /// Leaves the selected chat or channel.
     LeaveChat {
         chat_id: i64,
     },
-    /// 把一个**耗时的同步处理器**放到后台线程执行，不阻塞更新循环。
-    ///
-    /// 原版 pyrogram 的每个 handler 都是独立 task，`/checkslave(s)` 花几秒做
-    /// ping + 网络测量时，其它指令照常响应。Rust 侧的更新循环是串行的
-    /// `await handle_update(...)`，同步 handler 里的 `block_in_place` 会把整条
-    /// 更新流卡住 —— 因此这类 handler 拆成两段：
-    ///
-    /// 1. handler 只做纯判定（缓存 / 并发许可），产出一条提示回复 + 本动作；
-    /// 2. 真正的探测与出图在本动作里跑（`spawn_blocking` 线程）。
-    ///
-    /// `bot_msg_id` 是第 1 步那条提示消息，job 自己负责把它编辑成结果
-    /// （原版 `botmsg.edit(...)` / `check_photo(..., botmsg, ...)`）。
+    /// Runs a backend health check outside the message handler.
     CheckSlaves(CheckSlavesJob),
 }
 
@@ -333,14 +291,14 @@ fn task_handler_shim(handler: Handler) -> bool {
     std::ptr::fn_addr_eq(handler, impls::task::task_stub as Handler)
 }
 
-/// 权限级别，对应原版 loader 的 handler 分组（GroupNum.Tourist/User/Admin）。
+/// Minimum access level required to invoke a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Permission {
     /// 任何人可用。
     Tourist,
-    /// 授权用户（管理员也算，对应 `KoipyFilter.user`，即 `is_member_actor`）。
+    /// Allows authorized users and administrators.
     User,
-    /// 仅管理员（对应 `KoipyFilter.admin`）。
+    /// Restricts access to administrators.
     Admin,
 }
 
@@ -348,9 +306,9 @@ pub enum Permission {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Access {
     pub permission: Permission,
-    /// 仅私聊可用（对应原版 `& private`，如 `/start`）。
+    /// Restricts the command to private chats.
     pub private_only: bool,
-    /// 是否过 license gate（原版只有任务类指令过 `license_filter`）。
+    /// Requires a valid license to run the command.
     pub requires_license: bool,
 }
 
@@ -379,13 +337,13 @@ impl Access {
         }
     }
 
-    /// 私聊限定版（原版 `& private`）。
+    /// Limits this command to private messages.
     pub const fn private_only(mut self) -> Self {
         self.private_only = true;
         self
     }
 
-    /// 过 license gate（原版 `& license_filter(...)`）。
+    /// Enables license checks for this command.
     pub const fn licensed(mut self) -> Self {
         self.requires_license = true;
         self
@@ -405,10 +363,7 @@ impl Registry {
         }
     }
 
-    /// 注册内置指令。
-    ///
-    /// 权限对照原版 loader：`/help` `/version` `/id` 是 Tourist；
-    /// `/start` 是 Tourist + 仅私聊（`command(["start"]) & private`）。
+    /// Registers the built-in commands and their access rules.
     pub fn with_builtins() -> Self {
         let mut registry = Self::new();
         registry.register("start", builtin::start, Access::tourist().private_only());
@@ -418,17 +373,7 @@ impl Registry {
         registry
     }
 
-    /// 内置指令 + TG-03 全部指令。
-    ///
-    /// 权限逐条对照原版 `bot/init/loader.py::command_loader`。
-    ///
-    /// **任务类指令不在这里**（`test`/`analyze`/`topo`/`speed`/`invite`/`uspeed`）：
-    /// 原版它们只由 `command(TASK_HANDLER_LIST, ...)` 一个装饰器注册，
-    /// 而 `TASK_HANDLER_LIST = build_task_handler_list()` **读配置**，
-    /// 所以配置里禁用 `/topo` 会连坐 `/analyze`、禁用 `/test` 会让 `/test` 彻底消失。
-    /// 若在这里写死注册，上面的语义就无法表达（配置禁用后仍会命中）。
-    /// 这些指令在 [`decide`] 里按 `build_task_handler_list()` 动态放行，
-    /// 并统一交给 `impls::task::task_stub`。
+    /// Builds the full command registry.
     pub fn with_all() -> Self {
         let mut registry = Self::with_builtins();
         impls::register_all(&mut registry);
@@ -482,19 +427,11 @@ impl Default for Registry {
 /// 这里只比较「命中了哪个指令」，对测试与日志足够。
 #[derive(Debug, Clone)]
 pub enum Decision {
-    /// 执行该指令。
-    ///
-    /// `handler` 是**判定时定下来的**执行函数，而不是事后拿名字回注册表查：
-    /// 原版 `TASK_HANDLER_LIST` 里的自定义指令（如配置里 `rule: ping` 的 `/ping`）
-    /// 并不在 [`Registry`] 里（键是 `&'static str`，构建期固定），
-    /// 但它们照样进同一个 `task_handler`。这里用 `handler` 字段承载这个「兜底」。
+    /// Dispatches the command to the selected handler.
     Handle { invocation: Invocation, handler: Handler },
     /// 不处理，附带原因（用于调试日志，不发给用户）。
     Ignore(IgnoreReason),
-    /// 过滤器拒绝：给用户回一条提示。
-    /// 对应原版 `KoipyFilter.admin/user` 的 `msg.reply(lang.is_not_admin/is_not_user)`
-    /// 与 `license_filter` 的 `lang.license_limit1`。
-    /// 原版回复 10 秒后自动删除（message_delete_queue），自动删除属 TG-05，暂缺。
+    /// Returns an explanation for a denied command.
     Deny { reason: DenyReason, reply: String },
 }
 
@@ -530,12 +467,11 @@ pub enum IgnoreReason {
     NotAddressed,
     /// 指令是发给**另一个** bot 的。
     AddressedToOther(String),
-    /// bypassMode 开启且该指令不是配置里的自定义指令
-    /// （原版 `command()` 过滤器内：`if CONFIG.bot.bypassMode and cmd not in custom_cmd`）。
+    /// Skips dispatch while bypass mode is active.
     BypassMode,
-    /// 触发私聊限流被丢弃（原版 flood 过滤器 stop_propagation，无回复）。
+    /// Drops a private message that exceeds the rate limit.
     FloodLimited,
-    /// 指令仅限私聊（原版 `& private` 过滤器不命中）。
+    /// Rejects a private-only command in a group.
     NotInPrivateChat,
 }
 
@@ -565,14 +501,9 @@ impl std::fmt::Debug for DispatchEnv<'_> {
     }
 }
 
-/// 判断一条消息该不该由本 bot 处理。
-///
-/// 判定顺序对齐原版 handler group 优先级（filters 模块文档有完整对照）：
-/// flood → 指令解析 → @target → 群寻址 → bypassMode →
-/// 「注册表 / 动态任务指令」→ private_only →
-/// license gate（先于权限，对齐原版 `license & (group|user)`）→ 权限。
+/// Decides whether to handle, reject, or ignore an incoming message.
 pub fn decide(ctx: &MessageContext, env: &DispatchEnv<'_>, registry: &Registry, flood: &mut FloodLimiter) -> Decision {
-    // 1. flood：原版在 System 组、先于任何指令解析，对所有消息生效（仅私聊/来宾）。
+    // Count all private messages toward the rate limit.
     if filters::flood::flood_applies(ctx.chat_kind, false, false) && flood.check(ctx.chat_id, env.config.bot.echoLimit)
     {
         tracing::warn!(chat_id = ctx.chat_id, "⚠️ TPS limit found: 私聊消息触发限流，已丢弃");
@@ -598,17 +529,7 @@ pub fn decide(ctx: &MessageContext, env: &DispatchEnv<'_>, registry: &Registry, 
         return Decision::Ignore(IgnoreReason::BypassMode);
     }
 
-    // 3. 解析出「用哪个 handler、按什么权限跑」。
-    //
-    // 两条来源，优先级对齐原版 loader 的「先注册、后兜底」：
-    // 1. [`Registry`] 里的静态注册（内置 + TG-03 全部指令）；
-    // 2. **动态任务指令**：原版 `TASK_HANDLER_LIST = build_task_handler_list()`
-    //    —— 内置任务清单按 `bot.commands` 的 enable/rule 增删后的结果，
-    //    统一交给 `test.py::task_handler`（这里就是 [`impls::task::task_stub`]）。
-    //
-    // 第 2 条是 `/ping` 这类「配置里新建的指令」能生效的关键：
-    // 它们的名字来自配置、运行期才知道，塞不进 `BTreeMap<&'static str, _>`，
-    // 所以只能在判定时就地把 `task_stub` 兜底成 handler。
+    // Registered commands take precedence over dynamic task names.
     let (access, handler) = match (registry.access(&invocation.name), registry.get(&invocation.name)) {
         (Some(access), Some(handler)) => (access, handler),
         // 注册表里没有 → 看是不是配置动态并进来的任务指令。
@@ -618,12 +539,10 @@ pub fn decide(ctx: &MessageContext, env: &DispatchEnv<'_>, registry: &Registry, 
         },
     };
 
-    // 4. 仅私聊（原版 `& private`）。
     if access.private_only && ctx.chat_kind != ChatKind::Private {
         return Decision::Ignore(IgnoreReason::NotInPrivateChat);
     }
 
-    // 5. license gate（先于权限，对齐原版 & 链的求值顺序）。
     if access.requires_license {
         match env.license_gate.check(ctx, env.config) {
             GateVerdict::Allow => {}
@@ -636,7 +555,6 @@ pub fn decide(ctx: &MessageContext, env: &DispatchEnv<'_>, registry: &Registry, 
         }
     }
 
-    // 6. 权限。sender_id 缺失时按原版 `get_tgid` 的兜底值 -1 处理。
     let actor_id = ctx.sender_id.unwrap_or(-1);
     let username = ctx.sender_username.as_deref();
     match access.permission {
@@ -651,9 +569,7 @@ pub fn decide(ctx: &MessageContext, env: &DispatchEnv<'_>, registry: &Registry, 
             }
         }
         Permission::User => {
-            // 原版 `/invite` 的过滤器是
-            // `group_filter(CONFIG.bot.inviteGroup, ["invite"]) | KoipyFilter.user()`：
-            // **白名单群里的 /invite 不要求发送者是授权用户**（群里任何人都能邀请测试）。
+            // Anyone in an allowed group can start an invitation.
             let invite_group_allow = invocation.name == "invite"
                 && ctx.chat_kind.is_group_like()
                 && invite_group_allows(&env.config.bot.inviteGroup, ctx.chat_id);
@@ -671,29 +587,20 @@ pub fn decide(ctx: &MessageContext, env: &DispatchEnv<'_>, registry: &Registry, 
     Decision::Handle { invocation, handler }
 }
 
-/// 动态任务指令的访问约束：命中 `build_task_handler_list()` 时返回任务类权限。
-///
-/// 对齐原版 loader 第 142 行：
-/// `command(TASK_HANDLER_LIST, case_sensitive=True) & license_filter(LICENSE) & (...)`
-/// → 与 `/test` 完全相同的 `User` 权限 + license gate
-/// （`inviteGroup` 白名单例外在 [`decide`] 的权限分支里统一处理）。
+/// Resolves access requirements for dynamically configured task commands.
 fn dynamic_task_command(config: &KoiConfig, name: &str) -> Option<Access> {
     impls::task_handler_list(config)
         .contains(name)
         .then(|| Access::user().licensed())
 }
 
-/// `bot.inviteGroup` 是否包含该群（对应原版 `group_filter(CONFIG.bot.inviteGroup, ["invite"])`）。
-///
-/// 原版还要求「消息年份 == 当前年份」和「不是 external_reply」；前者是 pyrogram
-/// 在入群时补推历史消息的防护，`MessageContext` 不带消息时间，这里不重复该判断
-/// （历史消息本来就过不了 flood/权限以外的检查，影响可忽略）。
+/// Checks whether invitations are allowed in the current group.
 fn invite_group_allows(values: &[serde_yaml::Value], chat_id: i64) -> bool {
     let (ids, _names) = filters::split_actor_config(values);
     ids.contains(&chat_id)
 }
 
-/// 配置里启用中的自定义指令名（原版 `cname = _c.name.removeprefix("/")`）。
+/// Checks whether the named custom command is enabled.
 fn is_enabled_custom_command(config: &KoiConfig, name: &str) -> bool {
     let custom: HashSet<&str> = config
         .bot
@@ -783,7 +690,7 @@ mod tests {
         assert!(parse_invocation("/@bot").is_none());
     }
 
-    /// 命令令牌里的 `?选项` 段不参与指令名匹配（对应原版过滤器的 `split("?")[0]`）。
+    /// Checks that inline options are excluded from the command name.
     #[test]
     fn strips_command_options_from_name() {
         let inv = parse_invocation("/test?slave=local https://a.b/sub").unwrap_or_else(|| panic!("应解析成功"));
@@ -946,7 +853,6 @@ mod tests {
         let env = mk_env(&config, &language, &gate);
         let mut flood = FloodLimiter::new();
 
-        // 第一条（非指令）也计入限流窗口 —— 原版 flood 过滤器对所有消息生效
         assert!(matches!(
             decide(&ctx("hello", ChatKind::Private), &env, &registry, &mut flood),
             Decision::Ignore(IgnoreReason::NotACommand)
@@ -1151,8 +1057,6 @@ mod tests {
             decide(&ctx("/help", ChatKind::Private), &env, &registry, &mut flood),
             Decision::Ignore(IgnoreReason::BypassMode)
         ));
-        // 自定义指令在 bypass 下不再报 BypassMode，并且**要真的能跑**
-        // （旧实现这里返回 UnknownCommand，等于配置里新建的指令全部失效）。
         let mut flood = FloodLimiter::new();
         assert!(matches!(
             decide(&ctx("/mycmd", ChatKind::Private), &env, &registry, &mut flood),
@@ -1168,11 +1072,7 @@ mod tests {
         ));
     }
 
-    /// 配置里 `rule: ping` 新建的 `/ping` 必须命中，并交给任务 handler。
-    ///
-    /// 对齐原版 `loader.py`：`TASK_HANDLER_LIST = build_task_handler_list()`
-    /// 把它并进 `command(TASK_HANDLER_LIST, ...)` 的过滤器，
-    /// 与 `/test` 走同一个 `task_handler`，权限与 license gate 也完全相同。
+    /// Checks that a custom rule dispatches to the task handler.
     #[test]
     fn custom_rule_command_dispatches_to_task_handler() {
         let registry = Registry::with_all();
@@ -1217,8 +1117,7 @@ mod tests {
             "/test 应交给 task_stub"
         );
 
-        // 直接把 handler 跑一遍：任务构造器不 panic，且产出动作
-        // （未注入执行器时是「任务执行链路尚未接入」）。
+        // Check that the handler produces an action even without an executor.
         let state = AppState::new(config.clone(), builtin_language());
         let actions = task_handler(&ctx("/ping", ChatKind::Private), &state);
         assert!(
@@ -1247,7 +1146,6 @@ mod tests {
             Decision::Ignore(IgnoreReason::UnknownCommand(_))
         ));
 
-        // 启用但没有 rule → 原版 `elif command.rule` 不成立 → 不加入清单。
         config.bot.commands[0].enable = true;
         config.bot.commands[0].rule = None;
         let env = mk_env(&config, &language, &gate);
@@ -1363,7 +1261,6 @@ mod tests {
         };
         let mut flood = FloodLimiter::new();
 
-        // 用户 3 既无权限也无 license —— 原版 license 在权限之前，应报 license
         let decision = decide(&ctx("/test", ChatKind::Private), &env, &registry, &mut flood);
         match decision {
             Decision::Deny {

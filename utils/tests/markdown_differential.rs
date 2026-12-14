@@ -1,15 +1,4 @@
-//! markdown → entities 的 Python/Rust 差分测试。
-//!
-//! 基线由 `tests/oracle/markdown_oracle.py` 跑**原版管线**生成：
-//! `pyrogram.parser.markdown.Markdown(None).parse(text)` → `HTML.parse` → entities
-//! （偏移量按 UTF-16 码元）。见 `MIGRATION_PLAN.md` Phase 0 的 Python oracle 要求。
-//!
-//! 基线重新生成方式：
-//! ```text
-//! cd $KOIPY_PY
-//! ./.venv/Scripts/python.exe $KOIPY_RUST\tests\oracle\markdown_oracle.py \
-//!   > $KOIPY_RUST\tests\fixtures\markdown_baseline.json
-//! ```
+//! Checks Markdown output and Telegram entity ranges.
 #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use koipy_core::localization::markdown::{EntityKind, parse_markdown};
@@ -23,7 +12,7 @@ fn parse(text: &str, what: &str) -> Value {
     serde_json::from_str(text).unwrap_or_else(|e| panic!("{what} 必须可解析: {e}"))
 }
 
-/// 把 Rust 实体渲染成与 oracle 一致的 JSON 形状。
+/// Serializes a text entity for comparison with expected output.
 fn entity_json(entity: &koipy_core::localization::markdown::TextEntity) -> Value {
     let mut map = serde_json::Map::new();
     let type_name = match &entity.kind {
@@ -80,7 +69,6 @@ fn markdown_matches_pyrogram() {
         let expected = &baseline["cases"][name];
         assert!(!expected.is_null(), "[{name}] 基线里缺少该用例，请重新跑 oracle");
 
-        // koipy 用 `ParseMode.MARKDOWN` → strict=true（oracle 侧同样如此）。
         let (text, entities) = parse_markdown(input, true);
         assert_eq!(
             text,

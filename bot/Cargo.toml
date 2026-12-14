@@ -24,7 +24,7 @@ futures-util = "0.3"
 rand.workspace = true
 sha1.workspace = true
 tokio-tungstenite.workspace = true
-# WEB-01/02 配置 API 的 HTTP 服务端。
+# HTTP server for the configuration API.
 hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true
@@ -34,7 +34,7 @@ rustls.workspace = true
 rustls-pemfile.workspace = true
 hmac.workspace = true
 subtle.workspace = true
-# OPS-01 文件日志。
+# File logging for the bot.
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 # Render performance metrics.

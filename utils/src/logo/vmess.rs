@@ -1,4 +1,4 @@
-//! 对应 `utils/logo/vmess.py`：加载 v2ray.png 资源 + ensure_contrast。
+//! Renders the VMess protocol logo.
 
 use std::path::Path;
 

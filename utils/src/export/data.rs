@@ -1,7 +1,6 @@
-//! 数据模型：列数据与单元格值，对应 Python `export.py` 里松散的 `dict`/嵌套 `list`。
+//! Represents report tables and selects values from grouped measurements.
 
-/// 单元格值。Python 侧是任意标量或嵌套列表；调用方负责先按 Python 的
-/// `str()` 语义字符串化（数字：`3` → `"3"`、`3.0` → `"3.0"`）。
+/// Display value for one report cell.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CellValue {
     /// 单后端标量（或已是字符串的任意值）。
@@ -19,11 +18,10 @@ impl CellValue {
         CellValue::Nested(items.into_iter().map(Into::into).collect())
     }
 
-    /// Python `str(value)` 的展示形态（用于比较/绘制的统一入口）。
+    /// Formats the cell value for display.
     pub fn display(&self) -> String {
         match self {
             CellValue::Scalar(s) => s.clone(),
-            // 对应 Python `str(list)`：元素 repr 带单引号（布局与渲染共用该形态）。
             CellValue::Nested(items) => format!(
                 "[{}]",
                 items.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", ")
@@ -31,9 +29,7 @@ impl CellValue {
         }
     }
 
-    /// 对应 `_pick_representative_value`：优先取第一个有意义的占位外值。
-    ///
-    /// 返回 `None` 表示整格为占位符，调用方使用 `default`。
+    /// Returns the first value that is not a placeholder.
     pub fn pick_representative(&self) -> Option<String> {
         const PLACEHOLDERS: [&str; 3] = ["", "-", "N/A"];
         match self {
@@ -59,7 +55,7 @@ impl CellValue {
         }
     }
 
-    /// 对应 `_pick_compare_value`：分组比较用的稳定值。
+    /// Selects a stable value for comparing grouped cells.
     pub fn pick_compare(&self) -> String {
         let text = self.pick_representative().unwrap_or_else(|| "-".to_string());
         if ["", "-", "N/A"].contains(&text.as_str()) {
@@ -78,7 +74,7 @@ impl CellValue {
     }
 }
 
-/// 有序列表：键 → 列数据。对应 Python 侧 `dict`（保持插入序）。
+/// Tabular data used to render a report.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct InfoTable {
     entries: Vec<(String, Vec<CellValue>)>,

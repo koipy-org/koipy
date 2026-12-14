@@ -1,16 +1,4 @@
-//! 实时渲染（对应 Python `bot/miaospeed/publishing.py::RealtimeRenderer`）。
-//!
-//! 用户点开「实时渲染」后，每条进度帧都会：
-//! 1. 取累加器的**当前快照**（`ResultAccumulator::snapshot`）；
-//! 2. 用与最终出图相同的 `ResultCleaner` 清洗；
-//! 3. 渲染成 PNG，并**就地替换**任务消息的图片（`edit_media`）。
-//!
-//! 与原版的差异：
-//! - 原版在消息还不是图片时会「发新图 + 删旧消息 + 重绑会话 + 迁移连接键」；
-//!   这里始终就地编辑（`edit_media`），消息 id 不变，因此不需要重绑/迁移。
-//!   若消息不是图片（例如文本进度消息），`edit_media` 会失败，只记 debug 日志并跳过 ——
-//!   下一帧会再试，不影响文本进度。
-//! - 图片尺寸不满足 TG 要求时原版会回一条 `realtime5` 提示；这里同样只记日志。
+//! Renders live snapshots of task progress.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

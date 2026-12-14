@@ -1,12 +1,4 @@
-//! 协议 logo：对应 `utils/logo/*`（Python）。
-//!
-//! - [`contrast`]：亮度对比与描边
-//! - [`raster`]：多边形/圆角矩形/膨胀等栅格原语
-//! - 各协议文件：`xray` / `hysteria` / `shadowsocks` / `ssh` / `surge` /
-//!   `sudoku` / `vmess` / `wireguard` / `miu`
-//!
-//! 像素级与 PIL 不一致（自绘栅格），仅保证尺寸、缓存命名与选择逻辑一致；
-//! 缩放统一用 CatmullRom 近似 PIL 的 LANCZOS（已批准差异候选）。
+//! Resolves and renders protocol logos for report cells.
 
 pub mod contrast;
 pub mod hysteria;
@@ -24,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use crate::Result;
 
-/// 对应 `Logo` 类的静态映射：`shadowsocksr` 复用 `shadowsocks`。
+/// Protocol logo available to the renderer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LogoKind {
     Shadowsocks,
@@ -39,8 +31,7 @@ pub enum LogoKind {
 }
 
 impl LogoKind {
-    /// 对应 `_draw_type` 里的选择链（顺序敏感，注意 `in` 与 `==` 的差别）。
-    /// 返回 logo 种类与 `logosize` 缩放（sudoku/snell 为 1.5）。
+    /// Selects a logo for a protocol name.
     pub fn resolve(content_lower: &str) -> Option<(Self, f64)> {
         if content_lower.contains("vless") {
             Some((Self::Xray, 1.0))
@@ -85,11 +76,7 @@ impl LogoKind {
 
 use image::RgbaImage;
 
-/// 对应各文件的 `_get_cache_file_name`：
-/// `parts = [name] + [f"{k}_{fmt(v)}" for k, v in sorted(kwargs) if v is not None]`，
-/// `fmt` 把 `#`/`,` 删成 `_`、空格/括号删除，最后拼 `.png`。
-///
-/// `params` 需按 Python `str()` 形态给出（bool 用 `True`/`False`）。
+/// Builds the file path for a cached logo.
 pub fn cache_file_path(logos_dir: &Path, name: &str, params: &[(&str, Option<String>)]) -> PathBuf {
     let mut pairs: Vec<(&str, String)> = params
         .iter()
@@ -130,7 +117,6 @@ mod tests {
     #[test]
     fn cache_name_matches_python() {
         let dir = Path::new("/tmp/img");
-        // Python: _get_cache_file_name("xray", background="#aed0ee", color="#000000")
         let p = cache_file_path(
             dir,
             "xray",
@@ -140,7 +126,6 @@ mod tests {
             ],
         );
         assert_eq!(p, dir.join("xray_background_aed0ee_color_000000.png"));
-        // None 参数被跳过；True 的 Python str 形态
         let p2 = cache_file_path(
             dir,
             "shadowsocks",

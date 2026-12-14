@@ -1,11 +1,4 @@
-//! miaospeed 传输层，对应 Python `utils/transport.py`（WS/TLS/mWSS/mTLS/
-//! 代理连接工厂）与 `utils/config.py` 的 SSL 上下文、`utils/helper.py` 的
-//! `is_local_address`。
-//!
-//! TLS 选型：`tokio-tungstenite` + `rustls`。理由：workspace 里 reqwest 0.13
-//! 已使用 rustls 栈（hyper-rustls / rustls 0.23），复用同一实现，不引入
-//! native-tls；rustls 支持 mTLS 客户端证书、自定义根、关闭校验与关闭主机名
-//! 校验，能覆盖原版 ssl 上下文的全部语义。
+//! Opens and manages direct and reverse Miaospeed connections.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,13 +11,12 @@ use tokio_tungstenite::WebSocketStream;
 use crate::config::model::MiaoSpeedSlave;
 use crate::error::{Error, Result};
 
-/// 对应 `utils/config.py::DEFAULT_UA`（版本号以 workspace 单一来源为准）。
+/// Returns the user agent for backend requests.
 pub fn default_user_agent() -> String {
     format!("koipy/{} curl/7.81.0", crate::VERSION)
 }
 
-/// 对应 `utils/config.py::DEFAULT_TLS_CA_DATA`：`SSL_CERT_FILE` 覆盖，
-/// 否则 `<cwd>/resources/certs/tls-ca-bundle.pem`（原版是 import 时的 cwd）。
+/// Uses `SSL_CERT_FILE` when set or the bundled CA file otherwise.
 pub fn default_tls_ca_data() -> PathBuf {
     if let Some(p) = std::env::var_os("SSL_CERT_FILE") {
         return PathBuf::from(p);
@@ -34,7 +26,7 @@ pub fn default_tls_ca_data() -> PathBuf {
         .join("resources/certs/tls-ca-bundle.pem")
 }
 
-/// 对应 `utils/config.py::KOIPY_CA_DATA`（koipy 开发 CA，公开证书）。
+/// Bundled certificate authority data.
 pub const KOIPY_CA_DATA: &str = "-----BEGIN CERTIFICATE-----
 MIIFDTCCAvWgAwIBAgIQTQUdP931iZNOaufiA2pXsDANBgkqhkiG9w0BAQsFADAf
 MR0wGwYDVQQDDBRLb2lweSBEZXZlbG9wbWVudCBDQTAeFw0yNjA4MDMxNjIyNDla
@@ -67,8 +59,7 @@ LE++0v1PwcIK0oM+ZO2yCp3Oba7OSywglHwT1ktp1yNrqusrSnjaBUEKgaTvoIH7
 -----END CERTIFICATE-----
 ";
 
-/// 对应 `utils/helper.py::is_local_address`：地址是否只可能从本机 /
-/// 本机所在网络到达。私有网段清单与 CPython 3.11 `ipaddress` 模块对齐。
+/// Checks whether an address identifies a local endpoint.
 pub fn is_local_address(host: &str) -> bool {
     let name = host
         .trim()
@@ -113,7 +104,7 @@ fn ipv6_in(private: &[(&str, u8)], ip: std::net::Ipv6Addr) -> bool {
         })
 }
 
-/// CPython 3.11 `IPv4Address._private_networks`。
+/// IPv4 ranges classified as private.
 const V4_PRIVATE: &[(&str, u8)] = &[
     ("0.0.0.0", 8),
     ("10.0.0.0", 8),
@@ -131,7 +122,7 @@ const V4_PRIVATE: &[(&str, u8)] = &[
     ("255.255.255.255", 32),
 ];
 
-/// CPython 3.11 `IPv6Address._private_networks`。
+/// IPv6 ranges classified as private.
 const V6_PRIVATE: &[(&str, u8)] = &[
     ("::1", 128),
     ("::", 128),
@@ -150,7 +141,6 @@ fn is_private_or_local(address: &std::net::IpAddr) -> bool {
     match address {
         std::net::IpAddr::V4(v4) => v4.is_loopback() || ipv4_in(V4_PRIVATE, *v4),
         std::net::IpAddr::V6(v6) => {
-            // Python 对 IPv4-mapped 地址委托给内嵌 IPv4 的判定。
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return mapped.is_loopback() || ipv4_in(V4_PRIVATE, mapped);
             }
@@ -163,7 +153,7 @@ fn is_private_or_local(address: &std::net::IpAddr) -> bool {
 // Endpoint
 // ---------------------------------------------------------------------------
 
-/// 对应 `MiaoSpeedEndpoint`。
+/// Address and connection settings for a Miaospeed endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MiaoSpeedEndpoint {
     pub host: String,
@@ -173,7 +163,6 @@ pub struct MiaoSpeedEndpoint {
 
 impl MiaoSpeedEndpoint {
     pub fn from_slave(slave: &MiaoSpeedSlave) -> Result<Self> {
-        // Python: slave.address or ""
         Self::from_address(slave.address.as_deref(), slave.path.as_deref())
     }
 
@@ -192,7 +181,6 @@ impl MiaoSpeedEndpoint {
         let (host, port_text) = Self::split_host_port(raw_address, address_display)?;
         let port_text = port_text.trim();
         let port_text = port_text.strip_prefix('+').unwrap_or(port_text);
-        // Python int() 允许两侧空白与 +/-；这里对齐常见形态。
         let Ok(port) = port_text.parse::<i64>() else {
             return Err(Error::Transport(format!("can not parse address: {address_display}")));
         };
@@ -218,14 +206,13 @@ impl MiaoSpeedEndpoint {
             return Ok((&rest[..close_index], port_text));
         }
 
-        // 对应 rpartition(":")：按最后一个冒号切。
         match address.rfind(':') {
             Some(idx) => Ok((&address[..idx], &address[idx + 1..])),
             None => Err(Error::Transport(format!("can not parse address: {address_display}"))),
         }
     }
 
-    /// 对应 `normalize_path`：空值回落 `/`，且保证前缀 `/`。
+    /// Normalizes the WebSocket request path.
     pub fn normalize_path(path: Option<&str>) -> String {
         let normalized = path.unwrap_or("/");
         let normalized = if normalized.is_empty() { "/" } else { normalized };
@@ -234,7 +221,7 @@ impl MiaoSpeedEndpoint {
         format!("/{}", normalized.strip_prefix('/').unwrap_or(normalized))
     }
 
-    /// 对应 `url_host`：裸 IPv6 加方括号。
+    /// Formats a host for use in a URL.
     pub fn url_host(&self) -> String {
         if self.host.contains(':') && !(self.host.starts_with('[') && self.host.ends_with(']')) {
             return format!("[{}]", self.host);
@@ -251,7 +238,7 @@ impl MiaoSpeedEndpoint {
 // TLS 配置
 // ---------------------------------------------------------------------------
 
-/// 对应 `MiaoSpeedTLSConfig`。
+/// TLS settings for a Miaospeed connection.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MiaoSpeedTlsConfig {
     pub tls: bool,
@@ -289,7 +276,7 @@ impl MiaoSpeedTlsConfig {
         Ok(())
     }
 
-    /// 对应 `resolve_file`：~ 展开、相对路径落到工作目录、必须存在。
+    /// Resolves a TLS resource file path.
     pub fn resolve_file(path: &str, field_name: &str, required: bool) -> Result<Option<PathBuf>> {
         if path.is_empty() {
             if required {
@@ -335,16 +322,12 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-// ---------------------------------------------------------------------------
-// SSL 参数（对应 SslParam = SSLContext | bool）
-// ---------------------------------------------------------------------------
-
-/// rustls 侧需要的完整 TLS 设置，对应 Python 构造好的 `ssl.SSLContext`。
+/// Parameters for building a TLS client context.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SslContextSpec {
-    /// Python `check_hostname`。
+    /// Indicates whether to check the server hostname.
     pub check_hostname: bool,
-    /// Python `verify_mode = CERT_NONE`。
+    /// Indicates whether certificate verification is disabled.
     pub verify_disabled: bool,
     /// 基础上下文回落到 `PROTOCOL_TLS_CLIENT`（bundle 缺失）时加载系统根。
     pub use_system_roots: bool,
@@ -354,16 +337,14 @@ pub struct SslContextSpec {
     pub client_key_file: Option<PathBuf>,
 }
 
-/// 对应 `SslParam = Union[ssl.SSLContext, bool]`。`Off` 同时覆盖「plain ws」
-/// 与「wss 且不校验证书」（由 ws_scheme 区分）—— 与 aiohttp `ssl=False` 语义
-/// 完全一致。
+/// TLS parameters for a backend connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SslParam {
     Off,
     Context(SslContextSpec),
 }
 
-/// 对应 `MiaoSpeedSSLContextFactory`。
+/// Builds TLS settings for Miaospeed transports.
 #[derive(Debug)]
 pub struct MiaoSpeedSslContextFactory<'a> {
     pub tls_config: &'a MiaoSpeedTlsConfig,
@@ -375,7 +356,7 @@ impl MiaoSpeedSslContextFactory<'_> {
         if self.tls_config.tls { "wss" } else { "ws" }
     }
 
-    /// 对应 `create_ssl_param`。
+    /// Resolves TLS parameters for an endpoint.
     pub fn create_ssl_param(&self) -> Result<SslParam> {
         let cfg = self.tls_config;
         cfg.validate()?;
@@ -455,8 +436,6 @@ fn load_root_store(spec: &SslContextSpec) -> Result<RootCertStore> {
     } else {
         RootCertStore::empty()
     };
-    // 内置开发 CA 总是加载（对应 create_miaospeed_ssl_context 的
-    // load_verify_locations(cadata=KOIPY_CA_DATA)）。
     add_pem_certs(&mut store, &mut std::io::BufReader::new(KOIPY_CA_DATA.as_bytes()))?;
     for ca_file in &spec.ca_files {
         let file = std::fs::File::open(ca_file).map_err(|e| Error::Io {
@@ -504,7 +483,7 @@ fn signature_schemes() -> Vec<SignatureScheme> {
         .supported_schemes()
 }
 
-/// 完全不校验证书，对应 `verify_mode = CERT_NONE`。
+/// Certificate verifier for connections with verification disabled.
 #[derive(Debug)]
 struct NoVerifyVerifier;
 
@@ -543,7 +522,7 @@ impl ServerCertVerifier for NoVerifyVerifier {
     }
 }
 
-/// 校验证书链但不校验主机名，对应 `check_hostname = False` 且仍验证证书。
+/// Certificate verifier for connections without hostname checks.
 #[derive(Debug)]
 struct NoHostnameVerifier {
     roots: Arc<RootCertStore>,
@@ -603,7 +582,7 @@ fn flat_verify_algorithms(
     algs.all.to_vec()
 }
 
-/// 从 `SslContextSpec` 构建 rustls 客户端配置（对应 Python 的 SSLContext）。
+/// Builds the TLS client configuration for a backend.
 pub fn build_client_config(spec: &SslContextSpec) -> Result<ClientConfig> {
     let roots = load_root_store(spec)?;
     let builder = ClientConfig::builder();
@@ -622,12 +601,11 @@ pub fn build_client_config(spec: &SslContextSpec) -> Result<ClientConfig> {
         builder.dangerous().with_custom_certificate_verifier(verifier)
     };
 
-    // mTLS：Python 的 load_cert_chain 在任何 verify 模式下都生效。
     let certs = load_client_identity(spec)?;
     if certs.is_empty() {
         return Ok(want_client.with_no_client_auth());
     }
-    // 原版允许只给 certfile（私钥内嵌在证书文件里）；rustls 需要显式 key。
+    // Read the private key from the certificate file when no key path is set.
     let key = load_client_key(spec)?
         .ok_or_else(|| Error::Transport("mtls requires a separate clientKeyFile for rustls".to_string()))?;
     want_client
@@ -639,7 +617,7 @@ pub fn build_client_config(spec: &SslContextSpec) -> Result<ClientConfig> {
 // Transport
 // ---------------------------------------------------------------------------
 
-/// 对应 `MiaoSpeedWSTransport`。
+/// Direct WebSocket transport for Miaospeed requests.
 #[derive(Debug, Clone)]
 pub struct MiaoSpeedWsTransport {
     pub endpoint: MiaoSpeedEndpoint,
@@ -683,7 +661,7 @@ impl MiaoSpeedWsTransport {
     }
 }
 
-/// 对应 `MiaoSpeedReverseTransport`：任务由后端拨入的连接承载。
+/// Transport backed by a pooled reverse connection.
 #[derive(Debug, Clone)]
 pub struct MiaoSpeedReverseTransport {
     pub slave_id: String,
@@ -730,7 +708,7 @@ impl MiaoSpeedReverseTransport {
     }
 }
 
-/// 对应 `MiaoSpeedTransport` Protocol 的两种实现。
+/// Connection interface shared by direct and reverse transports.
 #[derive(Debug, Clone)]
 pub enum MiaoSpeedTransport {
     Ws(Box<MiaoSpeedWsTransport>),
@@ -784,10 +762,7 @@ impl MiaoSpeedTransport {
         }
     }
 
-    /// 对应 `connect`：拨出连接（反向传输走反向池借一条后端拨入的连接）。
-    ///
-    /// 返回 [`TaskSocket`]：反向连接由池管理（借/还），不能像拨出连接那样直接
-    /// 关掉，所以两种形态要一起封装。
+    /// Opens a connection to the configured endpoint.
     pub async fn open(&self, headers: &[(String, String)]) -> Result<TaskSocket> {
         match self {
             MiaoSpeedTransport::Ws(t) => {
@@ -818,14 +793,9 @@ impl MiaoSpeedTransport {
 pub enum SocketFrame {
     Text(String),
     Binary,
-    /// 连接关闭（对端关闭 / 传输层报错）。
-    ///
-    /// 原版 `_receive_result` 收到 CLOSED/ERROR 帧时抛 `BackendConnectionError(ws_conn_err6)`。
+    /// Indicates that the connection has closed.
     Closed,
-    /// 读窗口内一帧都没等到（空闲保护超时）。
-    ///
-    /// 原版是 `asyncio.TimeoutError` → `ws_conn_err4 + port`，与「断开」是两条不同文案，
-    /// 所以这里必须和 [`SocketFrame::Closed`] 分开，不能合并。
+    /// Indicates that the operation exceeded its deadline.
     Timeout,
     /// 用户点了中止。
     Cancelled,
@@ -903,9 +873,7 @@ impl TaskSocket {
             }
             TaskSocket::Reverse(lease) => {
                 let session = lease.session();
-                // `Session::receive(Some(_))` 把「超时」和「通道关闭」都压成 None，
-                // 这里要区分两者（对应原版 TimeoutError 与 CLOSED 帧两条错误文案），
-                // 所以自己套一层 timeout。
+                // Apply the timeout separately to distinguish a deadline from a closed channel.
                 let next = async {
                     match session.receive(None).await {
                         Some(crate::miaospeed::reverse_pool::SessionFrame::Text(text)) => SocketFrame::Text(text),
@@ -957,10 +925,7 @@ impl TaskSocket {
     }
 }
 
-/// 拨出连接的收尾：显式发 1001 GOING_AWAY。
-///
-/// 直接 `close()` 发的是**不带状态码**的关闭帧，Go 后端（gorilla/websocket）
-/// 会记成 `close 1005 (no status)`；原版这里是 1001 + 原因文本。
+/// Closes an outgoing connection.
 async fn close_dialed(mut ws: WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>) {
     use futures_util::SinkExt;
     let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame {
@@ -976,7 +941,7 @@ async fn close_dialed(mut ws: WebSocketStream<tokio_tungstenite::MaybeTlsStream<
     }
 }
 
-/// 对应 `create_miaospeed_transport`：唯一决定「拨出」还是「反向」的地方。
+/// Chooses the transport for the configured backend.
 pub fn create_miaospeed_transport(slave: &MiaoSpeedSlave) -> Result<MiaoSpeedTransport> {
     if slave.is_reverse() {
         Ok(MiaoSpeedTransport::Reverse(Box::new(
@@ -1132,8 +1097,7 @@ async fn dial_ws(
         // 建立 HTTP CONNECT 隧道
         let _tcp_stream = http_connect_tunnel(&proxy_addr, target_host, target_port, auth).await?;
 
-        // 注：隧道已建立但后续 tungstenite 使用 URL 直接连接，隧道对应的流在此处被丢弃
-        // TODO: 改进为直接使用建立的 TCP 流做 WebSocket 握手（目前通过 URL 重新连接）
+        // The WebSocket handshake opens a separate connection instead of reusing the tunnel.
         let mut request = url
             .into_client_request()
             .map_err(|e| Error::Transport(format!("invalid ws request: {e}")))?;

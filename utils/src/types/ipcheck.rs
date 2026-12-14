@@ -1,12 +1,8 @@
-//! 网络测量类型，对应 Python `utils/types/ipcheck.py`。
-//!
-//! 范围说明：本模块只移植 SUB-01 需要的 `NetworkStatus` 与 `NetworkMetrics`。
-//! `IPCheckReport` / `RiskLevel` / `BasicInfo` 等属于 IP 检测报告功能，
-//! 在矩阵中尚无对应条目，留待后续切片。
+//! Defines backend health measurements and network status.
 
 use serde::{Deserialize, Serialize};
 
-/// 对应 `NetworkStatus`（原版是类常量，不是 enum）。
+/// Reachability classification for a network endpoint.
 #[derive(Debug)]
 pub struct NetworkStatus;
 
@@ -16,15 +12,11 @@ impl NetworkStatus {
     pub const ALIVE3: &'static str = "🟧";
     pub const SLOW: &'static str = "🧊";
     pub const DEAD: &'static str = "❌";
-    /// 原版拼写就是 `INVAILD`。
+    /// Indicates an invalid measurement.
     pub const INVAILD: &'static str = "🔴";
 }
 
-/// 对应 `NetworkMetrics`。
-///
-/// 原版字段是动态类型：`mark_unsupported` 会把文案塞进数值字段。
-/// Rust 侧用独立的 `unsupported` 字段记录该文案（偏离点，报告已说明），
-/// 展示层渲染时优先取它。
+/// Measurements collected for one endpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkMetrics {
@@ -53,7 +45,7 @@ impl Default for NetworkMetrics {
 }
 
 impl NetworkMetrics {
-    /// 对应 `NetworkMetrics.na()`。
+    /// Creates a placeholder for unavailable measurements.
     pub fn na() -> Self {
         Self {
             id: String::new(),
@@ -75,22 +67,19 @@ impl NetworkMetrics {
         }
     }
 
-    /// 对应 `mark_unsupported`：记录「不支持」文案（原版直接改写字段值）。
+    /// Marks the measurement as unsupported.
     pub fn mark_unsupported(&mut self, text: &str) -> &mut Self {
         self.unsupported = Some(text.to_string());
         self
     }
 
-    /// 对应 `__bool__`：`bool(timestamp) and bool(name)`。
+    /// Checks that both timestamp and name are present.
     pub fn is_present(&self) -> bool {
         !self.timestamp.is_empty() && !self.name.is_empty()
     }
 }
 
-/// 对应 `NetworkMetricResult`：一次后端体检的结果集合。
-///
-/// 原版是 `DictCFG`，`slaves` 存的是 `Slave` 对象；Rust 侧保存解析后的 JSON 形态，
-/// 渲染层需要名称时从 `metrics[].name` 取（等价信息）。
+/// Collection of endpoint health measurements.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkMetricResult {
@@ -99,13 +88,13 @@ pub struct NetworkMetricResult {
 }
 
 impl NetworkMetricResult {
-    /// 对应 `__bool__`：metrics 与 slaves 都非空。
+    /// Checks whether the report contains usable data.
     #[must_use]
     pub fn is_truthy(&self) -> bool {
         !self.metrics.is_empty() && !self.slaves.is_empty()
     }
 
-    /// 对应 `DictCFG.to_json()`：紧凑 JSON + `ensure_ascii`（非 ASCII 转 \uXXXX）。
+    /// Serializes network metrics as JSON.
     #[must_use]
     pub fn to_json(&self) -> String {
         match serde_yaml::to_value(self) {

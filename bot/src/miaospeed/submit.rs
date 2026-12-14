@@ -1,10 +1,4 @@
-//! 任务提交流水线（对应 Python `bot/impl/query/submit.py` 的 `TaskSubmissionService`）。
-//!
-//! 只移植与 Telegram 无关的准备阶段：订阅缓存复用 → **节点过滤** → 节点数上限校验
-//! → DNS/Hosts 落地 → 任务名兜底。对应原版 `prepare` / `prepare_for_execution`。
-//!
-//! 这补上了 GAP-012 里「节点过滤没接线」那一环：原版在清洗阶段调用
-//! `clashcleaner.node_filter(include, exclude)`，Rust 之前完全没接。
+//! Prepares selected nodes and runtime settings for submission.
 
 use serde_json::{Map, Value};
 
@@ -14,7 +8,7 @@ use koipy_core::localization::LanguagePack;
 
 use crate::miaospeed::task_types::TaskRequest;
 
-/// 对应 `TaskSubmissionService`。
+/// Applies node filters, DNS settings, and task names.
 pub struct TaskSubmissionService<'a> {
     config: &'a KoiConfig,
     language: &'a LanguagePack,
@@ -35,14 +29,14 @@ impl<'a> TaskSubmissionService<'a> {
         self.language.get_or(key, fallback).to_string()
     }
 
-    /// 对应 `prepare`：节点过滤 + DNS + 任务名。
+    /// Prepares nodes and task settings for submission.
     pub fn prepare(&self, request: &mut TaskRequest, cleaner: &mut ClashCleaner, is_invite: bool) {
         self.apply_nodes(request, cleaner);
         self.apply_dns(request, cleaner, is_invite);
         self.set_task_name(request);
     }
 
-    /// 对应 `prepare_for_execution`：准备后返回面向用户的校验错误（`None` 表示可执行）。
+    /// Finalizes the request before execution.
     pub fn prepare_for_execution(
         &self,
         request: &mut TaskRequest,
@@ -59,9 +53,8 @@ impl<'a> TaskSubmissionService<'a> {
         None
     }
 
-    /// 对应 `_apply_nodes`：`node_filter` 就地过滤 + 节点数上限校验。
+    /// Filters the nodes included in the task.
     pub fn apply_nodes(&self, request: &mut TaskRequest, cleaner: &mut ClashCleaner) {
-        // 正则非法时原版返回节点名列表且不改状态；Rust 侧同样只记日志。
         let _ = cleaner.node_filter(&request.runtime.includeFilter, &request.runtime.excludeFilter, false);
         let nodes = cleaner.get_proxies();
         request.proxies = nodes.iter().filter_map(|p| serde_json::to_value(p).ok()).collect();
@@ -80,7 +73,7 @@ impl<'a> TaskSubmissionService<'a> {
         }
     }
 
-    /// 对应 `_apply_dns`。
+    /// Applies DNS settings to the request.
     pub fn apply_dns(&self, request: &mut TaskRequest, cleaner: &ClashCleaner, is_invite: bool) {
         // `clashcleaner.dns/hosts` 是 serde_yaml::Value，任务层存 serde_json::Value。
         let dns = cleaner.dns();
@@ -103,7 +96,7 @@ impl<'a> TaskSubmissionService<'a> {
         }
     }
 
-    /// 对应 `_set_task_name`：名字为空时按测项类型兜底。
+    /// Assigns the task's display name.
     pub fn set_task_name(&self, request: &mut TaskRequest) {
         if !request.task.name.is_empty() {
             return;
@@ -117,7 +110,7 @@ impl<'a> TaskSubmissionService<'a> {
         };
     }
 
-    /// 对应 `slavereq.task.creator in self.config.user`。
+    /// Checks whether the creator is a configured user.
     fn is_configured_user(&self, actor: Option<i64>) -> bool {
         let Some(actor) = actor else {
             return false;
@@ -167,7 +160,7 @@ mod tests {
         assert!(request.error.is_none());
     }
 
-    /// include 过滤只保留命中项（GAP-012 的核心行为）。
+    /// Checks that only nodes matching the include pattern remain.
     #[test]
     fn include_filter_keeps_matching_nodes() {
         let config = KoiConfig::default();

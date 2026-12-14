@@ -1,9 +1,4 @@
-//! 翻页框架与按钮矩阵构建（对应 Python `selector.py` 的 `page_frame` /
-//! `_build_content_keyboard` / `_build_callback_data`）与 `ConfigButtonLabel`。
-//!
-//! 全部为纯函数，输出已通过 Python oracle 差分
-//! （`tests/fixtures/callback_baseline.json`）。原版的非显而易见行为
-//! （64 字节溢出丢按钮但保留空行、页码双向钳制、`blank` 占位按钮等）如实复刻。
+//! Builds Telegram keyboard layouts and callback payloads.
 
 use koipy_core::localization::loc_button;
 
@@ -20,7 +15,7 @@ pub const BLANK_BTN: &str = "        ";
 pub struct InlineButton {
     pub text: String,
     pub callback_data: String,
-    /// URL 按钮（对应原版 `IKB(text, url=...)`）；有值时忽略 `callback_data`。
+    /// Creates a button that opens a URL.
     pub url: Option<String>,
 }
 
@@ -55,12 +50,7 @@ impl InlineButton {
     }
 }
 
-/// 构建单个 callback_data：支持 API 格式（`koipy:` URI）与传统拼接格式。
-///
-/// 原版行为的两个关键点：
-/// - Api 带 query 时，`parse_qs` **不保留空白值**，所以 `/api/rule?name=` 落到
-///   传统拼接（`/api/rule?name=foo`，无 scheme）；
-/// - 以 `/` 结尾的路径型 Api 才走 `build_from_api`（产出带 scheme 的 URI）。
+/// Encodes button data as a callback URI or a concatenated action.
 pub fn build_callback_data(contentprefix: &str, split: &str, call_ct: &str) -> String {
     if contentprefix.starts_with('/') {
         let (_path, query) = split_path_query(contentprefix);
@@ -74,7 +64,7 @@ pub fn build_callback_data(contentprefix: &str, split: &str, call_ct: &str) -> S
     format!("{contentprefix}{split}{call_ct}")
 }
 
-/// 构建内容按钮矩阵；超过 64 字节的 callback 直接丢弃该按钮（原版行为）。
+/// Arranges selectable items into a keyboard.
 pub fn build_content_keyboard(
     content: &[String],
     contentprefix: &str,
@@ -98,7 +88,6 @@ pub fn build_content_keyboard(
             Some(cc) => cc.get(start_idx + i).map(String::as_str).unwrap_or(c.as_str()),
         };
         let call_d = build_callback_data(contentprefix, split, call_ct);
-        // 原版用 Python len()（字符数）而非字节数——如实复刻。
         if call_d.chars().count() > CALLBACK_DATA_MAX_LENGTH {
             tracing::error!("按钮的回调数据过长，超过了：{call_ct}");
             continue;
@@ -122,7 +111,7 @@ pub struct PageLang {
 }
 
 impl PageLang {
-    /// 从语言包加载（缺键时用空串，等价原版 dataclass 字段默认值）。
+    /// Loads button labels from the language pack.
     pub fn from_pack(pack: &koipy_core::localization::LanguagePack) -> Self {
         let get = |key: &str| pack.get(key).unwrap_or("").to_string();
         Self {
@@ -219,15 +208,12 @@ pub fn page_frame(
     content_keyboard
 }
 
-/// 把 YAML 列表/字典条目渲染成可区分的按钮标签
-/// （对应 Python `ConfigButtonLabel`）。
-///
-/// Telegram 对按钮文本同样有 64 个 UTF-16 单位的限制，与 callback_data 相同。
+/// Label used to display a configuration entry.
 #[derive(Debug)]
 pub struct ConfigButtonLabel;
 
 impl ConfigButtonLabel {
-    /// Telegram 上限（UTF-16 单位，与 Python len() 对 BMP 内字符一致）。
+    /// Telegram length limit in UTF-16 code units.
     pub const MAX_LENGTH: usize = 64;
     /// 主标签短于此长度时追加限定符。
     pub const SHORT_PRIMARY: usize = 12;
@@ -306,8 +292,7 @@ impl ConfigButtonLabel {
         if len <= Self::MAX_LENGTH {
             return text.to_string();
         }
-        // 首尾都保留：尾部通常是唯一的标识（如 id）。
-        // Python 侧按字符数计算：head = (64-1)//2 = 31，tail = 64-1-31 = 32。
+        // Keep both ends of long labels because the suffix often contains the identifier.
         let head = (Self::MAX_LENGTH - 1) / 2;
         let tail = Self::MAX_LENGTH - 1 - head;
         let head_text: String = text.chars().take(head).collect();
@@ -340,7 +325,6 @@ mod tests {
 
     #[test]
     fn overflow_button_dropped_but_empty_row_kept() {
-        // 与 oracle 的 pf_overflow 用例同型：长条目被丢弃，空行保留。
         let board = page_frame(
             &lang(),
             "/api/script/page/",

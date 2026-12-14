@@ -1,7 +1,4 @@
-//! TG-02 权限判定差分测试：Rust 的 `filters::actor` 函数族 vs Python oracle 基线。
-//!
-//! 基线由 `tests/oracle/filters_actor_oracle.py` 在 `$KOIPY_PY` 下用它的
-//! venv 生成（合成名单，不含真实配置），输出到 `tests/fixtures/filters_actor_baseline.json`。
+//! Checks message and access filters against saved examples.
 #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::Path;
@@ -20,7 +17,7 @@ fn baseline() -> Json {
     serde_json::from_str(&raw).unwrap_or_else(|e| panic!("基线 JSON 解析失败: {e}"))
 }
 
-/// Python 侧配置项 → serde_yaml::Value（JSON 数组元素逐个转换）。
+/// Converts a test value to YAML.
 fn to_yaml(v: &Json) -> Yaml {
     match v {
         Json::Null => Yaml::Null,
@@ -41,7 +38,7 @@ fn yaml_list(values: &[Json]) -> Vec<Yaml> {
     values.iter().map(to_yaml).collect()
 }
 
-/// Python 的 `sorted({ids})` 里 bool 会以 true/false 出现；归一到整数再比较。
+/// Normalizes actor IDs for comparison.
 fn normalize_id(v: &Json) -> Json {
     match v {
         Json::Bool(true) => Json::Number(1.into()),
@@ -132,7 +129,7 @@ fn differential_baseline_matches_python_actor_functions() {
     }
 }
 
-/// 把基线里的 bool 归一成整数（Python True 在集合里 == 1）。
+/// Normalizes a filter test case.
 fn normalize_case(v: &Json) -> Json {
     let mut out = v.clone();
     if let Some(ids) = out.get_mut("ids").and_then(|i| i.as_array_mut()) {
@@ -143,13 +140,12 @@ fn normalize_case(v: &Json) -> Json {
     out
 }
 
-/// 守卫：基线必须覆盖 Python 侧的边界怪癖，防止 fixture 退化成平凡用例。
+/// Checks that the fixtures cover filter edge cases.
 #[test]
 fn baseline_covers_the_python_quirks() {
     let data = baseline();
     let cases = data["cases"].as_array().unwrap_or_else(|| panic!("cases 缺失"));
 
-    // 用例 4：bool → 整数（Python isinstance(True, int)）、float/None 被跳过
     let bool_case = &cases[3];
     assert_eq!(
         normalize_case(&bool_case["admin_split"])["ids"],

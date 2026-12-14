@@ -1,17 +1,11 @@
-//! 订阅解析用到的底层工具。
-//!
-//! 这里的每个函数都刻意对齐 Python 的行为，因为差异会直接反映到解析结果上：
-//! - `urlsplit` 语义（Python 的 `urlsplit` 比 `url::Url` 宽松，且**不会**去掉默认端口）
-//! - `base64.b64decode(validate=False)`（忽略非字母表字符）
-//! - `parse_qsl` 的 `+` → 空格、百分号解码
-//! - `unquote` 的 UTF-8 lossy 解码
+//! Decodes proxy links and normalizes subscription fields.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use percent_encoding::percent_decode_str;
 use serde_yaml::{Mapping, Value};
 
-/// 一个代理节点。用 `Mapping` 是为了保留字段插入顺序（原版是 dict）。
+/// Fields describing a proxy node.
 pub type Proxy = Mapping;
 
 pub fn get<'a>(proxy: &'a Proxy, key: &str) -> Option<&'a Value> {
@@ -32,22 +26,22 @@ pub fn set_if_some<V: Into<Value>>(proxy: &mut Proxy, key: &str, value: Option<V
     }
 }
 
-/// 对应 Python 的 `unquote`。
+/// Decodes percent escapes in a URL component.
 pub fn unquote(value: &str) -> String {
     percent_decode_str(value).decode_utf8_lossy().to_string()
 }
 
-/// 对应 Python 的 `unquote_plus`（`parse_qsl` 内部使用）。
+/// Decodes percent escapes and converts plus signs to spaces.
 pub fn unquote_plus(value: &str) -> String {
     unquote(&value.replace('+', " "))
 }
 
-/// 对应 `_bool`。
+/// Parses a boolean option from text.
 pub fn to_bool(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
-/// 对应 `_bool`，但入参可能是任意 `Value`。
+/// Interprets a proxy field as a boolean.
 pub fn value_to_bool(value: &Value) -> bool {
     match value {
         Value::Bool(b) => *b,
@@ -57,7 +51,7 @@ pub fn value_to_bool(value: &Value) -> bool {
     }
 }
 
-/// 对应 `_int_or_none`。
+/// Parses an integer or returns `None` for invalid input.
 pub fn int_or_none(value: &Value) -> Option<i64> {
     match value {
         Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
@@ -71,8 +65,7 @@ pub fn str_int_or_none(value: &str) -> Option<i64> {
     value.trim().parse::<i64>().ok()
 }
 
-/// 对应 `_b64decode_bytes`：先去换行、URL-safe 字母表转标准字母表、补 `=`，
-/// 再按 `validate=False` 丢弃非字母表字符。
+/// Decodes base64 data into bytes.
 pub fn b64decode_bytes(value: &str) -> Option<Vec<u8>> {
     let cleaned: String = value
         .trim()
@@ -94,7 +87,7 @@ pub fn b64decode_bytes(value: &str) -> Option<Vec<u8>> {
     STANDARD.decode(filtered.as_bytes()).ok()
 }
 
-/// 对应 `_b64decode_text`：解码失败返回空串。
+/// Decodes base64 data into text.
 pub fn b64decode_text(value: &str) -> String {
     match b64decode_bytes(value) {
         Some(bytes) => String::from_utf8_lossy(&bytes).to_string(),
@@ -102,12 +95,12 @@ pub fn b64decode_text(value: &str) -> String {
     }
 }
 
-/// 对应 `_b64decode_component`：先 `unquote` 再解码再 `strip`。
+/// Decodes a base64 component of a proxy link.
 pub fn b64decode_component(value: &str) -> String {
     b64decode_text(&unquote(value)).trim().to_string()
 }
 
-/// 对应 `_parse_query`（`parse_qsl(keep_blank_values=True)` 后转 dict，后者覆盖前者）。
+/// Extracts parameters from a URL query.
 pub fn parse_query(query: &str) -> Mapping {
     let mut out = Mapping::new();
     if query.is_empty() {
@@ -139,9 +132,7 @@ pub struct UrlSplit {
     pub fragment: String,
 }
 
-/// 对应 Python 的 `urlsplit`。
-///
-/// 与 `url::Url` 的关键差异：**不去掉默认端口**、不做规范化。
+/// Splits a URL into its components.
 pub fn urlsplit(raw: &str) -> UrlSplit {
     let mut rest = raw;
     let mut scheme = String::new();
@@ -192,16 +183,13 @@ pub fn urlsplit(raw: &str) -> UrlSplit {
     }
 }
 
-/// 对应 `_split_host_port`。
+/// Separates a host and port.
 pub fn split_host_port(host_port: &str, default_port: Option<u16>) -> (String, Option<u16>) {
     let (_, _, hostname, port) = split_netloc(host_port);
     (hostname, port.or(default_port))
 }
 
-/// 拆 netloc 为 `(username, password, hostname, port)`。
-///
-/// `hostname` 会转小写（对应 Python `urlsplit(...).hostname`）；
-/// `port` 非法时返回 `None`（对应 Python 访问 `.port` 抛 `ValueError` 后被吞掉）。
+/// Splits the authority component of a proxy link.
 fn split_netloc(netloc: &str) -> (Option<String>, Option<String>, String, Option<u16>) {
     let (userinfo, host_port) = match netloc.rfind('@') {
         Some(idx) => (Some(&netloc[..idx]), &netloc[idx + 1..]),
@@ -250,7 +238,7 @@ fn parse_port(text: &str) -> Option<u16> {
     text.parse::<u16>().ok()
 }
 
-/// 对应 `_split_fragment`：按**第一个** `#` 切分，片段做 `unquote`。
+/// Separates the URL fragment from the link.
 pub fn split_fragment(raw: &str) -> (String, String) {
     match raw.find('#') {
         Some(idx) => (raw[..idx].to_string(), unquote(&raw[idx + 1..])),
@@ -258,7 +246,7 @@ pub fn split_fragment(raw: &str) -> (String, String) {
     }
 }
 
-/// 对应 `_split_userinfo_hostport`：按**最后一个** `@` 切分。
+/// Separates user information from the host and port.
 pub fn split_userinfo_hostport(value: &str) -> (String, String) {
     match value.rfind('@') {
         Some(idx) => (value[..idx].to_string(), value[idx + 1..].to_string()),
@@ -266,7 +254,7 @@ pub fn split_userinfo_hostport(value: &str) -> (String, String) {
     }
 }
 
-/// 对应 `_default_name`。
+/// Generates a fallback name for an unnamed proxy.
 pub fn default_name(ptype: &str, server: &str, port: Option<u16>) -> String {
     match port {
         Some(port) => format!("{ptype} {server}:{port}"),
@@ -274,7 +262,7 @@ pub fn default_name(ptype: &str, server: &str, port: Option<u16>) -> String {
     }
 }
 
-/// 对应 `_name`。
+/// Resolves the display name of a proxy.
 pub fn name(fragment: &str, ptype: &str, server: &str, port: Option<u16>) -> String {
     if fragment.is_empty() {
         default_name(ptype, server, port)
@@ -283,7 +271,7 @@ pub fn name(fragment: &str, ptype: &str, server: &str, port: Option<u16>) -> Str
     }
 }
 
-/// 对应 `_normalize_proxy`：递归丢弃空值、`type` 转小写、`port` 转整数。
+/// Normalizes parsed fields for a proxy node.
 pub fn normalize_proxy(proxy: &Proxy) -> Proxy {
     let mut normalized = Mapping::new();
     for (key, value) in proxy {
@@ -366,7 +354,6 @@ mod tests {
 
     #[test]
     fn base64_ignores_non_alphabet_characters() {
-        // Python 的 validate=False 会丢弃非字母表字符
         let decoded = b64decode_text("aGVs bG8=").to_string();
         assert_eq!(decoded, "hello");
     }

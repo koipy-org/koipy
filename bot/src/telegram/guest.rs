@@ -1,29 +1,4 @@
-//! guest（内联）模式的 Telegram 接线，对应 Python `test.py::GuestTestController` +
-//! `selector.py::GuestInlineSelector` 的 I/O 部分。
-//!
-//! 数据流：
-//! 1. 收到 `updateBotGuestChatQuery`（grammers 把它归到 `Update::Raw`）→
-//!    解析指令、构造请求、算出首屏视图；
-//! 2. 用 `messages.SetBotGuestChatResult` 回一条 article（文本 + 内联键盘），
-//!    拿回 `InputBotInlineMessageID` —— 后续进度/结果都编辑这条内联消息；
-//! 3. 把「内联消息 id → 会话状态 + 请求」记进进程级表，供按钮回调使用；
-//! 4. 若请求已完备（有后端 / 排序 / 测项）直接执行；否则等按钮把状态推到 ready。
-//!
-//! 执行期（`spawn_execution`）对齐原版：
-//! - 进度：[`InlineProgressSink`] 编辑内联消息（原版 `InlineProgressSink`），
-//!   经 `execute_with_sink` 进单/多后端观察者（原版 `responder=context.progress_sink`）；
-//! - 结果：`?output=image` 时渲染结果图并 `editInlineBotMessage` 带 media 发布
-//!   （原版 `GuestResultPublisher.publish_photo`），非 image 或渲染失败退化
-//!   紧凑文本（原版 `_compact_text`）；
-//! - 回复文档订阅：请求构造期取回复消息的 text/document（原版
-//!   `_invocation_from_message`），执行期 `tg://` 走 `download_subdoc` 等价实现。
-//!
-//! 与原版的差异：
-//! - 原版把 guest 会话也塞进 `TaskSessionRepo`（`inline_key`）；Rust 的仓库按
-//!   `dyn TaskSession` 擦除类型，取不回 guest 专用状态，这里改用独立的进程级表
-//!   （`GUEST_SESSIONS`），语义等价；
-//! - 原版回复文档用 pyrogram 的 `file_id` 串；Rust 直接用 TL `Document.id`，
-//!   同样只在 `tg://<id>` 里当 opaque 键用。
+//! Manages guest tasks submitted through Telegram inline queries.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -57,7 +32,7 @@ pub struct InlineId {
 }
 
 impl InlineId {
-    /// 会话表的键（原版 `TASK_SESSION_REPO.inline_key(inline_message_id)`）。
+    /// Identifies a guest session by inline message ID.
     pub fn key(&self) -> String {
         match self.owner_id {
             Some(owner_id) => format!("inline64:{}:{}:{}:{}", self.dc_id, owner_id, self.id, self.access_hash),
@@ -108,10 +83,7 @@ pub struct GuestTask {
     pub request: TaskRequest,
     /// 是否已经在跑（防止重复执行）。
     pub started: bool,
-    /// 用户消息引用回复的消息（执行期下载回复文档订阅用）。
-    /// 原版直接从 `context.source_message.reply_to_message` 现取；grammers
-    /// 的 guest 更新自带 `reference_messages`，必须在构造期留存，执行期
-    /// 再发 `getMessages` 在 guest 会话里取不到。
+    /// Message referenced by the guest's reply.
     pub reply_message: Option<tl::types::Message>,
 }
 
@@ -123,7 +95,7 @@ fn guest_table() -> std::sync::MutexGuard<'static, HashMap<String, Arc<Mutex<Gue
     GUEST_SESSIONS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// 会话上限（原版仓库同样是有限容量）。
+/// Maximum number of guest sessions.
 const GUEST_SESSION_LIMIT: usize = 256;
 
 fn store_session(task: GuestTask) -> Arc<Mutex<GuestTask>> {
@@ -177,21 +149,13 @@ fn context_from_tl_message(message: &tl::enums::Message) -> Option<MessageContex
     })
 }
 
-/// 按全局 `app.parse_mode` 解析一段文本，返回 `(纯文本, entities)`。
-///
-/// 对应原版 pyrogram 在 `edit_inline_text` / `answer_guest_query` 内部
-/// 对 `str(text)` 自动套用 `client.parse_mode` 的行为。
-///
-/// **guest 路径必须显式解析**：`EditInlineBotMessage.entities` /
-/// `InputBotInlineMessageText.entities` 都是可选字段，不像 `send_message`
-/// 那样有库层帮忙解析。漏掉的话内联消息里的 markdown 全变成裸字符 ——
-/// 进度条 `` [`====`] `` 就不会渲染成等宽，这正是之前 guest 的 parse_mode 瑕疵。
+/// Parses a guest command for inline execution.
 fn parse_for_inline(state: &AppState, text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
     let mode = crate::telegram::resolve_parse_mode(&state.config());
     crate::telegram::parse_plain(text, mode)
 }
 
-/// 把文本 + 按钮编辑进内联消息（对应原版 `edit_inline_text`）。
+/// Edits a guest's inline message.
 async fn edit_inline(
     client: &Client,
     state: &AppState,
@@ -251,8 +215,7 @@ async fn answer_guest_query(
     InlineId::from_tl(&answered).ok_or_else(|| "guest 应答返回了不支持的消息 id 类型".to_string())
 }
 
-/// guest 查询的输入（与 grammers 版本解耦，便于同时接 `Update::GuestChatQuery`
-/// 与旧版 `Update::Raw` 的兜底分支）。
+/// Input used to process a guest query.
 #[derive(Debug)]
 pub struct GuestQueryInput {
     pub query_id: i64,
@@ -262,8 +225,6 @@ pub struct GuestQueryInput {
 
 /// 处理一条 guest 查询（由更新循环调用）。
 pub async fn handle_guest_query(client: Client, state: Arc<AppState>, input: GuestQueryInput) {
-    // `qts` 与原版（pyrogram）保持一致：不主动 `messages.receivedQueue`，
-    // 由客户端库的 update 状态机自行维护。
     let Some(ctx) = context_from_tl_message(&input.message) else {
         tracing::warn!("guest 更新里没有可解析的消息");
         return;
@@ -272,10 +233,6 @@ pub async fn handle_guest_query(client: Client, state: Arc<AppState>, input: Gue
     let lang = state.language();
     let controller = GuestTestController::new(&config, &lang);
 
-    // 原版 `_invocation_from_message`：把回复消息的 text / document 一并交给
-    // parse_invocation —— guest 引用回复即可指定订阅（文本 URL 或文档）。
-    // grammers 0.12 把被回复消息放进 `reference_messages`，先在这里找；
-    // 找不到再走一次 getMessages（老版本/服务端未附带引用消息时的兜底）。
     let reply_message = match ctx.reply_to_message_id {
         Some(reply_id) => {
             let from_refs = input.reference_messages.iter().find_map(|raw| match raw {
@@ -305,7 +262,6 @@ pub async fn handle_guest_query(client: Client, state: Arc<AppState>, input: Gue
         reply_text.as_deref(),
         document,
     ) else {
-        // 不是可识别的任务指令：静默忽略（原版 `handle` 返回 False）。
         return;
     };
 
@@ -318,7 +274,6 @@ pub async fn handle_guest_query(client: Client, state: Arc<AppState>, input: Gue
         }
     };
 
-    // 原版：guest 不支持实时渲染，请求了就回 `realtime_guest`。
     if crate::command::impls::guest::realtime_requested(&invocation.options, &request) {
         let text = lang.get_or("realtime_guest", "❌内联模式不支持实时渲染").to_string();
         let _ = answer_guest_query(&client, &state, input.query_id, &text, None, "koipy").await;
@@ -384,7 +339,6 @@ pub async fn handle_guest_button(
         return Ok(());
     };
     let Some(handle) = lookup_session(inline_id) else {
-        // 会话过期：弹 alert（原版 `query_not_found`）。
         let _ = query
             .answer()
             .alert(state.language().get_or("query_not_found", "❌按钮资源已回收~"))
@@ -494,8 +448,6 @@ async fn spawn_execution(client: Client, state: Arc<AppState>, handle: Arc<Mutex
     tokio::spawn(async move {
         let _session = ActiveGuestSession(inline_id);
         let _active = crate::ops::ActiveWork::Guest.track();
-        // 1) 解析订阅：`tg://` 回复文档订阅在本函数内下载（原版 `load_sub` 的
-        //    tg:// 分支），其余交 `load_cleaner`（对应 `req_builder.fetch_sub`）。
         let sub_result = if request.task.url.starts_with("tg://") {
             download_guest_subdoc(&client, reply_message, &lang)
                 .await
@@ -516,8 +468,6 @@ async fn spawn_execution(client: Client, state: Arc<AppState>, handle: Arc<Mutex
             let _ = edit_inline(&client, &state, inline_id, &err, None).await;
             return;
         }
-        // 3) 执行：进度经 `InlineProgressSink` 编辑内联消息
-        //    （原版 `responder=context.progress_sink`，单/多后端一致）。
         let (sink, progress_worker) = InlineProgressSink::new(client.clone(), Arc::clone(&state), inline_id);
         let invoker = request.task.creator.map(|id| id.to_string()).unwrap_or_default();
         let execution = executor
@@ -526,19 +476,17 @@ async fn spawn_execution(client: Client, state: Arc<AppState>, handle: Arc<Mutex
         progress_worker.stop().await;
         let result = match execution {
             Ok(result) => result,
-            // 原版 `f"{lang.error} {error}"`。
             Err(err) => {
                 let text = format!("{} {err}", lang.get_or("error", "❌发生错误:"));
                 let _ = edit_inline(&client, &state, inline_id, &text, None).await;
                 return;
             }
         };
-        // 4) 结果发布（原版 `GuestResultPublisher.publish`）。
         publish_guest_result(&client, &state, inline_id, &request, &result).await;
     });
 }
 
-/// 取 guest 消息引用回复的原始 TL 消息（原版 `reply_to_message` 的惰性取回）。
+/// Fetches the message referenced by a guest reply.
 async fn fetch_guest_reply_message(client: &Client, reply_id: i32) -> Option<tl::types::Message> {
     let result = match client
         .invoke(&tl::functions::messages::GetMessages {
@@ -564,8 +512,7 @@ async fn fetch_guest_reply_message(client: &Client, reply_id: i32) -> Option<tl:
     })
 }
 
-/// 从回复消息里抽 `(text, document_id)`（原版 `_invocation_from_message`
-/// 传给 `parse_invocation` 的 `reply_text` / `document`）。
+/// Extracts reply text and the attached document ID.
 fn reply_text_and_document_id(message: &tl::types::Message) -> (Option<String>, Option<i64>) {
     let text = (!message.message.is_empty()).then(|| message.message.clone());
     let document_id = match &message.media {
@@ -578,18 +525,13 @@ fn reply_text_and_document_id(message: &tl::types::Message) -> (Option<String>, 
     (text, document_id)
 }
 
-/// 回复文档订阅 → 内存文本（原版 `load_sub` 的 tg:// 分支 + `download_subdoc`）。
-///
-/// 必须使用构造期从 `reference_messages` 留存的回复消息：guest 会话里执行期
-/// 再发 `messages.getMessages` 取不到，会误报 `parse_url_err`。
-/// 校验与原版一致：回复里没有文档 → `parse_url_err`；文档超过 10MB →
-/// `file_too_large`；下载失败/空文件 → `subget_err` 前缀。
+/// Downloads a subscription document for a guest task.
 async fn download_guest_subdoc(
     client: &Client,
     reply_message: Option<tl::types::Message>,
     lang: &koipy_core::localization::LanguagePack,
 ) -> Result<String, String> {
-    /// 原版 `bot/config.py::SUB_SIZE_LIMIT`。
+    /// Maximum subscription document size.
     const SUB_SIZE_LIMIT: i64 = 10 * 1024 * 1024;
     let subget_err = || lang.get_or("subget_err", "❌获取订阅失败，出错域名:").to_string();
     let parse_url_err = || {
@@ -697,11 +639,7 @@ impl ProgressSink for InlineProgressSink {
     }
 }
 
-/// 结果发布（原版 `GuestResultPublisher.publish`）。
-///
-/// `result.data["error"]` 优先 → 错误文本；`?output=image` → 渲染结果图并
-/// 编辑内联消息的 media（photo/document 按 `image.pixelThreshold` 分派）；
-/// 非 image（video/json）或渲染/发布失败 → 紧凑文本。
+/// Updates the inline message with the task error, image, or text report.
 async fn publish_guest_result(
     client: &Client,
     state: &AppState,
@@ -755,8 +693,7 @@ async fn publish_guest_result(
     let _ = edit_inline(client, state, inline_id, &text, None).await;
 }
 
-/// 原版 `_publish_image` 的 caption 段：
-/// `ImageDeliveryPolicy.caption(int(timeUsed), int(now - createTime), trace)`。
+/// Formats the caption for a guest result image.
 fn guest_image_caption(
     config: &koipy_core::config::model::KoiConfig,
     lang: &koipy_core::localization::LanguagePack,
@@ -769,10 +706,7 @@ fn guest_image_caption(
     crate::miaospeed::publishing::image_delivery_caption(lang, elapsed, total_elapsed, trace.as_deref())
 }
 
-/// 编辑内联消息的媒体（原版 `InlineProgressSink.publish_photo`）。
-///
-/// 本层的 `inputMediaUploaded*` 已无 caption 字段，caption 走
-/// `EditInlineBotMessage.message` 参数。
+/// Replaces the media in an inline message.
 async fn edit_inline_media(
     client: &Client,
     state: &AppState,
@@ -815,7 +749,6 @@ async fn edit_inline_media(
             video: None,
         })
     };
-    // caption 同样按全局 `app.parse_mode` 解析（与原版 caption 由 pyrogram 解析一致）。
     let (plain_caption, caption_entities) = parse_for_inline(state, caption);
     client
         .invoke(&tl::functions::messages::EditInlineBotMessage {
@@ -868,7 +801,7 @@ mod tests {
         assert_ne!(id.key(), InlineId { owner_id: None, ..id }.key());
     }
 
-    /// 阶段字符串 ↔ `GuestStage`（会话表里存的是 `selecting_*`）。
+    /// Checks the selection step for each session state.
     #[test]
     fn stage_of_maps_session_state() {
         assert_eq!(stage_of("selecting_slave"), GuestStage::Slave);
@@ -885,10 +818,7 @@ mod tests {
         AppState::new(config, crate::state::builtin_language())
     }
 
-    /// guest 的内联文本必须按全局 `parse_mode` 解析（FIX-006）。
-    ///
-    /// 曾经三处 `EditInlineBotMessage` / `InputBotInlineMessageText` 写成
-    /// `entities: None`，导致进度条 `` [`====`] `` 在 guest 里退化成裸反引号。
+    /// Checks that the configured parse mode formats guest progress bars.
     #[test]
     fn parse_for_inline_emits_code_entity_for_progress_bar() {
         use grammers_client::tl::enums::MessageEntity;
@@ -902,7 +832,7 @@ mod tests {
         );
     }
 
-    /// `parseMode: DISABLED` 时保持裸文本（与原版全局 `parse_mode` 语义一致）。
+    /// Checks that disabled guest mode rejects inline commands.
     #[test]
     fn parse_for_inline_respects_disabled_mode() {
         let state = state_with_parse_mode(Some("DISABLED"));

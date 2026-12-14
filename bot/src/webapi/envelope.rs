@@ -1,11 +1,10 @@
-//! Web API 响应封装与 HTTP 头（对应 `config_api.py` 的 `_ok`/`_err`/
-//! `_apply_cors`/`_apply_security_headers`/`_resolve_bind_address`/`_schema_of`）。
+//! Builds API responses and applies HTTP header policies.
 
 use serde_json::{Value, json};
 
 use koipy_core::config::model::WebApiCfg;
 
-/// 成功响应（原版 `_ok`）：`{"success": true, "data": ...}`（data 为 null 时省略）。
+/// Wraps a successful response with its payload.
 #[must_use]
 pub fn ok_response(data: Value) -> Value {
     let mut payload = json!({ "success": true });
@@ -15,13 +14,13 @@ pub fn ok_response(data: Value) -> Value {
     payload
 }
 
-/// 成功响应但显式无 data（原版 `_ok()` 无参调用）。
+/// Builds a successful response without a payload.
 #[must_use]
 pub fn ok_empty() -> Value {
     json!({ "success": true })
 }
 
-/// 失败响应（原版 `_err`）：`{"success": false, "error": msg, "details": ...}`。
+/// Formats an API error response.
 #[must_use]
 pub fn err_response(message: &str, details: Option<Value>) -> Value {
     let mut payload = json!({ "success": false, "error": message });
@@ -31,8 +30,7 @@ pub fn err_response(message: &str, details: Option<Value>) -> Value {
     payload
 }
 
-/// 读取配置里的 CORS 白名单（原版 `_allowed_origins`）：
-/// 空/非字符串项剔除；`*` 视为不安全通配被忽略（并告警）；去重保序。
+/// Lists distinct permitted origins while ignoring wildcard entries.
 #[must_use]
 pub fn allowed_origins(web_cfg: &WebApiCfg) -> Vec<String> {
     let mut cleaned: Vec<String> = Vec::new();
@@ -55,9 +53,7 @@ pub fn allowed_origins(web_cfg: &WebApiCfg) -> Vec<String> {
     seen
 }
 
-/// 依据请求 Origin 与白名单计算 CORS 响应头（原版 `_apply_cors`）。
-///
-/// 返回 `(name, value)` 列表；Origin 缺失或不在白名单时为空。
+/// Builds cross-origin response headers.
 #[must_use]
 pub fn cors_headers(origin: Option<&str>, allowed: &[String]) -> Vec<(String, String)> {
     let Some(origin) = origin.filter(|o| allowed.iter().any(|a| a == o)) else {
@@ -78,7 +74,7 @@ pub fn cors_headers(origin: Option<&str>, allowed: &[String]) -> Vec<(String, St
     ]
 }
 
-/// 安全响应头（原版 `_apply_security_headers`，逐条对齐）。
+/// Adds security headers to API responses.
 #[must_use]
 pub fn security_headers() -> Vec<(String, String)> {
     vec![
@@ -106,9 +102,7 @@ pub fn security_headers() -> Vec<(String, String)> {
     ]
 }
 
-/// 解析 `webapi.address` 为 `(host, port)`（原版 `_resolve_bind_address`）。
-///
-/// 支持：`http(s)://host[:port]`、`[v6]:port`、`host:port`、纯端口、默认 `127.0.0.1:8899`。
+/// Resolves the listener address from the Web API settings.
 #[must_use]
 pub fn resolve_bind_address(address: &str) -> (String, u16) {
     const DEFAULT_HOST: &str = "127.0.0.1";
@@ -120,7 +114,6 @@ pub fn resolve_bind_address(address: &str) -> (String, u16) {
     }
 
     if let Some(rest) = raw.strip_prefix("http://").or_else(|| raw.strip_prefix("https://")) {
-        // 借助 url crate 的解析语义（原版 urlparse）。
         let with_scheme = if raw.starts_with("http://") {
             format!("http://{rest}")
         } else {
@@ -170,7 +163,7 @@ pub fn resolve_bind_address(address: &str) -> (String, u16) {
     (raw.to_string(), DEFAULT_PORT)
 }
 
-/// 递归生成 JSON schema（原版 `_schema_of`：object/array/boolean/integer/number/null/string）。
+/// Infers a JSON schema recursively from a value.
 #[must_use]
 pub fn schema_of(value: &Value) -> Value {
     match value {

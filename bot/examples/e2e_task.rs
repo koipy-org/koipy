@@ -1,10 +1,4 @@
-//! 端到端任务演练（不经过 Telegram）：真实订阅 → 真实 miaospeed 后端 → 真实出图。
-//!
-//! 用法：
-//!   cargo run --release -p koipy-bot --example e2e_task -- <订阅地址> [输出PNG] [配置文件]
-//!
-//! 复用与线上完全相同的代码路径：`TaskExecutor::plan` → `job::load_proxies`
-//! → `TaskExecutor::execute` → `publishing::render_result_image`。
+//! Runs an end-to-end task with a live subscription outside Telegram.
 
 use std::sync::Arc;
 
@@ -109,8 +103,7 @@ async fn run() -> Result<(), String> {
         plan.request.items.len()
     );
 
-    // 4) 节点来源（真实订阅）+ 与线上一致的准备阶段：
-    //    节点过滤（include/exclude）→ 节点数上限校验 → DNS → 任务名兜底。
+    // Prepare subscription nodes with the same filters and limits used by live tasks.
     println!("正在拉取订阅: {url}");
     let mut cleaner = job::load_cleaner(&config, &url).await?;
     let language = state.language();

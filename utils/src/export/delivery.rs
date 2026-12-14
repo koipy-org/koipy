@@ -1,16 +1,8 @@
-//! 图片投递形态判定，对应 Python `bot/check.py::ImageDeliveryPolicy`。
-//!
-//! 原版在把渲染结果交给 Telegram 之前，用 `image.pixelThreshold`（`WxH`）决定
-//! 「发照片」还是「发文件」：超过阈值就按文档发送（原图、不压缩），
-//! 否则按照片发送（TG 客户端会压缩并自动下载，视觉体验更好）。
+//! Chooses between photo and document delivery for report images.
 
 use crate::config::model::Pixel;
 
-/// 对应 `ImageDeliveryPolicy.requires_document(size, force_document, pixel_threshold)`。
-///
-/// - `force_document` 为真（如 mp4 视频）→ 直接按文档；
-/// - 尺寸未知或非法（宽/高 ≤ 0）→ 按文档（原版同样保守处理）；
-/// - 否则读 `pixelThreshold`（缺省 `2500x3500`）：**宽或高 ≥ 阈值** → 按文档。
+/// Requires document delivery when either image dimension reaches its threshold.
 pub fn requires_document(size: Option<(u32, u32)>, force_document: bool, pixel_threshold: &str) -> bool {
     if force_document {
         return true;
@@ -46,7 +38,7 @@ mod tests {
     #[test]
     fn below_threshold_is_photo() {
         assert!(!requires_document(Some((1200, 900)), false, "2500x3500"));
-        // 边界：等于阈值按文档（原版是 `>=`）。
+        // The threshold itself requires document delivery.
         assert!(requires_document(Some((2500, 900)), false, "2500x3500"));
         assert!(requires_document(Some((1200, 3500)), false, "2500x3500"));
     }

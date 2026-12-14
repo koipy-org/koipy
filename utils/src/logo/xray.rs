@@ -1,4 +1,4 @@
-//! 对应 `utils/logo/xray.py`：四块多边形组成的 X 形 logo。
+//! Renders the Xray logo.
 
 use std::path::Path;
 

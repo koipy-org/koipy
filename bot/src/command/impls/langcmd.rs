@@ -1,19 +1,10 @@
-//! `/lang` —— 语言切换。对应 Python `lang.py`。
+//! Handles language selection for the bot.
 
 use crate::command::{Action, MessageContext};
 use crate::query::{Api, InlineButton};
 use crate::state::AppState;
 
-/// 展示当前语言与可选语言，并为每个语言渲染一个选择按钮
-/// （对照原版 `lang_cmd`：callback = `Api.lang_select + code`）。
-///
-/// 语言清单来自 [`crate::telegram::available_languages`]，即原版
-/// `SYS_CONFIG.translation.keys()` —— **总是包含内置的 `zh_CN` 与 `en_us`**，
-/// 再叠加 `translation.resources` 里的自定义条目。此前直接遍历
-/// `translation.resources`，配置里没写这两项时就只剩用户自定义的那一个。
-///
-/// 点击后的处理（执行 `/set translation.lang` + 重载确认按钮）由
-/// telegram 层的 callback 路由完成（对应原版 `lang_callback`）。
+/// Lists available languages or applies a language choice.
 pub fn lang(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let config = state.config();
     let current = &config.translation.lang;
@@ -60,7 +51,6 @@ mod tests {
         st.set_resources_dir(root);
 
         let actions = lang(&test_ctx(), &st);
-        // TG-04：语言列表从正文迁移到内联按钮（每语言一个，callback=/api/lang?code=XX）
         let (text, buttons) = match actions.into_iter().next() {
             Some(Action::ReplyKeyboard { text, buttons, .. }) => (text, buttons),
             other => panic!("应产出带键盘的回复，实际 {other:?}"),
@@ -85,8 +75,7 @@ mod tests {
         );
     }
 
-    /// 回归守卫：配置里**完全没写** `translation.resources` 时，`/lang` 也必须给出
-    /// 内置的 `zh_CN` 与 `en_us` 两个选项（原版 `SYS_CONFIG.translation` 的固有条目）。
+    /// Checks that missing translation settings still allow built-in languages.
     #[test]
     fn lang_falls_back_to_builtin_languages_when_unconfigured() {
         let mut config = KoiConfig::default();

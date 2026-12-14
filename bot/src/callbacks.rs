@@ -1,26 +1,4 @@
-//! 对应 Python `bot/callbacks.py`：任务生命周期上的 HTTP 回调钩子（CB-01）。
-//!
-//! 三个钩子由配置 `callbacks.onMessage` / `callbacks.onPreSend` / `callbacks.onResult`
-//! 提供 URL，全部是 `POST application/json`：
-//!
-//! | 钩子 | 时机 | 返回值语义 |
-//! | --- | --- | --- |
-//! | `onMessage` | 收到任务指令、构造出 request 之后 | 返回 `false`（或非 2xx）→ **中止任务** |
-//! | `onPreSend` | 真正提交给后端之前 | 同上 |
-//! | `onResult` | 拿到结果之后、渲染之前 | JSON 对象 → **合并进 `result.data`** |
-//!
-//! 响应体按 Content-Type 分派（对应原版 `process_content`）：
-//! - `application/json` → 解析成对象（空对象视为成功）
-//! - `text/plain` → 作为文本回复
-//! - `image/*` → 按图片回复
-//! - 其它 → 按文件回复
-//! - `204` → 成功且不回复；`>= 400` → 回复错误文案
-//!
-//! **与原版的差异**（已记录在 `docs/compat/known-issues.md`）：
-//! 1. `message` 字段是**精简结构**（`id`/`chat_id`/`from_id`/`text`/`date`/
-//!    `reply_to_message_id`），而不是 pyrogram `str(message)` 的完整字典 ——
-//!    grammers 的 Message 没有等价的可序列化形态。
-//! 2. 配置字段按原版 `to_json` 的规则把 `_` 换成 `-`（`bot-token` 之类）。
+//! Sends task events to HTTP callbacks and applies their responses.
 
 use std::collections::BTreeMap;
 
@@ -92,7 +70,7 @@ impl HookUrls {
     }
 }
 
-/// 对应原版 `parse_url`：只接受 http/https，返回 `None` 表示 URL 非法。
+/// Accepts only HTTP and HTTPS callback URLs.
 pub fn parse_hook_url(raw: &str) -> Option<&str> {
     let url = raw.trim();
     if url.starts_with("http://") || url.starts_with("https://") {
@@ -102,7 +80,7 @@ pub fn parse_hook_url(raw: &str) -> Option<&str> {
     }
 }
 
-/// 精简版 message JSON（见模块文档「与原版的差异」）。
+/// Serializes the message fields exposed to callbacks.
 pub fn message_json(ctx: &MessageContext) -> Value {
     json!({
         "id": ctx.message_id,
@@ -113,7 +91,7 @@ pub fn message_json(ctx: &MessageContext) -> Value {
     })
 }
 
-/// 深拷贝 JSON，并把所有对象键里的 `_` 换成 `-`（对应原版 `rename_to_yaml`）。
+/// Recursively replaces underscores with hyphens in JSON keys.
 fn kebab_keys(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
@@ -128,17 +106,14 @@ fn kebab_keys(value: &Value) -> Value {
     }
 }
 
-/// 配置 JSON（`_` → `-`，对应原版 `KoiConfig.to_json()`）。
+/// Serializes configuration with kebab-case keys for callbacks.
 pub fn config_json(config: &KoiConfig) -> Value {
     serde_json::to_value(config)
         .map(|v| kebab_keys(&v))
         .unwrap_or(Value::Null)
 }
 
-/// 构造回调请求体（对应原版 `KoiCallbackData(...)`）。
-///
-/// `addons` 里会塞入任务的 `task.addons`（原版把 `slavereq.task.addons` 挪到
-/// 顶层 `addons["task"]`，并把请求里的那份清空）。
+/// Builds the JSON body for a callback request.
 pub fn build_payload(
     ctx: &MessageContext,
     config: &KoiConfig,
@@ -165,10 +140,7 @@ pub fn build_payload(
     Value::Object(payload)
 }
 
-/// 精简版 `slaveRequest` JSON（原版发的是 `slavereq.copy()` 的完整字典）。
-///
-/// `TaskRequest` 没有 `Serialize`（字段多是内部类型），这里只暴露钩子通常关心的字段：
-/// 任务元信息、测项名、后端列表、runtime 覆盖与节点数。
+/// Serializes the task request fields exposed to callbacks.
 pub fn request_json(request: &TaskRequest) -> Value {
     let items: Vec<Value> = request.items.iter().map(|i| json!(i.name)).collect();
     let slaves: Vec<Value> = request
@@ -214,7 +186,7 @@ pub fn request_json(request: &TaskRequest) -> Value {
     })
 }
 
-/// 把 `Content-Disposition` / URL 里猜一个文件名（对应原版那段 `or` 链）。
+/// Infers the attachment name from the response headers or URL.
 fn guess_name(content_disposition: Option<&str>, url: &str) -> String {
     if let Some(header) = content_disposition
         && let Some(rest) = header.split("filename=").nth(1)
@@ -231,9 +203,7 @@ fn guess_name(content_disposition: Option<&str>, url: &str) -> String {
         .to_string()
 }
 
-/// 按 Content-Type 解释响应体（对应原版 `process_content`）。
-///
-/// 纯函数：HTTP 层只负责把 (status, content_type, headers, body, url) 取回来。
+/// Decodes the callback response according to its content type.
 pub fn interpret_response(
     status: u16,
     content_type: &str,
@@ -330,11 +300,7 @@ impl HookLang for koipy_core::localization::LanguagePack {
     }
 }
 
-/// 发一次回调（对应原版 `_post_callback`）。
-///
-/// - URL 非法 → 警告并放行（原版返回 `(False, None)`，但调用方 `on_message` 会把
-///   `False` 当「不放行」；这里保持原版语义：非法 URL 视为不放行）。
-/// - 网络错误 → 回复 `error + error_9`，不放行。
+/// Posts one event to the configured callback URL.
 pub async fn post_callback(client: &reqwest::Client, url: &str, payload: &Value, lang: &dyn HookLang) -> HookOutcome {
     let Some(url) = parse_hook_url(url) else {
         return HookOutcome::blocked(HookReply::Text(format!("{} {}", lang.error(), lang.error_9())));
@@ -351,7 +317,6 @@ pub async fn post_callback(client: &reqwest::Client, url: &str, payload: &Value,
     {
         Ok(response) => response,
         Err(err) => {
-            // 原版用 `hide_sensitive_address` 脱敏后再回给用户。
             let safe = koipy_core::cleaner::hide_sensitive_address(&err.to_string());
             return HookOutcome::blocked(HookReply::Text(format!(
                 "{}\n\n`{safe}`",
@@ -377,7 +342,7 @@ pub async fn post_callback(client: &reqwest::Client, url: &str, payload: &Value,
     interpret_response(status, &content_type, disposition.as_deref(), &body, &final_url, lang)
 }
 
-/// 结果钩子：把 JSON 响应合并进 `result.data`（对应原版 `result.data.update(...)`）。
+/// Applies the callback's JSON patch to the task result.
 pub fn merge_result_patch(result: &mut TaskResult, patch: Map<String, Value>) {
     for (k, v) in patch {
         result.data.insert(k, v);
@@ -388,8 +353,7 @@ pub fn merge_result_patch(result: &mut TaskResult, patch: Map<String, Value>) {
 // 运行期封装：把三个钩子接到任务流程上
 // ---------------------------------------------------------------------------
 
-/// 按配置构造 HTTP 客户端（UA 与 `network.httpProxy` 都来自配置，对应原版
-/// `aiohttp.ClientSession(headers=DEFAULT_UA_DICT, proxy=CONFIG.network.httpProxy)`）。
+/// Configures the HTTP client for outgoing callbacks.
 pub fn build_http_client(config: &KoiConfig) -> reqwest::Client {
     let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60));
     if let Some(ua) = config
@@ -465,7 +429,7 @@ impl HookRunner {
         self.finish(ops, state, chat_id, bot_msg_id, out).await
     }
 
-    /// `onPreSend`：提交给后端之前；JSON 响应会**合并进请求**（原版 `apply_patch`）。
+    /// Applies callback changes to a request before backend submission.
     pub async fn on_pre_send(
         &self,
         ops: &mut crate::telegram::ops::TelegramOps,
@@ -479,7 +443,6 @@ impl HookRunner {
             return true;
         }
         let mut addons = std::collections::BTreeMap::new();
-        // 原版把 `slavereq.task.addons` 挪到顶层 `addons["task"]` 并清空请求里的那份。
         addons.insert("task".to_string(), Value::Object(request.task.addons.clone()));
         request.task.addons.clear();
         let payload = build_payload(ctx, &self.config, Some(request), None, Some(&addons));
@@ -699,7 +662,6 @@ mod tests {
         let payload = build_payload(&ctx, &config, None, None, None);
         assert_eq!(payload["message"]["id"], json!(2));
         assert_eq!(payload["message"]["reply_to_message_id"], json!(9));
-        // 配置里的 snake_case 键被换成 kebab-case（与原版 to_json 一致）。
         let cfg = payload["config"].as_object().unwrap();
         assert!(
             cfg.contains_key("log-level"),

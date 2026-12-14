@@ -1,17 +1,13 @@
 #![allow(non_snake_case)]
-//! 反向连接握手帧（msr-v1），对应 Python `utils/types/miaospeed.py` 的
-//! Reverse* 部分；与 miaospeed 的 `interfaces/reverse.go` 对齐。
-//!
-//! 这些帧不走 `SlaveRequest.to_json` 的 `<`/`>`/`&` 转义：那层转义只为
-//! Challenge 字节匹配服务，而反向帧不参与整帧哈希。
+//! Encodes and decodes Miaospeed reverse connection frames.
 
 use chrono::Utc;
 use serde_json::{Value, json};
 
-/// 对应 `DEFAULT_REVERSE_HEARTBEAT_SECS`。
+/// Default interval between reverse connection heartbeats in seconds.
 pub const DEFAULT_REVERSE_HEARTBEAT_SECS: i64 = 30;
 
-/// 对应 `ReverseMessageType` / `ReverseRole` / `ReverseProtocolVersion` 的取值。
+/// Wire values for reverse message types, roles, and protocol versions.
 pub mod values {
     pub const TYPE_HELLO: &str = "hello";
     pub const TYPE_ACK: &str = "ack";
@@ -22,7 +18,7 @@ pub mod values {
     pub const PROTOCOL_V1: &str = "msr-v1";
 }
 
-/// 对应 `SilentRejection` / `HandshakeRejected` 的分类。
+/// Failure while decoding a reverse protocol message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReverseDecodeError {
     /// 对端发来的东西完全不可用（超时/非文本帧/坏 JSON/非对象），不发错误帧回去。
@@ -33,7 +29,7 @@ pub enum ReverseDecodeError {
     Rejected(String),
 }
 
-/// 近似 Python 的 `repr()`，只覆盖 JSON 值，用于错误消息文本。
+/// Formats a protocol value as a literal.
 fn py_repr(value: &Value) -> String {
     match value {
         Value::Null => "None".to_string(),
@@ -51,8 +47,7 @@ fn py_repr(value: &Value) -> String {
     }
 }
 
-/// 对应 `_as_text`：wire 字段一律转字符串（对端决定它发什么）。
-/// None → ""；其余按 Python `str()` 的输出习惯近似。
+/// Extracts text from a protocol field.
 fn as_text(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
@@ -70,14 +65,14 @@ fn as_text(value: &Value) -> String {
     }
 }
 
-/// 对应 `ReverseHello`：后端拨入时发送的握手帧。
+/// Initial handshake message from a reverse backend.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReverseHello {
     pub Type: String,
     pub Protocol: String,
     pub Version: String,
     pub Nonce: String,
-    /// 原版保持任意对象（Go 用 %d 写 wire，转 int 会静默破坏字节匹配）。
+    /// Timestamp supplied by the connecting backend.
     pub Timestamp: Value,
     pub Sign: String,
     pub Role: String,
@@ -98,8 +93,7 @@ impl Default for ReverseHello {
 }
 
 impl ReverseHello {
-    /// 对应 `ReverseHello.from_obj`：字段全部走 `_as_text`（Sign 参与 hmac
-    /// 比较，保持和旧 `str(x or "")` 一样宽容）；Timestamp 保留原始值。
+    /// Parses a reverse handshake from its wire representation.
     pub fn from_obj(raw: &Value) -> Self {
         let mut h = Self::default();
         let Some(obj) = raw.as_object() else {
@@ -115,13 +109,12 @@ impl ReverseHello {
         h
     }
 
-    /// 对应 `is_control`。
+    /// Checks whether the connection carries control messages.
     pub fn is_control(&self) -> bool {
         self.Role == values::ROLE_CONTROL
     }
 
-    /// 对应 `timestamp_drift`：本机时钟与 hello 时间戳的秒差；
-    /// 值无法解释时返回 None（bool 显式排除）。
+    /// Computes the difference between the handshake and local timestamps.
     pub fn timestamp_drift(&self) -> Option<f64> {
         let value = match &self.Timestamp {
             Value::Number(n) => {
@@ -159,15 +152,13 @@ impl ReverseHello {
         })
     }
 
-    /// 对应 hello.Sign 的算法：`hash_ms(token, hello.Sign)` 的对偶 —— 由
-    /// koipy 用 `hash_ms(buildtoken, token, hello_json)` 校验（见反向池）。
-    /// 这里只提供帧的序列化；hmac 校验在 MS-03 的反向池里接线。
+    /// Serializes the handshake as JSON.
     pub fn to_json(&self) -> String {
         serde_json::to_string(&self.to_wire_value()).unwrap_or_default()
     }
 }
 
-/// 对应 `ReverseAck`：握手接受后回给后端的帧。
+/// Acknowledgment of a reverse handshake.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReverseAck {
     pub Type: String,
@@ -204,7 +195,7 @@ impl Default for ReverseAck {
 }
 
 impl ReverseAck {
-    /// 对应 `ReverseAck.from_obj`（DictCFG 语义：类型匹配才赋值，null 保持默认）。
+    /// Parses a handshake acknowledgment.
     pub fn from_obj(raw: &Value) -> Self {
         let mut a = Self::default();
         let Some(obj) = raw.as_object() else {
@@ -267,7 +258,7 @@ impl ReverseAck {
     }
 }
 
-/// 对应 `ReverseError`：握手被拒绝时发送，`Error` 是给运维看的原因。
+/// Error returned by a reverse endpoint.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReverseError {
     pub Type: String,
@@ -310,7 +301,7 @@ impl ReverseError {
     }
 }
 
-/// 对应 `ReverseScale`：控制连接上下发的目标池大小（双向缩放）。
+/// Request to adjust the reverse connection pool size.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReverseScale {
     pub Type: String,
@@ -360,8 +351,7 @@ impl ReverseScale {
     }
 }
 
-/// 对应 `ReverseScaleAck`：`ReverseScale` 的应答，`Pool` 是实际生效的池大小
-/// （对端可能做过钳制）。Type 与请求共用 "scale"。
+/// Acknowledgment of a pool size change.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReverseScaleAck {
     pub Type: String,
@@ -416,7 +406,7 @@ impl ReverseScaleAck {
     }
 }
 
-/// 对应 `ReverseFrame` 的多态分发。
+/// Message exchanged over a reverse connection.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReverseFrame {
     Hello(ReverseHello),
@@ -426,7 +416,7 @@ pub enum ReverseFrame {
 }
 
 impl ReverseFrame {
-    /// 对应 `ReverseFrame.decode`：收到的 dict → 类型化帧。
+    /// Parses a received object into a typed reverse frame.
     pub fn decode(raw: &Value) -> Result<Self, ReverseDecodeError> {
         let Some(obj) = raw.as_object() else {
             return Err(ReverseDecodeError::Silent("no reverse handshake frame".into()));
@@ -447,7 +437,7 @@ impl ReverseFrame {
         }
     }
 
-    /// 对应 `ReverseFrame.decode_reply`：应答方向用单独的表。
+    /// Decodes a reply from the reverse endpoint.
     pub fn decode_reply(raw: &Value) -> Result<ReverseScaleAck, ReverseDecodeError> {
         let Some(obj) = raw.as_object() else {
             return Err(ReverseDecodeError::Silent("no reverse control reply".into()));
@@ -475,9 +465,7 @@ impl ReverseFrame {
     }
 }
 
-/// 对应 `bot/miaospeed/reverse.py::ReverseSigner`：一个端点的两段握手签名。
-/// `hello` 按 miaospeed `utils.SignChallenge` 的方式签；
-/// `ack` 是 `hash_ms(token, hello.Sign)`（见 miaospeed `service/reverse.go`）。
+/// Signs reverse connection messages.
 #[derive(Debug, Clone)]
 pub struct ReverseSigner {
     pub token: String,

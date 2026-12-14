@@ -1,9 +1,6 @@
 use std::path::PathBuf;
 
-/// koipy-core 的统一错误类型。
-///
-/// 领域错误必须可分类（见 MIGRATION_PLAN.md 3.1），
-/// 因此不用 `anyhow` 贯穿核心层，只在 app 边界做转换。
+/// Errors returned by core operations.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("配置错误: {0}")]
@@ -47,7 +44,7 @@ pub enum Error {
     Unsupported(String),
 }
 
-/// 对应 2.1.1 的 `ConfigParseError`：带行列号与源码片段。
+/// Configuration parsing failure with source context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigParseError {
     pub message: String,

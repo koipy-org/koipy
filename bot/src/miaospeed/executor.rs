@@ -1,10 +1,4 @@
-//! TG-03 接线：`TaskExecutor` / `BackendPinger` 的 miaospeed 真实实现。
-//!
-//! - `MiaoSpeedBackendPinger`：`/checkslave(s)` 的后端连通性探测
-//!   （原版 `bot/impl/command/checkslaves.py` 的 `safe_ping` 路径）。
-//! - `MiaoSpeedTaskExecutor`：`/test` `/speed` `/uspeed` `/analyze` `/topo`
-//!   的任务参数构造与提交。节点来源依赖 SUB-01（订阅拉取），在节点为空时
-//!   返回明确的缺口提示而不是执行空任务。
+//! Connects task commands to backend execution and health checks.
 
 use std::sync::Arc;
 
@@ -25,9 +19,7 @@ use crate::state::AppState;
 // BackendPinger
 // ---------------------------------------------------------------------------
 
-/// 对应原版 `safe_ping`：同步签名，内部走当前 tokio runtime。
-///
-/// 无运行时（单元测试）时返回 `(0, "N/A")`，与原版探测失败同形。
+/// Measures reachability through the Miaospeed client.
 #[derive(Debug)]
 pub struct MiaoSpeedBackendPinger;
 
@@ -97,10 +89,7 @@ impl std::fmt::Debug for MiaoSpeedTaskExecutor {
 }
 
 impl MiaoSpeedTaskExecutor {
-    /// 从指令构造任务请求（对应原版 `test.py` 的 SlaveRequest 组装骨架）。
-    ///
-    /// 节点来源（SUB-01 订阅拉取）未接入时 `proxies` 为空，由 [`Self::submit`]
-    /// 拦截并回缺口提示。
+    /// Builds a task request from the parsed command.
     pub fn build_task_request(
         &self,
         state: &AppState,
@@ -112,8 +101,6 @@ impl MiaoSpeedTaskExecutor {
         let config = state.config();
         let language = state.language();
 
-        // `args` 与 Python 的 `tgargs` 同形：第 0 项是指令 token（`/test?...`），
-        // 真参数从第 1 项起（对应原版 `arguments = tgargs[1:]`）。
         let arguments: Vec<String> = args.iter().skip(1).cloned().collect();
         let reply_document = ctx
             .reply_to_message_id
@@ -131,20 +118,15 @@ impl MiaoSpeedTaskExecutor {
             }),
         };
 
-        // 非交互路径没有选择器，先用全局 runtime 打底（原版由选择器逐项填充，
-        // 故这里等价于「用配置默认值代替用户未做的选择」）。
         let mut seed = TaskRequest::default();
         seed.runtime.from_runtime(&config.runtime);
 
-        // 普通消息路径用 `enforce_rule_owner=False`（原版 `process()` 如此），
-        // 规则归属由上层另行校验。
         let builder = TaskRequestBuilder::new(&config, &language);
         let mut request = builder
             .build_with(&invocation, Some(seed), false, true)
             .map_err(|e| e.to_string())?
             .request;
 
-        // 测项兜底：`test` 的 profile 为空（原版由选择器选），非交互时跑全集。
         if request.items.is_empty() {
             let all: Vec<String> = BuiltinItemPresetCatalog::items("all")
                 .iter()
@@ -152,7 +134,6 @@ impl MiaoSpeedTaskExecutor {
                 .collect();
             request.merge_items(&all, &config);
         }
-        // 后端兜底：没有规则/选项指定后端时退回全部配置后端（与原非交互实现一致）。
         if request.slaves.is_empty() {
             let slaves: Vec<MiaoSpeedSlave> = config
                 .slaveConfig
@@ -168,7 +149,6 @@ impl MiaoSpeedTaskExecutor {
             request.slaves = slaves;
         }
 
-        // 任务元信息（原版在 `process()` 里从消息补上，不在 builder 内）。
         request.task.taskID = new_task_id();
         request.task.messageID = Some(ctx.reply_to_message_id.unwrap_or(ctx.message_id) as i64);
         request.task.chatID = Some(ctx.chat_id);
@@ -242,7 +222,7 @@ impl TaskExecutor for MiaoSpeedTaskExecutor {
     }
 }
 
-/// 把执行器挂到 AppState（`/test` 等指令经它从「未接入」切到真实执行）。
+/// Registers the task executor with the application state.
 pub fn install_task_executor(
     state: &AppState,
     registry: Arc<ConnectionRegistry>,
@@ -360,7 +340,7 @@ mod tests {
         );
     }
 
-    /// GAP-012：位置参数过滤器 `/test <url> <include> <exclude>` 落到 runtime。
+    /// Checks that positional filters reach the task's runtime options.
     #[test]
     fn positional_filters_land_in_runtime() {
         let state = AppState::new(config_with_local_slave(), builtin_language());
@@ -384,7 +364,7 @@ mod tests {
         assert_eq!(request.runtime.excludeFilter, "JP");
     }
 
-    /// GAP-012：命令选项 `?include=` / `?exclude=` 也落到 runtime。
+    /// Checks that command options set the runtime filters.
     #[test]
     fn option_filters_land_in_runtime() {
         let state = AppState::new(config_with_local_slave(), builtin_language());

@@ -1,8 +1,4 @@
-//! miaospeed 协议层的 Python/Rust 差分测试。
-//!
-//! 基线由 `tests/oracle/miaospeed_oracle.py` 在 koipy（Python 原版）仓库（`$KOIPY_PY`）
-//! 下用它的 venv 运行生成，覆盖签名、请求/响应帧双向编解码、Reverse 帧、
-//! 配置校验与版本补丁、runtime 合并、endpoint 解析、本机地址判定。
+//! Checks Miaospeed wire formats against recorded messages.
 #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use koipy_core::miaospeed::reverse::{DEFAULT_REVERSE_HEARTBEAT_SECS, ReverseDecodeError, ReverseFrame, ReverseHello};
@@ -27,7 +23,7 @@ fn to_wire_string(value: &Value) -> String {
     serde_json::to_string(value).expect("wire value 序列化不可能失败")
 }
 
-/// Error 的 Display 带分类前缀；差分比较的是原版错误文本本身。
+/// Extracts the error message without its category prefix.
 fn raw_message(err: &koipy_core::Error) -> String {
     let full = err.to_string();
     for prefix in ["配置错误: ", "传输层错误: "] {
@@ -74,7 +70,7 @@ fn sign_request_matches_python() {
         let challenge_expected = case["challenge"].as_str().unwrap();
 
         let req = SlaveRequest::from_obj(&serde_json::from_str(plain).unwrap());
-        // 解码 → 再编码必须无损（双向差分的「解码」方向）
+        // Re-encoding the decoded message must preserve its contents.
         assert_eq!(req.to_json(), plain, "请求帧解码不一致: {name}");
 
         let signed = req.signed(token, buildtoken);
@@ -316,9 +312,7 @@ fn merge_runtime_matches_python() {
 
 fn case_to_runtime(case: &Value) -> koipy_core::miaospeed::types::SlaveRuntimeOption {
     use koipy_core::miaospeed::types::SlaveRuntimeOption;
-    // merge_runtime 样本里没有把 runtime 的字段存进基线；
-    // 它们由 oracle 的 add() 调用参数决定，这里按样本名单硬编码，
-    // 与 miaospeed_oracle.py 的 make_merge_runtime_samples 保持一致。
+    // The fixture stores results without the runtime inputs for each case.
     let name = case["name"].as_str().unwrap_or_default();
     let mut rt = SlaveRuntimeOption::default();
     match name {
@@ -347,7 +341,6 @@ fn case_to_runtime(case: &Value) -> koipy_core::miaospeed::types::SlaveRuntimeOp
 }
 
 fn runtime_dns(case: &Value, key: &str) -> Option<Value> {
-    // 与 miaospeed_oracle.py 的 add() 参数一致。
     let name = case["name"].as_str().unwrap_or_default();
     let dns_json = |s: &str| serde_json::from_str::<Value>(s).unwrap();
     match (name, key) {

@@ -1,21 +1,4 @@
-//! pyrogram 兼容的 markdown → Telegram entities。
-//!
-//! 原版全局设 `app.parse_mode = ParseMode.MARKDOWN`，所有 `msg.reply(...)` 都走
-//! pyrogram 的 `Markdown.parse` → `HTML.parse` 两段管线。**不能**用 grammers 的
-//! `InputMessage::markdown()` 代替：那是 pulldown-cmark(CommonMark)，不认 pyrogram 的
-//! `**>`（可展开引用块），还会把段内换行合并、段间补 `\n\n`。
-//!
-//! 因此这里逐行复刻 pyrogram 的管线（`pyrogram/parser/markdown.py` + `html.py`）：
-//! 1. `escape_and_create_quotes`：按行抽取引用块（`>` / `**>`…`||`），合并进一行；
-//! 2. 定界符扫描：`**` `__` `--` `~~` `||` `` ` `` ``` ``` ``` `[t](u)` → HTML 标签；
-//! 3. HTML → entities：标签栈 + 文本累加。
-//!
-//! **偏移量单位是 UTF-16 码元**（pyrogram 先 `add_surrogates` 再数长度），
-//! 所以 emoji/CJK 混排时不能用 Rust 的 `char`/byte 计数。
-//!
-//! 已知未覆盖（koipy 文案里不出现，遇到会退化为普通文本）：
-//! `![alt](tg://emoji?id=…)` 自定义 emoji、`![alt](tg://time?…)` 时间标记、
-//! `mailto:` 链接、`<tg-emoji>` 等 HTML 原生标签。
+//! Parses formatted text into Telegram message entities.
 
 use std::collections::{HashMap, HashSet};
 
@@ -34,7 +17,7 @@ pub enum EntityKind {
     MentionName { user_id: i64 },
 }
 
-/// 一条实体。`offset` / `length` 以 **UTF-16 码元**计。
+/// Formatting range within a Telegram message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextEntity {
     pub kind: EntityKind,
@@ -68,13 +51,7 @@ fn is_fixed_width_delim(delim: &str) -> bool {
     delim == CODE_DELIM || delim == PRE_DELIM
 }
 
-/// 解析 markdown：返回（纯文本, 实体列表）。
-///
-/// 对应 pyrogram `Parser.parse` 里 markdown 两个模式：
-/// - `ParseMode.DEFAULT` → `strict = false`
-/// - `ParseMode.MARKDOWN`（koipy 默认）→ `strict = true`
-///
-/// 入口的 `str(text or "").strip()` 也一并在这里做（原版对所有 mode 都先 strip）。
+/// Converts Markdown into plain text and formatting entities.
 pub fn parse_markdown(text: &str, strict: bool) -> (String, Vec<TextEntity>) {
     let stripped = text.trim();
     let quoted = escape_and_create_quotes(stripped, strict);
@@ -82,7 +59,7 @@ pub fn parse_markdown(text: &str, strict: bool) -> (String, Vec<TextEntity>) {
     html_to_entities(&html)
 }
 
-/// Python `html.escape(s)`（`quote=True`）。
+/// Escapes HTML metacharacters in text.
 fn html_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -98,7 +75,7 @@ fn html_escape(text: &str) -> String {
     out
 }
 
-/// strict 时对行内容做转义（原版 `html.escape(...) if strict else ...`）。
+/// Escapes HTML only when strict parsing is enabled.
 fn maybe_escape(text: String, strict: bool) -> String {
     if strict { html_escape(&text) } else { text }
 }
@@ -139,7 +116,6 @@ fn create_blockquote(lines: &mut [Option<String>], to_quote: &mut Vec<(usize, St
 }
 
 fn escape_and_create_quotes(text: &str, strict: bool) -> String {
-    // Python `str.splitlines()`；koipy 文案只有 `\n`，按 `\n` 切分等价。
     let mut lines: Vec<Option<String>> = text.split('\n').map(|l| Some(l.to_string())).collect();
     let mut html_escaped = vec![false; lines.len()];
     let mut to_quote: Vec<(usize, String)> = Vec::new();
@@ -239,7 +215,6 @@ fn try_link(chars: &[char], at: usize) -> Option<(usize, bool, String, String)> 
         return None;
     }
     i += 1;
-    // `(.+?)` 不能为空、不含换行；逐个候选 `]`（正则回溯等价于「取第一个能凑成整体的」）。
     let mut text_url: Option<String> = None;
     let mut after = 0usize;
     let mut j = i;
@@ -310,7 +285,7 @@ fn find_delim_matches(chars: &[char]) -> Vec<DelimMatch> {
     out
 }
 
-/// Python `utils.replace_once(source, old, new, start)`（按字符索引切片）。
+/// Replaces the first matching text fragment.
 fn replace_once(chars: &[char], old: &str, new: &str, start: usize) -> Vec<char> {
     let start = start.min(chars.len());
     let old_chars: Vec<char> = old.chars().collect();
@@ -387,7 +362,6 @@ fn apply_delims(text: &str) -> String {
         };
 
         if delim == PRE_DELIM && open_delims.contains(PRE_DELIM) {
-            // 语言取「当前文本里第一个 ``` 到行尾」——复刻原版 `text.find(PRE_DELIM)`。
             let rest: String = chars.iter().collect();
             let from = rest.find(PRE_DELIM).unwrap_or(0);
             let line = rest[from..].split('\n').next().unwrap_or_default();
@@ -401,18 +375,14 @@ fn apply_delims(text: &str) -> String {
     chars.into_iter().collect()
 }
 
-// ---------------------------------------------------------------------------
-// 3) HTML → entities（偏移量按 UTF-16 码元）
-// ---------------------------------------------------------------------------
-
-/// 把 UTF-8 串追加成 UTF-16 码元序列。
+/// Appends text as UTF-16 code units for Telegram offsets.
 fn push_utf16(out: &mut Vec<u16>, text: &str) {
     for unit in text.encode_utf16() {
         out.push(unit);
     }
 }
 
-/// 复刻 `HTML.parse` 开头两个 `re.sub`：裁掉首尾标签外侧的空白。
+/// Trims whitespace around formatting tags.
 fn trim_around_tags(text: &str) -> String {
     let mut out = text.to_string();
     // ^\s*(<[\w<>=\s"]*>)\s*  →  \1
@@ -579,7 +549,7 @@ fn entity_for_start_tag(tag: &str, attrs: &HashMap<String, String>) -> Option<En
     })
 }
 
-/// `tg://user?id=(\d+)`（对应 `Parser.MENTION_RE.match`，要求整串前缀匹配）。
+/// Parses a Telegram user mention.
 fn parse_mention(url: &str) -> Option<i64> {
     let rest = url.strip_prefix("tg://user?id=")?;
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
@@ -647,18 +617,13 @@ fn html_to_entities(html: &str) -> (String, Vec<TextEntity>) {
         push_data(&mut out, &mut open, &data);
     }
 
-    // 零长度实体丢弃；按 offset 稳定排序（对应原版 `sorted(..., key=offset)`）。
     entities.retain(|e| e.length > 0);
     entities.sort_by_key(|e| e.offset);
 
     (String::from_utf16_lossy(&out), entities)
 }
 
-/// 追加一段文本：长度不需要增量累加 —— 实体长度在收尾时按 `out.len() - offset` 算。
-///
-/// ⚠️ 这里 unescape **两次**：Python 的 `HTMLParser` 默认 `convert_charrefs=True`，
-/// 进 `handle_data` 前已经解过一次字符引用，而 `handle_data` 里又 `html.unescape` 一次。
-/// （`AT&T &amp; &lt;tag&gt; &#65;` 经 strict 转义后再双解 → `AT&T & <tag> A`。）
+/// Decodes nested HTML references before appending text.
 fn push_data(out: &mut Vec<u16>, _open: &mut HashMap<String, Vec<(EntityKind, usize)>>, data: &str) {
     if data.is_empty() {
         return;
@@ -745,7 +710,7 @@ mod tests {
         );
     }
 
-    /// 只有 `**>` 没有 `||` 时，退化成一个**普通**引用块（原版的实际行为）。
+    /// Checks that an unclosed expandable quote becomes a plain quotation.
     #[test]
     fn expandable_without_end_becomes_plain_blockquote() {
         let (text, entities) = kinds("**>开头双星号但结尾没有");
@@ -774,7 +739,7 @@ mod tests {
         );
     }
 
-    /// 偏移量按 UTF-16 码元计（🇭🇰 是 4 个码元）。
+    /// Checks entity offsets in UTF-16 code units.
     #[test]
     fn offsets_are_utf16_units() {
         let (text, entities) = kinds("**🇭🇰香港 01** 测试 🧬 done");
@@ -789,7 +754,7 @@ mod tests {
         );
     }
 
-    /// 未闭合的定界符：标记被吃掉、但不产生实体（原版行为）。
+    /// Checks that an unmatched bold marker leaves no entity.
     #[test]
     fn unclosed_bold_is_stripped_without_entity() {
         let (text, entities) = kinds("**只有开没有关");

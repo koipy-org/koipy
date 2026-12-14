@@ -1,8 +1,4 @@
-//! 本地化子系统，对应 Python 的 `utils/localization/`。
-//!
-//! - [`parser`]：行内标记（颜色 / 自定义 emoji / 位置占位符）解析。
-//! - [`pack`]：语言包加载与「逐字段覆盖」语义。
-//! - [`color`]：颜色表达式解析（与 `PIL.ImageColor.getrgb` 对齐）。
+//! Loads language packs and renders localized messages.
 
 pub mod color;
 pub mod markdown;

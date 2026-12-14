@@ -1,5 +1,4 @@
-//! 黑名单，对应 Python `utils/blacklist.py` 与
-//! `utils/collector.py::BlacklistCollector`。
+//! Fetches and maintains subscription URL and domain blocklists.
 
 use std::sync::{OnceLock, RwLock};
 
@@ -7,10 +6,7 @@ use futures_util::future::join_all;
 
 use super::{CollectorError, CollectorResult, default_ua};
 
-/// 内存黑名单存储，对应 Python 的 `BlackList(list)`。
-///
-/// `update` 语义：把每个条目按 `\n` 切行，去首尾空白、转小写，
-/// 丢空行后追加（原版还要求条目本身是 str，Rust 类型系统天然保证）。
+/// Collection of blocked subscription entries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlackList(pub Vec<String>);
 
@@ -19,7 +15,7 @@ impl BlackList {
         Self::default()
     }
 
-    /// 对应 `BlackList.update`；返回自身以支持链式调用。
+    /// Updates the blocklist and returns it for chained updates.
     pub fn update(&mut self, other: impl IntoIterator<Item = impl AsRef<str>>) -> &mut Self {
         for item in other {
             for value in item.as_ref().split('\n') {
@@ -46,19 +42,19 @@ impl BlackList {
     }
 }
 
-/// 对应 `utils/blacklist.py::SUB_URL_BLACK_LIST` 全局单例。
+/// Shared blocklist of subscription URLs.
 pub fn sub_url_black_list() -> &'static RwLock<BlackList> {
     static LIST: OnceLock<RwLock<BlackList>> = OnceLock::new();
     LIST.get_or_init(|| RwLock::new(BlackList::new()))
 }
 
-/// 对应 `utils/blacklist.py::SUB_DOMAIN_BLACK_LIST` 全局单例。
+/// Shared blocklist of subscription domains.
 pub fn sub_domain_black_list() -> &'static RwLock<BlackList> {
     static LIST: OnceLock<RwLock<BlackList>> = OnceLock::new();
     LIST.get_or_init(|| RwLock::new(BlackList::new()))
 }
 
-/// 黑名单采集器，对应 `utils/collector.py::BlacklistCollector`。
+/// Retrieves blocklist entries from configured sources.
 #[derive(Debug)]
 pub struct BlacklistCollector {
     pub proxy: Option<String>,
@@ -91,13 +87,8 @@ impl BlacklistCollector {
         }
     }
 
-    /// 对应 `collect`：并发拉取 URL 黑名单与域名黑名单。
-    ///
-    /// 每个请求失败返回 `None`（原版 fetch_text 吞掉错误）；
-    /// 客户端构造失败对应原版的外层 `except` 返回 `(None, None)`。
+    /// Collects entries from the configured blocklist sources.
     pub async fn collect(&self, proxy: Option<&str>) -> CollectorResult<(Vec<Option<String>>, Vec<Option<String>>)> {
-        // reqwest 的代理是 client 级配置；原版同一次 collect 里所有请求共用
-        // 同一个有效代理（kwargs 或 self.proxy），所以放在 client 上等价。
         let mut builder = reqwest::Client::builder()
             .tls_backend_preconfigured((*crate::tls::reqwest_tls_config()).clone())
             .user_agent(default_ua());
@@ -124,7 +115,7 @@ impl BlacklistCollector {
         Ok((results, results2))
     }
 
-    /// 对应 `fetch_text`：非 200 或请求失败 → None。
+    /// Downloads the text of a blocklist.
     async fn fetch_text(&self, client: &reqwest::Client, url: &str) -> Option<String> {
         match client.get(url).send().await {
             Ok(response) => {

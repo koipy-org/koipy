@@ -1,12 +1,4 @@
-//! Telegram 消息操作的 grammers 实现（TG-05 消息生命周期接线）。
-//!
-//! [`TelegramOps`] 实现 [`crate::queue::MessageOps`]（cron 消费循环用）、
-//! [`crate::cron::ImageSender`]（图片队列）并提供文档发送（`/log`）。
-//!
-//! peer 解析：grammers 0.10 的 `PeerRef` 是 ocap 引用，无法凭裸 chat_id 构造出
-//! 带 access_hash 的可信引用。这里维护一个进程级共享的「见过的 chat → PeerRef」
-//! 缓存（更新循环登记，所有异步链路共用），cron 的编辑/删除全部命中缓存；
-//! 缓存未命中时回退到 ambient authority（access_hash=0，bot 对已见过 peer 可用）。
+//! Performs Telegram messaging operations for scheduled work.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -25,7 +17,7 @@ use crate::error::{Error, Result};
 use crate::queue::MessageOps;
 use crate::queue::SystemClock;
 
-/// cron 周期（原版由 pyrogram dispatcher 约每秒触发一次）。
+/// Interval between scheduled queue updates.
 const CRON_INTERVAL: Duration = Duration::from_secs(1);
 
 /// MTProto 发送用的随机消息 ID（只需进程内唯一）。
@@ -173,8 +165,7 @@ fn media_mime(name: &str) -> String {
 pub struct TelegramOps {
     client: Client,
     peers: Arc<Mutex<HashMap<i64, PeerRef>>>,
-    /// 对应原版全局 `app.parse_mode`：编辑消息与 caption 也要按它解析
-    /// （进度条里的 `` `N` ``、`` [`==`] `` 就是靠这一步变成等宽的）。
+    /// Formatting mode for outgoing messages.
     parse_mode: super::ParseMode,
 }
 
@@ -193,7 +184,7 @@ impl TelegramOps {
         }
     }
 
-    /// 从一条真实消息登记 chat → PeerRef（cron 后续按 chat_id 直接使用）。
+    /// Records peer information for later Telegram requests.
     pub async fn learn_peer(&self, message: &grammers_client::message::Message) {
         if let Ok(Some(chat)) = message.peer_ref().await {
             let chat_id = message.peer_id().bot_api_dialog_id_unchecked();
@@ -246,10 +237,7 @@ impl TelegramOps {
         Ok(peer)
     }
 
-    /// 发一条文本（可带内联键盘、可指定回复目标），返回新消息 id。
-    ///
-    /// 对应原版 `message.reply(text, reply_markup=...)`；邀请流程里由异步任务调用，
-    /// 此时手里只有 `chat_id` 没有 `Message`。
+    /// Sends a text message to a chat.
     pub async fn send_text(
         &self,
         chat_id: i64,
@@ -318,10 +306,7 @@ impl TelegramOps {
         sent_message_id(updates, random_id).ok_or_else(|| Error::SignIn("发送消息后未能取到消息 ID".to_string()))
     }
 
-    /// 退出群组/频道（对应原版 `client.leave_chat(chat_id)`）。
-    ///
-    /// grammers 的 `Client::delete_dialog` 内部按 peer 类型分派
-    /// `channels.LeaveChannel` / `messages.DeleteChatUser`，与 pyrogram 语义一致。
+    /// Leaves the specified Telegram chat.
     pub async fn leave_chat(&self, chat_id: i64) -> Result<()> {
         let peer = self.peer(chat_id).await?;
         self.client
@@ -330,16 +315,7 @@ impl TelegramOps {
             .map_err(|e| Error::SignIn(format!("退出群组失败: {e}")))
     }
 
-    /// 「正在上传照片/文件」提示（对应原版 `app.send_chat_action(chat_id, ChatAction.X)`）。
-    ///
-    /// 原版在**发送图片/文件之前**会先发一个 chat action，让客户端顶部显示
-    /// 「正在上传照片…/正在发送文件…」，避免上传大图时看起来像卡住。三处调用点：
-    /// - `check.py::send_photo`（先判 `requires_document` 再选 action）
-    /// - `check.py::check_json`（JSON 永远走 document）
-    /// - `cron/cron_queue.py::cron_image_send`（按 `force_document` 选 action）
-    ///
-    /// TL 层面就是 `messages.SetTyping`（只影响 UI，不产生消息，失败也无害）；
-    /// 与原版一致：**错误只记日志、不向上传播**，绝不能因为这条提示失败就中断发送。
+    /// Updates the activity indicator in a chat.
     pub async fn send_chat_action(&self, chat_id: i64, document: bool) -> Result<()> {
         self.send_chat_action_in_thread(chat_id, document, None).await
     }
@@ -367,16 +343,13 @@ impl TelegramOps {
         {
             Ok(_) => Ok(()),
             Err(error) => {
-                // 原版此处同样吞掉异常（`send_chat_action` 不在 try 的关键路径上）。
                 tracing::debug!(error = %error, chat_id, "发送 chat action 失败（已忽略）");
                 Ok(())
             }
         }
     }
 
-    /// 就地替换消息的图片（对应原版 `bot_message.edit_media(InputMediaPhoto(...))`）。
-    ///
-    /// 用于实时渲染：消息 id 不变，因此不需要重绑会话或迁移连接键。
+    /// Replaces the photo in an existing message.
     pub async fn edit_photo(&self, chat_id: i64, msg_id: i32, data: Vec<u8>, name: &str, caption: &str) -> Result<()> {
         let peer = self.peer(chat_id).await?;
         let uploaded = self
@@ -388,11 +361,7 @@ impl TelegramOps {
         self.client.edit_message(peer, msg_id, input).await.map_err(Error::from)
     }
 
-    /// 发送图片或图片文件，并回复到指定消息（原版 `check.py::check_photo` 的发送段）。
-    ///
-    /// `force_document` 为真走 `send_document`（`InputMessage::document`），
-    /// 否则走 `send_photo`（`InputMessage::photo`）；两条路都先发对应的 chat action。
-    /// 返回 `(chat_id, message_id)`。
+    /// Sends the selected media to a chat.
     pub async fn send_media(
         &self,
         chat_id: i64,
@@ -512,7 +481,7 @@ impl TelegramOps {
         Ok((chat_id, id))
     }
 
-    /// 用 grammers 发送文档（对应原版 `message.reply_document`）。
+    /// Sends a file as a Telegram document.
     pub async fn send_document(
         &self,
         chat_id: i64,
@@ -544,7 +513,7 @@ impl TelegramOps {
     }
 }
 
-/// caption 同样按 `app.parse_mode` 解析（原版 `caption` 也走 `Parser.parse`）。
+/// Attaches a caption to outgoing media.
 fn with_caption(input: InputMessage, caption: Option<&str>, mode: super::ParseMode) -> InputMessage {
     match caption {
         Some(cap) => {
@@ -575,7 +544,6 @@ impl MessageOps for TelegramOps {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let peer = self.peer(chat_id).await?;
-            // 原版 `bot_msg.edit_text(...)` 同样走 `app.parse_mode`（默认 MARKDOWN）。
             let (plain, entities) = super::parse_plain(text, self.parse_mode);
             let mut input = InputMessage::new().text(plain).fmt_entities(entities);
             if let Some(buttons) = reply_markup {
@@ -585,9 +553,7 @@ impl MessageOps for TelegramOps {
         })
     }
 
-    /// 复刻 pyrogram `Client.delete_messages` 的 peer 分支：
-    /// 频道/超级群组 → `channels.DeleteMessages`（**一律 revoke**）；
-    /// 其它 → `messages.DeleteMessages { revoke }`，`revoke=false` 只删自己这侧。
+    /// Deletes a Telegram message.
     fn delete_message<'a>(&'a mut self, chat_id: i64, msg_id: i32, revoke: bool) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let peer = self.peer(chat_id).await?;
@@ -617,8 +583,6 @@ impl MessageOps for TelegramOps {
 impl cron::ImageSender for TelegramOps {
     fn send<'a>(&'a mut self, item: &'a crate::queue::ImageSendItem) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            // 原版 `cron_queue.py::cron_image_send`：先按 `force_document` 发 chat action，
-            // 再真正上传（上传大图会持续几秒，没有这个提示客户端看起来像卡住）。
             self.send_chat_action_in_thread(item.chat_id, item.force_document, item.message_thread_id)
                 .await?;
             let (caption_text, caption_entities) = super::parse_plain(&item.caption, self.parse_mode);
@@ -685,7 +649,6 @@ pub fn markup_from_buttons(buttons: &[Vec<crate::query::InlineButton>]) -> Reply
         .map(|row| {
             row.iter()
                 .map(|b| match &b.url {
-                    // 原版 `IKB(text, url=...)`：URL 按钮不带 callback_data。
                     Some(url) => Button::url(&b.text, url.clone()),
                     None => Button::data(&b.text, b.callback_data.as_bytes().to_vec()),
                 })

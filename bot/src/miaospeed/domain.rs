@@ -1,11 +1,11 @@
-//! 对应 Python `bot/miaospeed/domain.py`：后端执行共享的领域类型与错误。
+//! Defines backend execution inputs, events, and outcomes.
 
 use koipy_core::config::model::MiaoSpeedSlave;
 use koipy_core::miaospeed::SlaveRequest;
 
 use super::task_types::TaskResult;
 
-/// 对应 `BackendError` 家族。`Display` 输出与原版 `str(error)` 一致。
+/// Failure reported during a backend run.
 #[derive(Debug, thiserror::Error)]
 pub enum BackendError {
     #[error("{0}")]
@@ -22,7 +22,7 @@ pub enum BackendError {
     Cancelled,
 }
 
-/// 对应 `BackendRunMetadata`：调度元数据，不进 `Task.addons`。
+/// Identifies a backend within a task run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackendRunMetadata {
     pub index: usize,
@@ -35,7 +35,7 @@ impl Default for BackendRunMetadata {
     }
 }
 
-/// 对应 `BackendRunSpec`：对一个后端执行一次任务所需的全部数据。
+/// Inputs needed to run a task on one backend.
 #[derive(Debug, Clone)]
 pub struct BackendRunSpec {
     pub slave: MiaoSpeedSlave,
@@ -45,16 +45,16 @@ pub struct BackendRunSpec {
     pub metadata: BackendRunMetadata,
 }
 
-/// 对应 `BackendExecution`：一次后端执行的结果与其来源配置。
+/// Execution context for a single backend run.
 #[derive(Debug, Clone)]
 pub struct BackendExecution {
     pub slave: MiaoSpeedSlave,
     pub result: TaskResult,
-    /// 原版存 `SlaveRequestConfigs`，这里保留 wire 形态即可。
+    /// Builds the request configuration for this backend.
     pub request_config: serde_json::Value,
 }
 
-/// 对应 `connection_key`：任务连接的注册键。
+/// Identifies the connection associated with this task.
 pub fn connection_key(task_id: &str, bot_msg_chat_id: i64, bot_msg_id: i64) -> String {
     if !task_id.is_empty() {
         return task_id.to_string();
@@ -62,17 +62,13 @@ pub fn connection_key(task_id: &str, bot_msg_chat_id: i64, bot_msg_id: i64) -> S
     format!("{bot_msg_chat_id}:{bot_msg_id}")
 }
 
-/// `ws.receive` 的分类结果（对应 WSMsgType 判定）。
+/// Event received from a backend connection.
 #[derive(Debug, Clone, PartialEq)]
 pub enum IncomingMessage {
     Text(String),
     Binary,
     Closed,
-    /// 用户点了「🛑中止测试」（取消令牌触发）。
-    ///
-    /// 与 [`Self::Closed`] 分开，是因为两者的**收尾动作不同**：用户取消时必须
-    /// 先发 WebSocket Close(GOING_AWAY) 帧（对应原版 `ws.close(code=GOING_AWAY)`），
-    /// 后端收到才会立刻丢弃任务；对端自己断开时则无需再发。
+    /// Indicates that the task was cancelled.
     Cancelled,
     Other,
 }

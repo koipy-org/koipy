@@ -1,16 +1,4 @@
-//! 配置重载钩子注册表，对应原版 `ConfigManager.add_reload_hook` / `notify_reload`。
-//!
-//! 用途：配置被整体替换后，让长生命周期资源（监听器、连接池……）跟着新配置走。
-//! 配置层刻意不认识这些资源，只保存一组回调。
-//!
-//! 相对原版的两处设计调整（需向项目负责人报备）：
-//! 1. 原版钩子可以是同步函数或协程（靠 `inspect.isawaitable` 分流），并用
-//!    `try/except` 吞掉钩子异常。Rust 侧把钩子统一成 `Fn() -> Result<()>`：
-//!    失败通过返回值上报，本模块记录日志后继续跑其余钩子。这样在
-//!    `panic = "abort"` 的发布 profile 下也能保证「坏钩子不拖垮重载」。
-//!    异步钩子请在钩子内部自行 `tokio::spawn`，配置层不感知 async 运行时。
-//! 2. 原版用 `if hook not in self._reload_hooks` 去重（依赖 `==`）。
-//!    Rust 侧按 `Arc` 指针去重：同一个 `Arc` 重复注册只保留一份。
+//! Notifies registered listeners when configuration changes.
 
 use std::sync::{Arc, RwLock};
 
@@ -34,7 +22,7 @@ impl ReloadHooks {
         Self::default()
     }
 
-    /// 注册钩子。同一个 `Arc` 重复注册只保留一份（对应原版的 `if hook not in ...`）。
+    /// Registers a configuration change listener.
     pub fn add(&self, hook: ReloadHook) {
         let mut guard = self.write();
         if guard.iter().any(|existing| Arc::ptr_eq(existing, &hook)) {
@@ -43,8 +31,7 @@ impl ReloadHooks {
         guard.push(hook);
     }
 
-    /// 依次运行所有钩子。单个钩子失败只记录日志，不影响其它钩子与调用方
-    /// （对应原版「a broken hook must never take the reload down」）。
+    /// Invokes the registered configuration listeners.
     pub fn notify(&self) {
         // 先克隆快照，避免钩子在执行期间注册新钩子造成死锁或漏跑。
         let hooks: Vec<ReloadHook> = self.read().clone();

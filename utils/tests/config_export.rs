@@ -1,16 +1,4 @@
-//! 配置「导出形态」的 Python/Rust 差分测试。
-//!
-//! 覆盖 CFG-01 的尾巴与 GAP-001~003：
-//! `to_dict(retain_raw)` / `to_yaml` / `to_json` / `safe_copy` / `apply_patch` /
-//! `Color` 数值互转 / `ImageCfg.font` 回退。
-//!
-//! 基线由 `tests/oracle/config_export_oracle.py` 在 Python 侧生成（见文件头注释）。
-//!
-//! 两处**有意规范化**（MIGRATION_PLAN 7.3 要求说明原因）：
-//! - `image.font` → `<FONT>`：字体取值依赖进程 cwd 与文件系统，
-//!   单独由 `font_cases` 段覆盖。
-//! - 键顺序：Python 的 `asdict` 按 dataclass 字段序，Rust 按结构体字段序，
-//!   因此一律比较**排序后**的规范化 JSON（值集合等价即通过）。
+//! Checks serialized configuration and redacted copies.
 #![allow(clippy::panic)]
 
 use std::collections::BTreeMap;
@@ -62,11 +50,7 @@ fn scrub_font(value: &mut Value) {
     }
 }
 
-/// 把 `slaveid` 列表排序。
-///
-/// 原版 `Rule.from_obj` 用的是 `list(set(...))`，顺序随 Python 进程哈希随机，
-/// 因此比较前统一排序（MIGRATION_PLAN 7.3：只规范化真正非确定的字段）。
-/// Rust 侧保留「首次出现顺序」，见 `docs/compat/known-issues.md` 的 AD-003。
+/// Sorts backend IDs before comparing exported settings.
 fn sort_slaveid(value: &mut Value) {
     match value {
         Value::Mapping(map) => {
@@ -98,7 +82,6 @@ fn parse_yaml(text: &str) -> Value {
 
 #[test]
 fn fixture_matches_the_baseline_input_hash() {
-    // 防止 fixture 改了但基线没重新生成，导致差分测试变成假绿。
     let actual = format!("{:x}", Sha256::digest(INPUT.as_bytes()));
     assert_eq!(
         actual,
@@ -120,8 +103,7 @@ fn to_dict_with_raw_keeps_unknown_top_level_keys() {
     let value = config.to_dict_value(true).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(canonical(value.clone()), baseline_str("to_dict_retain_raw_true"));
 
-    // OB-003：原始文件的 `log-level` 与内部的 `log_level` 键名不相等，
-    // 于是被当成「未知键」又塞回来一份 —— 两个键并存。
+    // Preserve the original spelling of raw configuration keys.
     let Value::Mapping(map) = &value else {
         panic!("应为映射");
     };
@@ -152,8 +134,6 @@ fn exported_json_data_matches_python() {
 
 #[test]
 fn export_uses_shallow_key_renaming_inside_sequences() {
-    // 原版 `to_yaml` 用的是浅层 `rename_to_yaml`：只递归映射、不递归列表。
-    // 所以列表元素里的 `end_color` 会原样导出（而映射里的会变成 `end-color`）。
     let config = load_input();
     let text = config.to_yaml_string().unwrap_or_else(|e| panic!("{e}"));
     let Value::Mapping(root) = parse_yaml(&text) else {
@@ -197,7 +177,6 @@ fn safe_copy_matches_python() {
     let value = safe.to_dict_value(false).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(canonical(value), baseline_str("safe_copy_to_dict"));
 
-    // 逐项对齐原版 safe_copy 的脱敏点。
     assert_eq!(safe.bot.bot_token.as_deref(), Some("***"));
     assert_eq!(safe.bot.api_id, Some(0));
     assert_eq!(safe.bot.api_hash.as_deref(), Some("***"));
@@ -206,7 +185,7 @@ fn safe_copy_matches_python() {
     assert!(safe.scriptConfig.is_none());
     assert!(safe.slaveConfig.slaves.is_none());
     assert!(safe.image.color.is_none());
-    // 原版没有清空 license，保持一致。
+    // The redacted copy retains the license field.
     assert_eq!(safe.license, config.license);
 }
 
@@ -271,7 +250,6 @@ fn apply_patch_merges_nested_fields_and_slaves_by_id() {
 
 #[test]
 fn apply_patch_ignores_an_empty_allow_origins_list() {
-    // 原版写的是 `if raw_v and isinstance(raw_v, list)`，空列表会被忽略。
     let patch: Value = parse_yaml("webapi:\n  allowOrigins: []\n");
     let mut config = load_input();
     let before = config.webapi.allowOrigins.clone();
@@ -281,7 +259,7 @@ fn apply_patch_ignores_an_empty_allow_origins_list() {
 
 #[test]
 fn color_numeric_coercion_matches_python() {
-    // GAP-003：alpha 的 float → int 截断；label 的 int → float。
+    // Opacity truncates to an integer while labels accept fractional values.
     let cases: [(&str, &str); 7] = [
         ("alpha_float_truncates", "alpha: 16.5"),
         ("alpha_int_kept", "alpha: 32"),
@@ -343,7 +321,7 @@ fn font_of(value: &str, prefix: &str) -> String {
 
 #[test]
 fn font_fallback_matches_python() {
-    // GAP-002：字体文件不存在时尝试 .ttf <-> .otf 互换。
+    // Try the alternate font extension when the configured file is missing.
     let (otf, ttf, missing_woff, prefix) = font_case_files();
     let baseline = baseline();
     let cases: BTreeMap<&str, String> = [
@@ -375,7 +353,6 @@ fn font_fallback_matches_python() {
 
 #[test]
 fn font_fallback_keeps_the_default_for_a_missing_unknown_suffix() {
-    // 单独固化：未知后缀（.woff）时原版把键 pop 掉，`font` 回落到默认值。
     let (_otf, _ttf, missing_woff, prefix) = font_case_files();
     let result = font_of(&missing_woff.to_string_lossy().replace('\\', "/"), &prefix);
     assert_eq!(result, "<DEFAULT_FONT>");

@@ -1,9 +1,5 @@
 #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
-//! OPS-02 运维工具的 Python oracle 差分测试。
-//!
-//! 基线由 `tests/oracle/tools_oracle.py` 在 $KOIPY_PY 下用它的 venv 生成：
-//! - version_strip：get_koipy_version.py 的 `split("-")[0]` 规则
-//! - substore_json：substore_deploy.write_sub_store_json 的确切文件内容（逐字节）
+//! Checks version formatting and generated Sub-Store configuration.
 
 use serde_json::Value;
 use sha2::Digest;

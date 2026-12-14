@@ -1,24 +1,13 @@
-//! 对应 Python `bot/miaospeed/ui.py`：MiaoSpeed 任务呈现用的 Telegram 内联键盘
-//! 与实时渲染额度。
-//!
-//! 原版在模块导入期用 `lang` 构建三份 `InlineKeyboardMarkup` 常量；Rust 侧语言包
-//! 是运行期快照（`AppState::language`），故改为「按语言包即时构建」的纯函数。
-//! 可见文本经 [`InlineButton::localized`] 剥离颜色标记，等价原版
-//! `LocalizedInlineKeyboardButton`（去掉 `{c:xxx}` 与 `{}`）。
-//!
-//! 原版的 `REALTIME_EXECUTER`（ThreadPoolExecutor）在 Rust 侧无对应物：绘图/进度
-//! 走 tokio 运行时，无需线程池常量。
+//! Builds Telegram controls for active connection tests.
 
 use crate::query::{Api, InlineButton};
 
 use super::progress::ProgressLang;
 
-/// 对应 `REALTIME_LIMIT`：实时渲染的节点数基础额度（多后端时按后端数均分）。
+/// Node limit for realtime rendering.
 pub const REALTIME_LIMIT: usize = 40;
 
-/// 对应 `CONNTESTIKM`：未开启实时渲染时的「实时渲染 / 停止测试」键盘。
-///
-/// 首个按钮回调是 `Api::SPEED_REALTIME`，点击后切到 [`conntest_ikm2`]。
+/// Builds controls to enable live rendering or stop the test.
 pub fn conntest_ikm(lang: &dyn ProgressLang) -> Vec<Vec<InlineButton>> {
     vec![
         vec![InlineButton::localized(&lang.get("realtime"), Api::SPEED_REALTIME)],
@@ -26,9 +15,7 @@ pub fn conntest_ikm(lang: &dyn ProgressLang) -> Vec<Vec<InlineButton>> {
     ]
 }
 
-/// 对应 `CONNTESTIKM2`：已开启实时渲染时的键盘。
-///
-/// 首个按钮回调是 `Api::SPEED_REALTIME2`，点击后切回 [`conntest_ikm`]。
+/// Builds controls to disable live rendering or stop the test.
 pub fn conntest_ikm2(lang: &dyn ProgressLang) -> Vec<Vec<InlineButton>> {
     vec![
         vec![InlineButton::localized(&lang.get("realtime2"), Api::SPEED_REALTIME2)],
@@ -36,7 +23,7 @@ pub fn conntest_ikm2(lang: &dyn ProgressLang) -> Vec<Vec<InlineButton>> {
     ]
 }
 
-/// 对应 `STOP_IKM`：仅「停止测试」的键盘（测速任务进行中显示）。
+/// Builds a keyboard with only the stop button.
 pub fn stop_ikm(lang: &dyn ProgressLang) -> Vec<Vec<InlineButton>> {
     vec![vec![InlineButton::localized(&lang.get("task_stop_1"), Api::SPEED_STOP)]]
 }
@@ -47,7 +34,7 @@ mod tests {
 
     use super::*;
 
-    /// 与 Python oracle 一致的语言片段（含颜色标记，由 localized 剥离）。
+    /// Fixed progress labels for keyboard tests.
     struct Fixed;
 
     impl ProgressLang for Fixed {
@@ -69,7 +56,7 @@ mod tests {
             .collect()
     }
 
-    /// Python `bot/miaospeed/ui.py` 实测：CONNTESTIKM 两行。
+    /// Checks the controls shown before live rendering starts.
     #[test]
     fn conntest_ikm_matches_python() {
         assert_eq!(
@@ -81,7 +68,7 @@ mod tests {
         );
     }
 
-    /// Python 实测：CONNTESTIKM2 首按钮回调是 normal（realtime2 文案）。
+    /// Checks the controls shown during live rendering.
     #[test]
     fn conntest_ikm2_matches_python() {
         assert_eq!(
@@ -93,7 +80,7 @@ mod tests {
         );
     }
 
-    /// Python 实测：STOP_IKM 单行单按钮。
+    /// Checks the stop-only keyboard.
     #[test]
     fn stop_ikm_matches_python() {
         assert_eq!(

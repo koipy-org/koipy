@@ -1,19 +1,4 @@
-//! 对应 Python `utils/cleaner.py::ResultCleaner`（任务结果清洗）。
-//!
-//! 范围：任务结果路径用到的那几个方法 —— `start()` 的四步
-//! （`convert_proxy_typename` → `sort` → `padding` → `koipy_summary`），
-//! 以及 `padding` 依赖的 `format_size` / `calc_used` / `normalize_proxy_type`。
-//! geo 聚类（`cleaning_geo*`）与 `ip_mask` 在 `bot/src/backend/geo.rs`。
-//!
-//! 语义要点（逐行对齐原版，别"顺手优化"）：
-//! - `padding()` 给 RTT 列补 `ms`；给速度列按 `SpeedFormat` 换算单位；
-//! - **`每秒速度` / `每秒上行速度` 列会被乘上 `resize / base²`**
-//!   （byte/decimal → ÷1e6）。绘图那边的色块高度与选色就是拿这个缩放后的值算的
-//!   —— 不跑这一步，色块会全顶格且颜色全错。
-//! - `calc_used()` 把每秒速度累加进 `消耗流量`（并写回 float）；
-//! - `sort_by_item()` 只按该列取值做**稳定排序**，行内其它列跟着走；
-//!   非等长的键先摘出、排完再挂回末尾。
-//! - `start()` 的顺序是 **先 sort 后 padding**（排序用的是原始数值）。
+//! Formats, sorts, and summarizes task results for display.
 
 use std::sync::Arc;
 
@@ -26,16 +11,13 @@ use crate::config::model::{
 };
 use crate::localization::LanguagePack;
 
-/// 对应 `utils/types/config.py::CELL_STYLE_KEY`。
+/// Key for style information associated with result cells.
 pub const CELL_STYLE_KEY: &str = "_cell_styles";
 
 const BYTE_UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
 const BIT_UNITS: [&str; 6] = ["bps", "Kbps", "Mbps", "Gbps", "Tbps", "Pbps"];
 
-/// 对应 `ResultCleaner`。
-///
-/// 原版每个任务构造一个实例（`service.py` 里 `ResultCleaner(...)` 就地 new），
-/// 因此**不持有跨任务的内部状态**，可以安全地全局复用。
+/// Cleans and formats the result columns for one task.
 pub struct ResultCleaner {
     lang: Arc<LanguagePack>,
     base: f64,
@@ -55,14 +37,13 @@ impl std::fmt::Debug for ResultCleaner {
 }
 
 impl ResultCleaner {
-    /// 对应 `ResultCleaner.__init__`（`ping_url` 原版存了但从未使用，这里不保留）。
+    /// Configures result formatting for the current task.
     pub fn new(lang: Arc<LanguagePack>, speed_format: &str) -> Self {
         let format = speed_format_from_str(speed_format);
         let (base, resize, size_units) = match format {
             SPEED_FORMAT_BYTE_BINARY => (1024.0, 1.0, &BYTE_UNITS),
             SPEED_FORMAT_BIT_BINARY => (1024.0, 8.0, &BIT_UNITS),
             SPEED_FORMAT_BIT_DECIMAL => (1000.0, 8.0, &BIT_UNITS),
-            // byte/decimal（原版默认）
             _ => (1000.0, 1.0, &BYTE_UNITS),
         };
         Self {
@@ -78,7 +59,7 @@ impl ResultCleaner {
         self.lang.get_or(key, fallback).to_string()
     }
 
-    /// 对应 `start()`：`convert_proxy_typename` → `sort` → `padding` → `koipy_summary`。
+    /// Normalizes protocol names, sorts rows, and formats the result table.
     pub fn start(&self, mut data: Map<String, Value>, sort: &str) -> Map<String, Value> {
         self.convert_proxy_typename(&mut data);
         self.sort(&mut data, sort);
@@ -87,7 +68,7 @@ impl ResultCleaner {
         data
     }
 
-    /// 对应 `format_size`：`f"{size:.2f}{unit}"`。
+    /// Formats a data size using the selected units.
     pub fn format_size(&self, size: f64) -> String {
         if size == 0.0 {
             return format!("0{}", self.size_units[0]);
@@ -104,7 +85,7 @@ impl ResultCleaner {
         format!("{size:.2}{}", self.size_units[i])
     }
 
-    /// 对应 `convert_proxy_typename`。
+    /// Normalizes protocol names in the result table.
     fn convert_proxy_typename(&self, data: &mut Map<String, Value>) {
         let key = self.k("Export_Type", "类型");
         let Some(Value::Array(items)) = data.get(&key).cloned() else {
@@ -114,7 +95,7 @@ impl ResultCleaner {
         data.insert(key, Value::Array(mapped));
     }
 
-    /// 对应 `sort`。
+    /// Sorts result rows according to the requested order.
     pub fn sort(&self, data: &mut Map<String, Value>, sort_str: &str) {
         let http_key = {
             let http_delay = self.k("Export_HttpDelay", "HTTP延迟");
@@ -153,7 +134,7 @@ impl ResultCleaner {
         }
     }
 
-    /// 对应 `sort_by_item`。
+    /// Orders rows by a selected metric while keeping equal values stable.
     fn sort_by_item(&self, data: &mut Map<String, Value>, item: &str, reverse: bool) {
         let Some(Value::Array(rows)) = data.get(item).cloned() else {
             return;
@@ -214,7 +195,7 @@ impl ResultCleaner {
         }
     }
 
-    /// 对应 `_reorder_style_rows`。
+    /// Reorders cell styles to follow their result rows.
     fn reorder_style_rows(data: &mut Map<String, Value>, order: &[usize]) {
         let Some(Value::Object(style_map)) = data.get(CELL_STYLE_KEY).cloned() else {
             return;
@@ -231,7 +212,7 @@ impl ResultCleaner {
         data.insert(CELL_STYLE_KEY.to_string(), Value::Object(next));
     }
 
-    /// 对应 `padding`。
+    /// Formats metric values and fills missing cells.
     pub fn padding(&self, data: &mut Map<String, Value>) {
         for key in [
             self.k("Export_HttpsDelay", "HTTPS延迟"),
@@ -298,7 +279,7 @@ impl ResultCleaner {
         }
     }
 
-    /// 对应 `calc_used`：把每秒速度累加进 `消耗流量`。
+    /// Totals traffic before scaling values for display.
     fn calc_used(&self, data: &mut Map<String, Value>) {
         let traffic_key = self.k("Export_TrafficUsed", "消耗流量");
         let base = data.get(&traffic_key).map(to_number).unwrap_or(0.0);
@@ -324,7 +305,7 @@ impl ResultCleaner {
         data.insert(traffic_key, Value::from(base + traffic_used));
     }
 
-    /// 对应 `koipy_summary`：Sudoku 节点的 UDP 类型列改写为「协议不支持」。
+    /// Marks UDP as unsupported for Sudoku nodes.
     fn koipy_summary(&self, data: &mut Map<String, Value>) {
         let udp_key = self.k("Export_UDPType", "UDP类型");
         let node_key = self.k("Export_NodeName", "节点名称");
@@ -343,7 +324,6 @@ impl ResultCleaner {
             .iter()
             .enumerate()
             .map(|(i, ut)| {
-                // 原版直接 `node_names[i]`（不等长会 IndexError）；这里按缺失即非 Sudoku 处理。
                 let is_sudoku = names
                     .get(i)
                     .map(|n| py_str(n).to_lowercase() == "sudoku")
@@ -359,7 +339,7 @@ impl ResultCleaner {
     }
 }
 
-/// 对应 `normalize_proxy_type`（`str(value or "")` + 分支 + `capitalize()`）。
+/// Returns the display name for a proxy protocol.
 pub fn normalize_proxy_type(value: &Value) -> String {
     let raw_type = if py_truthy(value) { py_str(value) } else { String::new() };
     let proxy_type = raw_type.to_lowercase();
@@ -393,7 +373,7 @@ fn padding_rtt_one(value: &Value) -> String {
     }
 }
 
-/// Python `str()`。
+/// Converts a result value to display text.
 pub fn py_str(value: &Value) -> String {
     match value {
         Value::Null => "None".to_string(),
@@ -422,7 +402,7 @@ pub fn py_str(value: &Value) -> String {
     }
 }
 
-/// Python 真值判断（`value or ""`）。
+/// Checks whether a value is nonempty and nonzero.
 fn py_truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -434,7 +414,7 @@ fn py_truthy(value: &Value) -> bool {
     }
 }
 
-/// Python `str.capitalize()`：首字符大写、**其余全部小写**。
+/// Capitalizes the first character and lowercases the rest.
 fn py_capitalize(s: &str) -> String {
     let mut chars = s.chars();
     match chars.next() {
@@ -459,7 +439,7 @@ fn to_number(value: &Value) -> f64 {
     }
 }
 
-/// Python `int(value)`：数值向零截断；字符串按整数解析（失败按 0）。
+/// Truncates numbers toward zero and defaults invalid integer strings to zero.
 fn py_int(value: &Value) -> i64 {
     match value {
         Value::Number(n) => n.as_f64().unwrap_or(0.0).trunc() as i64,
@@ -469,7 +449,7 @@ fn py_int(value: &Value) -> i64 {
     }
 }
 
-/// 稳定排序用的比较：同为数字比数字，否则按 Python `str()` 比字符串。
+/// Compares numeric pairs by value and other pairs by their text.
 fn cmp_json(a: &Value, b: &Value) -> std::cmp::Ordering {
     match (a.as_f64(), b.as_f64()) {
         (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
@@ -521,8 +501,7 @@ mod tests {
         assert_eq!(d["平均速度"], json!(["0B", "999.00B", "1.50KB", "2.50MB", "3.00GB"]));
     }
 
-    /// 每秒速度列被缩放 `1 / base²`（byte/decimal → ÷1e6）；
-    /// `calc_used` 用的是**缩放前**的原始值（原版先累加、后缩放）。
+    /// Checks that traffic is totaled before speed values are scaled.
     #[test]
     fn padding_scales_per_second_speed_and_accumulates_traffic() {
         let c = cleaner();
@@ -570,8 +549,7 @@ mod tests {
         );
     }
 
-    /// 稳定排序：只按目标列取值排，行内其它列跟着走；升序时 0 视为最大值排到最后
-    /// —— **但列里存的值不变**（原版只改排序用的副本，`new_list` 里回填的是原列）。
+    /// Checks that ascending sorts place zeros last without changing stored values.
     #[test]
     fn sort_by_item_is_stable_and_pushes_zero_last() {
         let c = cleaner();

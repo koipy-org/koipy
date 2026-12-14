@@ -1,7 +1,4 @@
-//! 订阅解析的 Python/Rust 差分测试。
-//!
-//! 基线由 `tests/oracle/subconvet_parsers_oracle.py` 生成，
-//! 覆盖 34 条单行 URI 与 9 份完整订阅文档（含 `#!` 注释保留用例）。
+//! Checks subscription parsing and exported content against saved examples.
 #![allow(clippy::panic)]
 
 use koipy_core::config::to_canonical_json;
@@ -40,7 +37,7 @@ fn proxy_value(proxy: &Mapping) -> Value {
     Value::Mapping(proxy.clone())
 }
 
-/// 逐行解析，产出与 oracle 相同结构的结果。
+/// Collects parsed lines in the format used by the test fixtures.
 fn rust_lines_result() -> Value {
     let mut out = Vec::new();
     for raw in LINES.split('\n') {
@@ -154,7 +151,7 @@ fn document_parsing_matches_python() {
     assert_eq!(actual, expected, "整份订阅文档的解析结果与 Python 基线不一致");
 }
 
-/// 转换输出（含 `#!` 注释前置）逐字节比对 Python。
+/// Checks the exact output bytes including leading comments.
 #[test]
 fn converted_output_matches_python() {
     let docs: serde_json::Value = serde_json::from_str(DOCS).unwrap_or_else(|e| panic!("{e}"));
@@ -176,7 +173,7 @@ fn converted_output_matches_python() {
     );
 }
 
-/// 原版只在结构化文档路径收集注释；纯 URI 行路径不收集。
+/// Checks that only structured documents retain comments.
 #[test]
 fn comments_only_from_structured_documents() {
     let docs: serde_json::Value = serde_json::from_str(DOCS).unwrap_or_else(|e| panic!("{e}"));

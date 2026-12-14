@@ -1,7 +1,4 @@
-//! 通用下载，对应 Python `utils/collector.py::Download`。
-//!
-//! 未移植：`DownloadProgressBar`（Telegram 实时进度条，属展示层）与
-//! 终端打印；下载结果语义保持一致。
+//! Downloads remote files with configurable request settings.
 
 use std::time::Duration;
 
@@ -9,7 +6,7 @@ use chrono::Local;
 
 use super::{CollectorError, CollectorResult, default_ua};
 
-/// 对应 `Download`。
+/// Download request and destination settings.
 #[derive(Debug, Clone)]
 pub struct Download {
     pub url: Option<String>,
@@ -35,14 +32,10 @@ impl Download {
         }
     }
 
-    /// 对应 `download_common`：返回写入路径。
-    ///
-    /// 原版对每个 1024 字节读应用 20s 超时（整条慢速链接可以超过 20s 完成），
-    /// Rust 侧用逐 chunk 超时保持同语义。
+    /// Performs a download with shared request options.
     pub async fn download_common(&self, url: Option<&str>, savepath: Option<&str>) -> CollectorResult<String> {
         let url = url.or(self.url.as_deref()).unwrap_or("");
         let savepath = savepath.or(self.savepath.as_deref()).unwrap_or(".");
-        // 原版：savepath 不以 / 结尾则补上
         let mut savepath = savepath.to_string();
         if !savepath.ends_with('/') {
             savepath.push('/');
@@ -50,7 +43,6 @@ impl Download {
         let savename = self.savename.trim_start_matches('/');
         let write_path = format!("{savepath}{savename}");
 
-        // 原版：urlparse(url).geturl() 后判空；空串才会触发 Invalid URL
         if url.is_empty() {
             return Err(CollectorError::InvalidUrl(url.to_string()));
         }
@@ -97,7 +89,7 @@ impl Download {
         Ok(write_path)
     }
 
-    /// 对应 `dowload`（原版拼写如此）。
+    /// Downloads the requested resource.
     pub async fn dowload(&self, url: Option<&str>, savepath: Option<&str>) -> CollectorResult<String> {
         self.download_common(url, savepath).await
     }

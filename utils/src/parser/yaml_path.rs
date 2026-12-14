@@ -1,29 +1,22 @@
-//! YAML 路径 CRUD，对应 Python 的 `utils/parser.py`。
-//!
-//! 兼容目标（见 MIGRATION_PLAN.md 2.1 / CFG-02）：
-//! - 路径语法 `$.a.b[0].c`，键名 `[a-zA-Z_][a-zA-Z0-9_-]*`，索引为非负整数。
-//! - `$.` 特例：读取时返回根节点。
-//! - `set` 对缺失的字典键是**创建**（不报错）；对越界索引报错。
-//! - `get` / `del` 对缺失键报错。
-//! - 错误文本与原版逐字一致，便于前端与日志对齐。
+//! Reads and updates nested YAML values by path.
 
 use std::fmt;
 
 use serde_yaml::{Mapping, Value};
 
-/// 路径操作的基础错误，对应 Python 的 `YAMLPathError` 家族。
+/// Error encountered while resolving a YAML path.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PathError {
-    /// 对应 `PathSyntaxError`
+    /// Indicates malformed path syntax.
     #[error("{0}")]
     Syntax(String),
-    /// 对应 `PathNotFoundError`
+    /// Indicates a missing path component.
     #[error("{0}")]
     NotFound(String),
-    /// 对应 `InvalidDataTypeError`
+    /// Indicates a value incompatible with the requested operation.
     #[error("{0}")]
     InvalidDataType(String),
-    /// 对应 `ValidationError`
+    /// Indicates that path validation failed.
     #[error("{0}")]
     Validation(String),
 }
@@ -42,9 +35,7 @@ impl PathError {
 
 type PathResult<T> = std::result::Result<T, PathError>;
 
-/// 路径组件，对应 Python 的 `PathComponent`。
-///
-/// `key` 为 `None` 表示 `[n]` 这种不带键名的纯索引（Python 里用空字符串表示）。
+/// A single step in a YAML path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathComponent {
     pub key: Option<String>,
@@ -63,10 +54,7 @@ impl fmt::Display for PathComponent {
     }
 }
 
-/// 解析并校验路径语法。
-///
-/// 手写解析而非用正则，是为了与 Python 版逐字对齐错误信息，
-/// 并避免在核心层引入正则依赖。
+/// Checks a path before traversal.
 pub fn validate_path(path: &str) -> PathResult<Vec<PathComponent>> {
     if path.is_empty() {
         return Err(PathError::Syntax("Path must be a non-empty string".into()));
@@ -86,7 +74,6 @@ pub fn validate_path(path: &str) -> PathResult<Vec<PathComponent>> {
             return Err(PathError::Syntax(format!("Invalid path syntax: {path}")));
         };
 
-        // 键名：[a-zA-Z_] 开头，后续 [a-zA-Z0-9_-]
         let key_len = ident_len(after_dot);
         if key_len == 0 {
             return Err(PathError::Syntax(format!("Invalid path syntax: {path}")));
@@ -143,7 +130,7 @@ fn ident_len(s: &str) -> usize {
     len
 }
 
-/// YAML 路径处理器，对应 Python 的 `YAMLPathHandler`。
+/// Traverses and modifies values in a YAML document.
 #[derive(Debug, Clone)]
 pub struct YamlPathHandler {
     data: Value,
@@ -312,14 +299,14 @@ impl YamlPathHandler {
         }
     }
 
-    /// 枚举所有可达路径（前序），对应 `get_all_paths`。
+    /// Lists the paths available in the document.
     pub fn get_all_paths(&self, prefix: &str) -> Vec<String> {
         let mut paths = Vec::new();
         walk(&self.data, prefix, &mut paths);
         paths
     }
 
-    /// 序列化回 YAML 文本，对应 `to_yaml`（`default_flow_style=False`）。
+    /// Serializes the current document as YAML.
     pub fn to_yaml(&self) -> PathResult<String> {
         serde_yaml::to_string(&self.data)
             .map_err(|e| PathError::Validation(format!("Failed to convert data to YAML: {e}")))
@@ -399,9 +386,7 @@ fn descend_mut<'a>(value: &'a mut Value, comp: &PathComponent, idx: usize) -> Pa
     }
 }
 
-/// 解析最后一个数组访问组件的目标列表。
-///
-/// 对应 Python 里 `if last_comp.key: current = current[last_comp.key]` 那一段。
+/// Resolves the final path component for an update.
 fn resolve_last_mut<'a>(current: &'a mut Value, comp: &PathComponent) -> PathResult<&'a mut Value> {
     match &comp.key {
         Some(key) => match current {
@@ -419,7 +404,7 @@ fn walk(data: &Value, current_path: &str, out: &mut Vec<String>) {
         Value::Mapping(map) => {
             for (k, v) in map {
                 let Value::String(key) = k else {
-                    continue; // 跳过非字符串键，与原版一致
+                    continue; // Skip non-string keys.
                 };
                 let new_path = if current_path == "$" {
                     format!("$.{key}")

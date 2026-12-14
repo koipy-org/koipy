@@ -1,26 +1,4 @@
-//! 有界 + TTL 缓存与任务会话仓库，对应 Python `utils/types/cache.py`
-//! 及其依赖的 `utils/helper.py::LastUpdatedOrderedDict`。
-//!
-//! 语义对照要点（均以 Python 为基线，测试逐条对齐）：
-//! - [`LastUpdatedOrderedMap`] 对应 `LastUpdatedOrderedDict`：按**插入顺序**排列，
-//!   超容量时淘汰最旧键；重复写入会先删旧位再追加（相当于「最近更新」刷新，
-//!   整体是 LRU 语义，而非 FIFO）。
-//! - [`TimedBoundedCache`] 对应 `TimedBoundedCache`：值以 `(value, 单调时间戳)`
-//!   存储；`get`/`contains`/`insert` 惰性清理过期项；`pop` **不检查过期**；
-//!   `ttl == 0` 表示永不过期。过期判定为严格大于（`now - ts > ttl`）。
-//! - [`CheckSlaveCache`] 对应 `CheckSlaveCache`：容量 99、无 TTL，只接受
-//!   [`NetworkMetricResult`]（类型检查交给 Rust 类型系统）。
-//! - [`TaskSessionRepository`] 对应 `TaskSessionRepository`：`sessions`
-//!   （task_id → 会话）与 `targets`（target_key → task_id）两张表的联动。
-//!
-//! 相对原版的设计取舍（已在汇报中说明）：
-//! 1. Python 是 asyncio 单线程，这些结构本身**不加锁**；Rust 侧结构同样只提供
-//!    `&mut self` 接口，进程级共享由调用方用 `Mutex` 包裹（见 `bot/src/cache.rs`）。
-//! 2. 原版 `TaskContext.session_registry` 是对仓库自身的反向引用（Python GC 可回收
-//!    环）。Rust 侧仓库以 `Arc` 共享，消费者本就持有句柄，故省略该反向引用以免
-//!    形成 `Arc` 环泄漏；[`TaskSession`] 只暴露会话本身需要的字段。
-//! 3. `ttl_seconds` 用 `u64` 表达，负值/非整数的 `TypeError`/`ValueError` 由类型系统
-//!    替代（编译期即拒绝）。
+//! Stores temporary bot state and tracks active task sessions.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -31,7 +9,7 @@ use crate::types::ipcheck::NetworkMetricResult;
 // 时钟
 // ---------------------------------------------------------------------------
 
-/// 单调时钟抽象（对应原版的 `time.monotonic()`）。可注入假时钟做离线测试。
+/// Supplies the current time for cache expiry checks.
 pub trait Clock: Send + Sync {
     /// 单调递增的秒数（原点任意，只需保证不倒退）。
     fn now(&self) -> f64;
@@ -79,18 +57,7 @@ impl Clock for ManualClock {
     }
 }
 
-// ---------------------------------------------------------------------------
-// LastUpdatedOrderedMap（对应 LastUpdatedOrderedDict）
-// ---------------------------------------------------------------------------
-
-/// 对应 Python `utils/helper.py::LastUpdatedOrderedDict`。
-///
-/// - `capacity == 0` 表示无界（原版 `if self._capacity > 0` 的语义）。
-/// - 写入时若容量已满，先淘汰**最旧**（最早插入/最早被刷新）的键。
-/// - 重复写入先删除旧位再追加，使该键移到末尾（「最近更新」刷新）。
-///
-/// 实现用 `Vec<(K, V)>` 线性查找 —— 与原版 `bot/queue` 里的 `BoundedOrderedMap`
-/// 同一取舍；本仓库中容量都很小（≤256），足够。
+/// Map ordered by last update with optional capacity limits.
 #[derive(Debug, Clone)]
 pub struct LastUpdatedOrderedMap<K, V> {
     capacity: usize,
@@ -98,7 +65,7 @@ pub struct LastUpdatedOrderedMap<K, V> {
 }
 
 impl<K: Eq, V> LastUpdatedOrderedMap<K, V> {
-    /// `capacity == 0` 表示无界（对齐原版 `max_size <= 0`）。
+    /// Creates a map with zero capacity meaning no limit.
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
@@ -145,12 +112,11 @@ impl<K: Eq, V> LastUpdatedOrderedMap<K, V> {
         self.entries.iter().map(|(k, v)| (k, v))
     }
 
-    /// 对应原版 `__setitem__`：满员淘汰最旧，重复键移到末尾后追加。
+    /// Inserts an entry and evicts the oldest entry when full.
     pub fn insert(&mut self, key: K, value: V) {
         let is_contain = self.contains_key(&key);
         if self.capacity > 0 {
             if self.entries.len() - usize::from(is_contain) >= self.capacity {
-                // 淘汰最旧（原版 `popitem(last=False)`）。
                 self.entries.remove(0);
             }
             if is_contain {
@@ -160,13 +126,13 @@ impl<K: Eq, V> LastUpdatedOrderedMap<K, V> {
         self.entries.push((key, value));
     }
 
-    /// 对应原版 `pop(key, None)`。
+    /// Removes the entry with the given key.
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let pos = self.entries.iter().position(|(k, _)| k == key)?;
         Some(self.entries.remove(pos).1)
     }
 
-    /// 淘汰并返回最旧的键值对（原版 `popitem(last=False)`）。
+    /// Removes and returns the oldest entry.
     pub fn pop_oldest(&mut self) -> Option<(K, V)> {
         if self.entries.is_empty() {
             None
@@ -184,9 +150,7 @@ impl<K: Eq, V> LastUpdatedOrderedMap<K, V> {
 // TimedBoundedCache
 // ---------------------------------------------------------------------------
 
-/// 对应 Python `TimedBoundedCache`：有界 + TTL 缓存。
-///
-/// 值内部以 `(value, 时间戳)` 存放；`ttl_seconds == 0` 表示永不过期。
+/// Capacity-limited cache with expiring entries.
 #[derive(Debug, Clone)]
 pub struct TimedBoundedCache<K, V, C = SystemClock> {
     ttl_seconds: u64,
@@ -215,7 +179,7 @@ impl<K: Eq + Clone, V, C: Clock> TimedBoundedCache<K, V, C> {
         self.ttl_seconds
     }
 
-    /// 原始长度（含尚未惰性清理的过期项，与原版 `len(self)` 一致）。
+    /// Counts all entries including those awaiting expiry cleanup.
     pub fn len(&self) -> usize {
         self.inner.len()
     }
@@ -240,14 +204,14 @@ impl<K: Eq + Clone, V, C: Clock> TimedBoundedCache<K, V, C> {
         self.clock.now() - timestamp > self.ttl_seconds as f64
     }
 
-    /// 对应 `__setitem__`：先 `cleanup()` 再以当前时间戳写入。
+    /// Stores a value with its insertion time.
     pub fn insert(&mut self, key: K, value: V) {
         self.cleanup();
         let ts = self.clock.now();
         self.inner.insert(key, (value, ts));
     }
 
-    /// 对应 `get`：命中过期项时惰性删除并返回 `None`。
+    /// Discards expired entries during lookup.
     pub fn get(&mut self, key: &K) -> Option<&V> {
         let expired = match self.inner.get(key) {
             None => return None,
@@ -260,7 +224,7 @@ impl<K: Eq + Clone, V, C: Clock> TimedBoundedCache<K, V, C> {
         self.inner.get(key).map(|(value, _)| value)
     }
 
-    /// 对应 `__contains__`：命中过期项时惰性删除并返回 `false`。
+    /// Checks whether the cache contains the key.
     pub fn contains(&mut self, key: &K) -> bool {
         let expired = match self.inner.get(key) {
             None => return false,
@@ -273,12 +237,12 @@ impl<K: Eq + Clone, V, C: Clock> TimedBoundedCache<K, V, C> {
         true
     }
 
-    /// 对应 `pop`：**不做过期判定**，直接移除并返回原值。
+    /// Removes and returns a cached entry.
     pub fn pop(&mut self, key: &K) -> Option<V> {
         self.inner.remove(key).map(|(value, _)| value)
     }
 
-    /// 对应 `cleanup`：清理全部过期项并返回清理数量。`ttl == 0` 时直接返回 0。
+    /// Removes expired entries from the cache.
     pub fn cleanup(&mut self) -> usize {
         if self.ttl_seconds == 0 {
             return 0;
@@ -302,10 +266,7 @@ impl<K: Eq + Clone, V, C: Clock> TimedBoundedCache<K, V, C> {
 // CheckSlaveCache
 // ---------------------------------------------------------------------------
 
-/// 对应 Python `CheckSlaveCache`：容量 99、无 TTL，只缓存后端连通性检查结果。
-///
-/// 原版 `__setitem__` 里的 `isinstance(value, NetworkMetricResult)` 检查
-/// 由 Rust 类型系统在编译期保证。
+/// Stores the most recent backend health report.
 #[derive(Debug, Clone)]
 pub struct CheckSlaveCache {
     inner: LastUpdatedOrderedMap<String, NetworkMetricResult>,
@@ -318,7 +279,7 @@ impl Default for CheckSlaveCache {
 }
 
 impl CheckSlaveCache {
-    /// 对应原版 `UNIQ_KEY = "latest"`。
+    /// Shared key for the latest health report.
     pub const UNIQ_KEY: &'static str = "latest";
 
     pub fn new() -> Self {
@@ -352,23 +313,14 @@ impl CheckSlaveCache {
 // TaskSessionRepository
 // ---------------------------------------------------------------------------
 
-/// 任务会话在仓库中需要暴露的最小接口。
-///
-/// 对应 Python `TaskContext` 中与仓库交互的部分（`task_id` / `target_key`）。
-/// `set_target_key` 以 `&self` 暴露，由实现方自行提供内部可变性 —— 对应 Python
-/// 里 `context.target_key = ...` 对共享对象的原地改写。
+/// Active task and its associated message identifiers.
 pub trait TaskSession: Send + Sync + std::fmt::Debug {
     fn task_id(&self) -> &str;
     fn target_key(&self) -> Option<String>;
     fn set_target_key(&self, key: Option<String>);
 }
 
-/// 对应 Python `TaskSessionRepository`：会话表（task_id → 会话）与
-/// 目标表（target_key → task_id）的联动管理。
-///
-/// 设计取舍：原版把两张 `MutableMapping` 注入仓库；Rust 侧由仓库直接持有
-/// 两张 [`TimedBoundedCache`]（原版这两张表也仅经仓库使用），行为等价。
-/// 原版 `session_registry` 反向引用被省略（见模块文档）。
+/// Indexes active tasks by chat and inline messages.
 #[derive(Debug)]
 pub struct TaskSessionRepository<C: TaskSession + ?Sized, Clk: Clock = SystemClock> {
     sessions: TimedBoundedCache<String, Arc<C>, Clk>,
@@ -397,12 +349,12 @@ impl<C: TaskSession + ?Sized, Clk: Clock> TaskSessionRepository<C, Clk> {
         }
     }
 
-    /// 对应 `chat_key`：普通消息的目标键。
+    /// Builds a session key for a chat message.
     pub fn chat_key(chat_id: i64, message_id: i64) -> String {
         format!("chat:{chat_id}:{message_id}")
     }
 
-    /// 对应 `inline_key`：inline 消息的目标键。
+    /// Builds a session key for an inline message.
     pub fn inline_key(inline_message_id: &str) -> String {
         format!("inline:{inline_message_id}")
     }
@@ -415,7 +367,7 @@ impl<C: TaskSession + ?Sized, Clk: Clock> TaskSessionRepository<C, Clk> {
         self.targets.len()
     }
 
-    /// 对应 `register`：登记会话并维护目标表。同一 task_id 目标变化时先摘除旧目标。
+    /// Adds a task to the session index.
     pub fn register(&mut self, context: Arc<C>) {
         let task_id = context.task_id().to_string();
         // 先取出旧会话的目标键（`get` 会惰性清理过期项）。
@@ -432,8 +384,7 @@ impl<C: TaskSession + ?Sized, Clk: Clock> TaskSessionRepository<C, Clk> {
         }
     }
 
-    /// 对应 `resolve`：优先按 task_id 解析，否则按 target_key 解析；
-    /// 目标表指向已不存在的会话时顺手清理目标项。
+    /// Resolves a session key to an active task.
     pub fn resolve(&mut self, task_id: Option<&str>, target_key: Option<&str>) -> Option<Arc<C>> {
         if let Some(tid) = task_id {
             return self.sessions.get(&tid.to_string()).cloned();
@@ -451,7 +402,7 @@ impl<C: TaskSession + ?Sized, Clk: Clock> TaskSessionRepository<C, Clk> {
         None
     }
 
-    /// 对应 `rebind`：把运行中的任务从旧目标迁移到新目标。会话不存在时返回 `false`。
+    /// Moves a session to a replacement message.
     pub fn rebind(&mut self, task_id: &str, old_target_key: &str, new_target_key: &str) -> bool {
         let Some(context) = self.sessions.get(&task_id.to_string()).cloned() else {
             return false;
@@ -471,7 +422,7 @@ impl<C: TaskSession + ?Sized, Clk: Clock> TaskSessionRepository<C, Clk> {
         true
     }
 
-    /// 对应 `unregister`：移除会话并摘除其目标项。
+    /// Removes a task from the index.
     pub fn unregister(&mut self, task_id: &str) {
         if let Some(context) = self.sessions.pop(&task_id.to_string())
             && let Some(tk) = context.target_key()
@@ -480,14 +431,14 @@ impl<C: TaskSession + ?Sized, Clk: Clock> TaskSessionRepository<C, Clk> {
         }
     }
 
-    /// 对应 `track` 的 `async with`：登记会话，`Drop` 时自动注销。
+    /// Registers a session for the lifetime of the returned guard.
     pub fn track(&mut self, context: Arc<C>) -> TrackGuard<'_, C, Clk> {
         let task_id = context.task_id().to_string();
         self.register(context);
         TrackGuard { repo: self, task_id }
     }
 
-    /// 对应 `_remove_target`：仅当目标表确实指向该 task_id 时才摘除。
+    /// Removes a message target from the index.
     fn remove_target(&mut self, target_key: &str, task_id: &str) {
         if target_key.is_empty() {
             return;
@@ -502,12 +453,12 @@ impl<C: TaskSession + ?Sized, Clk: Clock> TaskSessionRepository<C, Clk> {
     }
 }
 
-/// 空字符串归一为 `None`（原版用真值判断，`""` 与 `None` 等价）。
+/// Normalizes a message key for lookup.
 fn normalize_key(key: &str) -> Option<String> {
     if key.is_empty() { None } else { Some(key.to_string()) }
 }
 
-/// [`TaskSessionRepository::track`] 返回的守卫：`Drop` 时注销对应会话。
+/// Removes the tracked session when dropped.
 pub struct TrackGuard<'a, C: TaskSession + ?Sized, Clk: Clock> {
     repo: &'a mut TaskSessionRepository<C, Clk>,
     task_id: String,
@@ -536,11 +487,9 @@ mod tests {
         cache.keys().cloned().collect()
     }
 
-    // --- LastUpdatedOrderedMap：与 Python 基线逐条对照 ---
-
     #[test]
     fn last_updated_evicts_oldest_and_refreshes_on_reset() {
-        // 基线：cap=2, [a,b] → set c → [b,c] → re-set b → [c,b] → set d → [b,d]
+        // Updating an entry moves it to the end of the eviction order.
         let mut map = LastUpdatedOrderedMap::new(2);
         map.insert("a", 1);
         map.insert("b", 2);
@@ -571,11 +520,9 @@ mod tests {
         assert_eq!(map.remove(&"k"), None);
     }
 
-    // --- TimedBoundedCache：与 Python 基线逐条对照 ---
-
     #[test]
     fn ttl_expiry_is_strictly_greater_than() {
-        // 基线：ttl=10；t=1010（差 10）仍命中，t=1010.1 过期
+        // An entry expires only after its full lifetime has elapsed.
         let clock = ManualClock::new(1000.0);
         let mut cache = TimedBoundedCache::with_clock(3, 10, clock.clone());
         cache.insert("a", 1);
@@ -589,7 +536,7 @@ mod tests {
 
     #[test]
     fn insert_triggers_cleanup_like_python() {
-        // 基线：ttl=5；x@1000；t=2000 时写 y 会先清掉 x
+        // New insertions remove expired entries first.
         let clock = ManualClock::new(1000.0);
         let mut cache = TimedBoundedCache::with_clock(10, 5, clock.clone());
         cache.insert("x", 1);
@@ -627,7 +574,7 @@ mod tests {
 
     #[test]
     fn pop_ignores_expiry_and_missing_returns_none() {
-        // 基线：pop 不检查过期；缺失键返回 default
+        // Removing an entry skips the expiry check.
         let clock = ManualClock::new(0.0);
         let mut cache = TimedBoundedCache::with_clock(2, 1, clock.clone());
         cache.insert("e", 5);
@@ -711,7 +658,6 @@ mod tests {
 
     #[test]
     fn register_resolve_and_unregister_roundtrip() {
-        // 与 Python 基线对照
         let mut repo = TaskSessionRepository::<MockSession>::new(256, 1800);
         let c1 = MockSession::new("t1", Some("k1"));
         repo.register(Arc::clone(&c1));

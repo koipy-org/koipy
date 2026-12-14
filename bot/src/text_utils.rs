@@ -1,22 +1,13 @@
-//! 对应 Python `bot/utils/utils.py` 中的**纯函数**部分。
-//!
-//! 这里只放不依赖 Telegram 运行时状态的辅助函数：代理链接解析、回复文本兜底、
-//! 身份 ID 归一化、键盘页码识别、随机串生成。
-//! 需要 pyrogram 消息对象的编排逻辑（`tg_listen` / `refresh_lang` / `GuestQueryResponder`）
-//! 不在此处，由各自的 Telegram 模块负责。
+//! Parses proxy settings and extracts command arguments from messages.
 
 use crate::query::InlineButton;
 
-/// 对应 `ParseProxyError`：代理链接解析失败。
+/// Error encountered while parsing proxy settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("Failed to parse proxy address")]
 pub struct ParseProxyError;
 
-/// `parse_proxy` 的解析结果（对应原版返回的 `_proxies` 字典）。
-///
-/// 字段与字典键一一对应：`scheme` / `hostname` / `port`，可选 `username` / `password`。
-/// `port` 用 `i64` 是**刻意忠实原版**：原版 `int(proxy_port)` 不做范围校验
-/// （如 `socks5://h:99999` 会得到 `99999`），改用 `u16` 会引入不必要的差异。
+/// Connection settings for a Telegram proxy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyConfig {
     pub scheme: String,
@@ -26,18 +17,12 @@ pub struct ProxyConfig {
     pub password: Option<String>,
 }
 
-/// 对应 `parse_proxy`：解析 `socks5://user:pass@host:port` 形式的代理链接。
-///
-/// 行为对齐原版：
-/// - `None` → `Ok(None)`；
-/// - 支持的 scheme（`socks5` / `http` / `socks4`）解析失败 → [`ParseProxyError`]；
-/// - 不支持的 scheme 或缺少协议头 → 记警告并返回 `Ok(None)`。
+/// Parses a proxy address and its optional credentials.
 pub fn parse_proxy(url: Option<&str>) -> Result<Option<ProxyConfig>, ParseProxyError> {
     let Some(url) = url else {
         return Ok(None);
     };
 
-    // 对应 `urlparse(url).scheme`：第一个 ':' 之前若是合法 scheme 字符则视为 scheme。
     let Some((scheme, rest)) = split_scheme(url) else {
         tracing::warn!(url, "缺少协议头，预期形如 socks5://user:pass@host:1080");
         return Ok(None);
@@ -47,13 +32,11 @@ pub fn parse_proxy(url: Option<&str>) -> Result<Option<ProxyConfig>, ParseProxyE
         return Ok(None);
     }
 
-    // 对应 `urlparse(url).netloc`：`//` 之后到第一个 '/', '?', '#' 之前。
     let netloc = match rest.strip_prefix("//") {
         Some(after) => after.split(['/', '?', '#']).next().unwrap_or(""),
         None => "",
     };
 
-    // 对应 `netloclist = netloc.split('@')` 后按长度分支的两种拆解。
     let (username, password, hostport) = match netloc.split_once('@') {
         Some((userinfo, hostport)) => {
             let (user, pass) = split_pair(userinfo)?;
@@ -62,7 +45,6 @@ pub fn parse_proxy(url: Option<&str>) -> Result<Option<ProxyConfig>, ParseProxyE
         None => ("", "", netloc),
     };
     let (host, port_str) = split_pair(hostport)?;
-    // 对应 `int(proxy_port)`：Python 的 int() 会去掉两端空白。
     let port: i64 = port_str.trim().parse().map_err(|_| ParseProxyError)?;
 
     let mut config = ProxyConfig {
@@ -72,7 +54,6 @@ pub fn parse_proxy(url: Option<&str>) -> Result<Option<ProxyConfig>, ParseProxyE
         username: None,
         password: None,
     };
-    // 对应 `if username:` / `if password:`：非空才写入键。
     if !username.is_empty() {
         config.username = Some(username.to_string());
     }
@@ -102,7 +83,7 @@ fn split_scheme(url: &str) -> Option<(String, &str)> {
     Some((head.to_ascii_lowercase(), &url[colon + 1..]))
 }
 
-/// 对应 Python 的二元解包 `a, b = value.split(':')`：必须恰好两段，否则报错。
+/// Requires exactly two colon-separated components.
 fn split_pair(value: &str) -> Result<(&str, &str), ParseProxyError> {
     let mut parts = value.split(':');
     let first = parts.next().unwrap_or("");
@@ -112,10 +93,10 @@ fn split_pair(value: &str) -> Result<(&str, &str), ParseProxyError> {
     }
 }
 
-/// `guess_text` 的输入：从 pyrogram `Message` 抽出的必要字段。
+/// Message and reply fields used to find input text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GuessTextInput {
-    /// `msg.text`（`None` 等价于原版 `None`）。
+    /// Text of the current message.
     pub text: Option<String>,
     /// `msg.quote.text`：`Some` 表示存在 quote 且有文本；无 quote 或文本为空时传 `None`。
     pub quote_text: Option<String>,
@@ -128,15 +109,13 @@ pub struct GuessTextInput {
 pub struct GuessTextReply {
     /// `reply_to_message.text`。
     pub text: Option<String>,
-    /// `reply_to_message.id == msg.id`（自引用时原版返回空串）。
+    /// Indicates a message that replies to itself.
     pub same_id: bool,
     /// `reply_to_message.empty`。
     pub empty: bool,
 }
 
-/// 对应 `guess_text`：任务构建时把「回复/引用消息文本」当作订阅 URL 兜底。
-///
-/// 优先级与原版一致：命令参数（第 2 个空白切分项）> quote 文本 > 被回复消息文本。
+/// Resolves input text from the message and its reply.
 pub fn guess_text(input: &GuessTextInput) -> String {
     let tgargs = getarg(input.text.as_deref());
     if tgargs.len() > 1 {
@@ -158,7 +137,7 @@ pub fn guess_text(input: &GuessTextInput) -> String {
     String::new()
 }
 
-/// 对应 `ArgCleaner.getarg`（默认 `sep=' '`）：`strip()` 后按单空格切分并丢弃空串。
+/// Splits input into nonempty space-separated arguments.
 fn getarg(string: Option<&str>) -> Vec<String> {
     match string {
         None => Vec::new(),
@@ -171,22 +150,17 @@ fn getarg(string: Option<&str>) -> Vec<String> {
     }
 }
 
-/// 对应 `get_telegram_id_from_message`：优先普通用户 ID，其次频道/匿名身份 ID，兜底 `-1`。
-///
-/// 原版还处理 `AttributeError`（`from_user` 存在但取 `.id` 失败）→ 回退 `sender_chat.id`；
-/// Rust 侧把两个候选都显式传入，该异常分支自然消解。
+/// Finds the Telegram ID associated with a message.
 pub fn get_telegram_id_from_message(from_user_id: Option<i64>, sender_chat_id: Option<i64>) -> i64 {
     from_user_id.or(sender_chat_id).unwrap_or(-1)
 }
 
-/// 原版别名 `get_tgid`。
+/// Resolves a Telegram ID from the supplied input.
 pub fn get_tgid(from_user_id: Option<i64>, sender_chat_id: Option<i64>) -> i64 {
     get_telegram_id_from_message(from_user_id, sender_chat_id)
 }
 
-/// 对应 `get_current_page_with_keyboard`：从键盘中找形如 `^\d+/\d+$` 的按钮文本，取前一个数字。
-///
-/// 找不到（或键盘为 `None`）时返回 `1`。
+/// Reads the current page from a pagination button or defaults to page one.
 pub fn get_current_page_with_keyboard(keyboard: Option<&[Vec<InlineButton>]>) -> u32 {
     let Some(rows) = keyboard else {
         return 1;
@@ -194,7 +168,6 @@ pub fn get_current_page_with_keyboard(keyboard: Option<&[Vec<InlineButton>]>) ->
     for row in rows {
         for button in row {
             let text = button.text.as_str();
-            // 对应 `if not j.text or "/" not in str(j.text): continue`
             if text.is_empty() || !text.contains('/') {
                 continue;
             }
@@ -218,7 +191,7 @@ fn match_page(text: &str) -> Option<u32> {
     head.parse().ok()
 }
 
-/// 对应 `generate_random_string`：从 `ascii_letters + digits` 中随机取 `length` 个字符。
+/// Generates a random string of the requested length.
 pub fn generate_random_string(length: usize) -> String {
     use rand::Rng as _;
 
@@ -242,8 +215,6 @@ mod tests {
             url: None,
         }
     }
-
-    // ---- parse_proxy：期望值全部来自 Python 原版实跑 ----
 
     #[test]
     fn parse_proxy_none_returns_none() {
@@ -299,7 +270,6 @@ mod tests {
 
     #[test]
     fn parse_proxy_empty_credentials_are_omitted() {
-        // Python: 'socks5://:1080' -> hostname='', port=1080, 无 username/password 键
         let cfg = parse_proxy(Some("socks5://:1080")).unwrap().unwrap();
         assert_eq!(cfg.hostname, "");
         assert_eq!(cfg.port, 1080);
@@ -327,8 +297,6 @@ mod tests {
         assert_eq!(parse_proxy(Some("socks5:host:1080")), Err(ParseProxyError));
         assert_eq!(parse_proxy(Some("socks5://a@b@h:1")), Err(ParseProxyError));
     }
-
-    // ---- guess_text：期望值全部来自 Python 原版实跑 ----
 
     fn msg(text: Option<&str>) -> GuessTextInput {
         GuessTextInput {
@@ -429,7 +397,7 @@ mod tests {
         assert_eq!(get_telegram_id_from_message(Some(111), None), 111);
         assert_eq!(get_telegram_id_from_message(None, Some(222)), 222);
         assert_eq!(get_telegram_id_from_message(None, None), -1);
-        // 0 是合法 ID，原版不会因 falsy 而回退
+        // A zero ID is valid and must not trigger the fallback.
         assert_eq!(get_telegram_id_from_message(Some(0), Some(9)), 0);
         assert_eq!(get_tgid(None, Some(9)), 9);
     }

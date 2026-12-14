@@ -1,8 +1,4 @@
-//! `KoiDraw` / `TopoInbound` / `TopoOutbound`：测速与拓扑结果表格图。
-//!
-//! 对应 `utils/export.py::KoiDraw`（及 `TopoInbound`、`TopoOutbound` 子类）。
-//! 布局公式逐字段对齐 Python；像素渲染用 `image` + `ab_glyph` 自绘，
-//! 不要求与 PIL 像素级一致（HANDOFF §7：感知阈值即可）。
+//! Lays out and renders task results and topology reports.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -21,21 +17,17 @@ use chrono::Timelike;
 
 const CLOCK_EMOJI_LIST: [&str; 12] = ["🕛", "🕐", "🕑", "🕒", "🕓", "🕔", "🕕", "🕖", "🕗", "🕘", "🕙", "🕚"];
 
-/// Python `//` 的向下取整语义（Rust `/` 对负数是向零取整）。
+/// Divides two integers with rounding toward negative infinity.
 fn py_floor_div(a: i64, b: i64) -> i64 {
     let q = a / b;
     if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
 }
 
-/// 协议 logo 的进程级记忆化：`(kind, background, is_ssr, logosize) → 已缩放的 logo`。
-///
-/// 原版 `_draw_type` 对每个节点都重新 `Logo.draw()`（读盘 + 解码）再 `resize(LANCZOS)`。
-/// 原先的缓存挂在单个 `KoiDraw` 实例上，每次出图都要重付一次冷启动成本，
-/// Pro 路径甚至完全没走缓存。这里提升为进程级，命中返回 `Arc`，不复制像素。
+/// Cache key for a resized protocol logo.
 type LogoKey = (crate::logo::LogoKind, String, bool, i64);
 static LOGO_CACHE: OnceLock<Mutex<HashMap<LogoKey, Arc<image::RgbaImage>>>> = OnceLock::new();
 
-/// 对应 `DEFAULT_SPEED_COLOR`。
+/// Default color scale for speed measurements.
 pub const DEFAULT_SPEED_COLOR: [(f64, &str); 7] = [
     (0.0, "#fae0e4"),
     (1.0, "#f7cad0"),
@@ -46,7 +38,7 @@ pub const DEFAULT_SPEED_COLOR: [(f64, &str); 7] = [
     (100.0, "#ff477e"),
 ];
 
-/// 对应 `DEFAULT_DELAY_COLOR`。
+/// Default color scale for latency measurements.
 pub const DEFAULT_DELAY_COLOR: [(f64, &str); 9] = [
     (0.0, "#8d8b8e"),
     (1.0, "#e4f8f9"),
@@ -67,7 +59,7 @@ pub enum KoiVariant {
     TopoOutbound,
 }
 
-/// 对应 `unlock_stats`：对每列的「解锁类」计数聚合。
+/// Summary counts for service availability tests.
 pub fn unlock_stats(info: &InfoTable) -> Vec<(String, Vec<(String, i64)>)> {
     let mut out = Vec::new();
     for (k, col) in info.iter() {
@@ -124,7 +116,7 @@ pub struct KoiDraw {
     pub emoji_source: EmojiSource,
     pub end_color_flag: bool,
     pub color: ColorCfg,
-    /// 布局度量（生产用 KoiFont，差分测试可替换）。
+    /// Text measurement provider for layout calculations.
     pub meter: Box<dyn TextMeter>,
     /// 渲染字体（与 meter 同一字体文件）。
     pub font: KoiFont,
@@ -139,9 +131,7 @@ pub struct KoiDraw {
 }
 
 impl KoiDraw {
-    /// 对应 `BaseExport.__init__` + `KoiDraw.__init__`。
-    ///
-    /// `allinfo` 被消费：主键列被弹出，其余等长且非 `_` 开头的列进 `info`。
+    /// Creates a report renderer with default text measurement.
     pub fn new(
         variant: KoiVariant,
         primarykey: &str,
@@ -153,10 +143,7 @@ impl KoiDraw {
         Self::new_impl(variant, primarykey, allinfo, cfg, lang, font, None, None)
     }
 
-    /// 构造期即注入文本度量（Python Recorder 在 `__init__` 期间就拦截 `text_width`）。
-    ///
-    /// `pro_slave_count` 非空时按 Pro 语义构造（对应 Pro 子类先设 `slave_count`
-    /// 再调 `super().__init__`，使覆写的 `matrix_width` 在构造期即按嵌套展开量宽）。
+    /// Creates a renderer with a custom text measurement provider.
     pub fn new_with_meter(
         variant: KoiVariant,
         primarykey: &str,
@@ -298,8 +285,7 @@ impl KoiDraw {
         let mut draw = Self {
             meter: match meter {
                 Some(m) => m,
-                // 字号只是缩放视图，字体数据与解析结果可直接共享；
-                // 原先这里会重新解析一份 7.3 MB 的字体字节。
+                // Share parsed font data across sizes.
                 None => Box::new(font.clone()),
             },
             font,
@@ -321,13 +307,12 @@ impl KoiDraw {
             pro_slave_count: 1,
             slave_names: Vec::new(),
         };
-        // Pro 子类语义：slave_count 在 super().__init__ 之前已设置，
-        // 构造期 get_width 即按 Pro 的 matrix_width（嵌套展开）量宽。
+        // Measure expanded backend columns when computing the Pro layout.
         if let Some(count) = pro_slave_count {
             draw.is_pro = true;
             draw.pro_slave_count = count;
         }
-        // Topo* 子类：yline_c 等于类默认值（DrawConfig.yline_c = "#EAEAEA"）时改写为白色
+        // Use white grid lines for topology reports with the default line color.
         if draw.variant != KoiVariant::Koi && draw.cfg.yline_c == "#EAEAEA" {
             draw.cfg.yline_c = "#FFFFFF".to_string();
         }
@@ -339,7 +324,7 @@ impl KoiDraw {
         Ok(draw)
     }
 
-    /// 差分测试注入 PIL 度量值用。
+    /// Replaces the text measurement provider.
     pub fn set_meter(&mut self, meter: Box<dyn TextMeter>) {
         self.meter = meter;
     }
@@ -363,7 +348,7 @@ impl KoiDraw {
         }
     }
 
-    /// 对应 `calc_block`（注意：会就地改写 `speedBlockWidth`）。
+    /// Calculates block dimensions and updates the speed column width.
     pub fn calc_block(&mut self, key: &str) -> i64 {
         let key_width = self.text_width(key) + 40;
         if key != self.lang.Export_SpeedPerSecond && key != self.lang.Export_UpSpeedPerSecond {
@@ -468,7 +453,7 @@ impl KoiDraw {
         if width_list.is_empty() {
             return (maxwidth, width_list);
         }
-        // 2.1.1 起补偿量先进 maxwidth，再统一按非固定列比例分摊。
+        // Distribute extra width proportionally across flexible columns.
         let compensation = if compensation != 0 {
             compensation
         } else {
@@ -485,7 +470,7 @@ impl KoiDraw {
         (maxwidth, width_list)
     }
 
-    /// 对应 `_fixed_width_columns`：首列、速度列与栈列不参与分摊。
+    /// Identifies columns excluded from width adjustments.
     fn fixed_width_columns(&self) -> std::collections::HashSet<usize> {
         let mut fixed = std::collections::HashSet::new();
         fixed.insert(0);
@@ -500,7 +485,7 @@ impl KoiDraw {
         fixed
     }
 
-    /// 对应 `_spread_extra_width`：按原宽比例分摊，余数给最后一个可分配列。
+    /// Distributes extra space across flexible columns.
     fn spread_extra_width(width_list: &mut [i64], extra: i64, skip: &std::collections::HashSet<usize>) {
         let targets: Vec<usize> = (0..width_list.len()).filter(|i| !skip.contains(i)).collect();
         let total: i64 = targets.iter().map(|i| width_list[*i]).sum();
@@ -625,7 +610,7 @@ impl KoiDraw {
 
     // ---------------- color ----------------
 
-    /// 对应 `KoiDraw.hit_color`。
+    /// Selects the color for a measurement range.
     pub fn hit_color(&self, key: &str, content: &str) -> Color {
         let lang = &self.lang;
         let interval: Vec<f64> = self.color.delay.iter().map(|c| c.label).collect();
@@ -725,7 +710,7 @@ impl KoiDraw {
         getrgb(&self.color.font.value)
     }
 
-    /// 对应 `draw_info`：标题 + 页脚（TopoOutbound 用固定标题「出口分析」）。
+    /// Draws report information around the results table.
     pub(crate) fn draw_info(&self, img: &mut Canvas, title: Option<&str>) -> Result<()> {
         let title = match (title, self.variant) {
             (Some(t), _) => t.to_string(),
@@ -759,7 +744,7 @@ impl KoiDraw {
         Ok(())
     }
 
-    /// 对应 `draw_label`。
+    /// Draws column labels.
     pub(crate) fn draw_label(&self, img: &mut Canvas) -> Result<()> {
         let mut key_list = self.get_key_list();
         if let Some(pos) = key_list.iter().position(|k| *k == self.lang.Export_Http_s_Delay) {
@@ -796,7 +781,7 @@ impl KoiDraw {
         Ok(())
     }
 
-    /// 对应 `draw_content`（带 emoji 的正文绘制）。
+    /// Draws the report's data cells.
     fn draw_content(
         &self,
         img: &mut Canvas,
@@ -828,7 +813,7 @@ impl KoiDraw {
         Ok(())
     }
 
-    /// 对应 `KoiDraw.draw_line`。
+    /// Draws table lines for the report.
     fn draw_line_koi(&self, img: &mut Canvas) -> Result<()> {
         let lspace = self.cfg.linespace;
         let xline = getrgb(&self.cfg.xline_c)?;
@@ -856,7 +841,7 @@ impl KoiDraw {
         Ok(())
     }
 
-    /// 对应 `KoiDraw.draw_speed_block`。
+    /// Draws a speed measurement block.
     fn draw_speed_block(&self, img: &mut Canvas, t: i64, start_x: i64, speed_v_list: &[f64]) -> Result<()> {
         let mut resize = 1.0f64;
         if matches!(
@@ -896,7 +881,7 @@ impl KoiDraw {
         Ok(())
     }
 
-    /// 对应 `KoiDraw.draw_block`。
+    /// Draws a result cell with its background.
     fn draw_block(&self, img: &mut Canvas, index: i64, key_list: &[String], width_list: &[i64]) -> Result<()> {
         let t = index;
         let ls = self.cfg.linespace;
@@ -919,7 +904,6 @@ impl KoiDraw {
                 let _ = atof(&content_str);
             }
             if *key == self.lang.Export_SpeedPerSecond || *key == self.lang.Export_UpSpeedPerSecond {
-                // 速度列：Python 直接把嵌套列表传给 draw_speed_block
                 if let Some(list) = content.as_nested() {
                     let speeds: Vec<f64> = list.iter().filter_map(|s| safe_atof(s)).collect();
                     self.draw_speed_block(img, t, width, &speeds)?;
@@ -943,7 +927,7 @@ impl KoiDraw {
         Ok(())
     }
 
-    /// 对应 `KoiDraw.draw_percent`。
+    /// Draws a percentage value.
     fn draw_percent(&self, img: &mut Canvas) -> Result<()> {
         let wis = &self.width_list;
         let lang = &self.lang;
@@ -1015,7 +999,7 @@ impl KoiDraw {
         Ok(())
     }
 
-    /// 对应 `KoiDraw._draw_stack`（栈列 emoji 图片，Koi 变体的偏移 +30/+20/+60）。
+    /// Draws the IP stack indicator.
     fn draw_stack(&self, img: &mut Canvas, width: i64, t: i64, key: &str) -> Result<()> {
         let ls = self.cfg.linespace;
         let content = self
@@ -1039,7 +1023,6 @@ impl KoiDraw {
             }
             _ => (stack_no, 30),
         };
-        // Python: (25x25 resize 后) size 已是 25
         let paste_location = (width + (40 - 25) / 2 + paste_x_off, ls * (t + 2) + (ls - 25) / 2);
         img.paste(&img_to_paste, paste_location.0, paste_location.1);
         Ok(())
@@ -1047,8 +1030,7 @@ impl KoiDraw {
 
     pub(crate) fn load_stack_image(&self, name: &str) -> Result<image::RgbaImage> {
         let path = self.cfg.resources_dir.join("image").join(name);
-        // 原先每个节点都重新解码 + 缩放 3 张栈图（30 节点 = 90 次），
-        // 结果只由 (路径, 25x25) 决定，走进程级缓存即可。
+        // Reuse resized stack icons across nodes.
         let asset = crate::export::canvas::image_asset(&path).ok_or_else(|| {
             crate::Error::io(
                 path.clone(),
@@ -1059,13 +1041,8 @@ impl KoiDraw {
         Ok(bitmap.as_ref().clone())
     }
 
-    /// 对应 `KoiDraw._draw_type`（类型列，带协议 logo）。
     #[allow(clippy::too_many_arguments)]
-    /// 取「已缩放到 `logosize`」的协议 logo，按输入做进程级记忆化。
-    ///
-    /// 等价于原版 `Logo.draw(...)` + `Image.resize((logosize, logosize), LANCZOS)`：
-    /// 结果只由 `(kind, background, is_ssr, logosize)` 决定，故所有节点、所有渲染
-    /// 与 Pro 系列共用同一张，避免重复读盘/解码 + 降采样。
+    /// Reuses a protocol logo rendered at the requested size.
     pub(crate) fn logo_for(
         &self,
         kind: crate::logo::LogoKind,
@@ -1092,7 +1069,7 @@ impl KoiDraw {
         Some(resized)
     }
 
-    // 参数对齐原版 `_draw_type`（`key`/`t` 保留但未用），与 `run_task_job` 同款处理。
+    // Draws the protocol name and logo in the type column.
     #[allow(clippy::too_many_arguments)]
     fn draw_type(
         &self,
@@ -1151,7 +1128,7 @@ impl KoiDraw {
 
     // ---------------- 主渲染 ----------------
 
-    /// 对应 `KoiDraw.draw` / `TopoInbound.draw`（TopoInbound 继承 KoiDraw.draw）。
+    /// Renders the report onto a canvas.
     pub fn render(&self) -> Result<Canvas> {
         self.render_frame(-1)
     }
@@ -1231,7 +1208,7 @@ impl KoiDraw {
         Ok(img)
     }
 
-    /// 对应 `TopoOutbound.merge_info`（返回 (ofs_y, ok_value, is_draw_line)）。
+    /// Calculates the vertical offset and divider for merged topology rows.
     pub fn merge_info_public(&self, value_list: &[CellValue], idx: usize) -> (f64, bool, bool) {
         self.merge_info(value_list, idx)
     }
@@ -1254,7 +1231,7 @@ impl KoiDraw {
         }
     }
 
-    /// 对应 `TopoOutbound.draw`。
+    /// Renders the outbound topology report.
     fn render_topo_outbound(&self) -> Result<Canvas> {
         let ls = self.cfg.linespace;
         let ctofs = self.cfg.ctofs as i64 - 7;
@@ -1406,7 +1383,7 @@ impl KoiDraw {
             .unwrap_or_default()
     }
 
-    /// 对应 `KoiDraw.draw_watermark`（非盲水印路径；shadow=True 时原版直接返回原图）。
+    /// Draws the configured watermark.
     pub(crate) fn draw_watermark(&self, img: &mut Canvas) -> Result<()> {
         let watermark = &self.cfg.image.watermark;
         if !watermark.enable {
@@ -1423,7 +1400,6 @@ impl KoiDraw {
             text += &format!(" UID:{uid}");
         }
         if watermark.shadow {
-            // 盲水印路径原版未实现（直接返回）
             return Ok(());
         }
         let wm_font = self.font.with_size(watermark.size);
@@ -1440,10 +1416,6 @@ impl KoiDraw {
             .unwrap_or([0, 0, 0]);
         let mut text_image = image::RgbaImage::new(wm_width, wm_height);
         let mut tc = Canvas::from_image(text_image);
-        // 原版 `text_draw.text((0, 0), watermark_text, rgba, font=font)`，其中
-        // `rgba = rgb + (int(watermark.alpha),)`：**必须把 alpha 写进透明底**，
-        // 否则 `draw_str` 只改 RGB、alpha 仍为 0，后面的 alpha_composite 什么也合不进去
-        // （此前水印配置看起来「完全没生效」就是这个原因）。
         let wm_alpha = watermark.alpha.clamp(0, 255) as u8;
         tc.draw_str_rgba(0, 0, &text, rgb, wm_alpha, &wm_font, wm_font.scaled().ascent());
         text_image = tc.into_image();
@@ -1463,7 +1435,7 @@ impl KoiDraw {
                 break;
             }
         }
-        // Image.alpha_composite(original, watermarks)
+        // Composite the watermark over the finished report.
         let img2 = std::mem::replace(img, Canvas::new(1, 1, [0, 0, 0, 0]));
         let mut base = img2.into_image();
         image::imageops::overlay(&mut base, &marks.into_image(), 0, 0);
@@ -1472,12 +1444,12 @@ impl KoiDraw {
     }
 }
 
-/// 双线性旋转（PIL `rotate(angle, expand=True, resample=BILINEAR)` 的近似实现）。
+/// Rotates the image with bilinear sampling and expands its bounds.
 pub fn rotate_bilinear(src: &image::RgbaImage, angle_deg: f32, fill: image::Rgba<u8>) -> image::RgbaImage {
     let (w, h) = (src.width() as f32, src.height() as f32);
     let theta = angle_deg.to_radians();
     let (sin_t, cos_t) = theta.sin_cos();
-    // 输出尺寸（PIL ceil 公式的常用近似）
+    // Round the output dimensions up to fit the rotated image.
     let nw = (w * cos_t.abs() + h * sin_t.abs()).ceil().max(1.0) as u32;
     let nh = (w * sin_t.abs() + h * cos_t.abs()).ceil().max(1.0) as u32;
     let (cx_in, cy_in) = (w / 2.0, h / 2.0);
@@ -1487,7 +1459,7 @@ pub fn rotate_bilinear(src: &image::RgbaImage, angle_deg: f32, fill: image::Rgba
         for ox in 0..nw {
             let dx = ox as f32 - cx_out;
             let dy = oy as f32 - cy_out;
-            // PIL rotate 为逆时针；y-down 屏幕坐标下用 -θ 的旋转矩阵做逆映射
+            // Map destination pixels back to the source in downward-positive coordinates.
             let sx = cos_t * dx + sin_t * dy + cx_in;
             let sy = -sin_t * dx + cos_t * dy + cy_in;
             if sx < -1.0 || sy < -1.0 || sx > w || sy > h {
@@ -1520,7 +1492,6 @@ pub fn rotate_bilinear(src: &image::RgbaImage, angle_deg: f32, fill: image::Rgba
 }
 
 fn safe_atof(s: &str) -> Option<f64> {
-    // 速度块数值：Python 直接持有 float；这里从字符串宽松解析
     let v = atof(s);
     if v == 0.0 && !s.chars().any(|c| c.is_ascii_digit()) {
         None
@@ -1533,18 +1504,18 @@ fn count_continuous(display: &[String], idx: usize) -> (usize, usize) {
     crate::export::helper::count_continuous_elements(display, idx)
 }
 
-/// Python `bisect.bisect_right`。
+/// Finds the insertion point after equal values.
 pub fn bisect_right(sorted: &[f64], x: f64) -> usize {
     sorted.partition_point(|v| *v <= x)
 }
 
-/// 对应 `get_clock_emoji`（当前小时）。
+/// Selects a clock emoji for the current time.
 pub fn clock_emoji_now() -> String {
     let hour = chrono::Local::now().hour12().1 as usize % 12;
     CLOCK_EMOJI_LIST[hour].to_string()
 }
 
-/// 本地时区名（原版是 Python `tzinfo` 的字符串；Rust 侧给 UTC 偏移形态）。
+/// Returns the local time zone name.
 pub fn local_tz_name() -> String {
     let now = chrono::Local::now();
     let offset = now.offset().local_minus_utc();
@@ -1553,7 +1524,7 @@ pub fn local_tz_name() -> String {
     format!("UTC{sign}{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
 }
 
-/// 对应 `get_footer(2)` 里的 `strftime("%Y-%m-%dT%H:%M:%S", localtime(t))`。
+/// Formats a timestamp in local time.
 fn chrono_local_format(timestamp: f64) -> String {
     use chrono::TimeZone;
     let secs = timestamp.trunc() as i64;

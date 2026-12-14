@@ -1,10 +1,4 @@
-//! Web 配置 API 的鉴权状态机（对应 `config_api.py` 的 `_AUTH_FAIL_STATE` 一族）。
-//!
-//! 语义逐项对齐原版：
-//! - 60 秒窗口内累计失败 8 次 → 锁定 300 秒；
-//! - 锁定触发时计数与窗口重置（原版在 `record` 里做）；
-//! - 清理条件：未在锁定期且最近一次失败已超出两个窗口；
-//! - 密码比较用常时时间等价（原版 `hmac.compare_digest` → Rust `subtle`）。
+//! Enforces Web API authentication and temporary lockouts.
 
 use std::collections::HashMap;
 
@@ -17,7 +11,7 @@ pub const AUTH_MAX_FAILURES: i64 = 8;
 /// 锁定时长（秒）。
 pub const AUTH_LOCK_SECONDS: f64 = 300.0;
 
-/// 单个客户端的失败状态（原版 `dict[str, dict[str, float | int]]` 的显式化）。
+/// Tracks failed authentication attempts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AuthFailState {
     count: i64,
@@ -48,13 +42,13 @@ impl AuthFailBook {
         Self::default()
     }
 
-    /// 原版 `_prune_auth_failures`：清掉「未锁定且最近失败超出两个窗口」的条目。
+    /// Discards expired failure records.
     pub fn prune(&mut self, now: f64) {
         self.states
             .retain(|_, state| !(state.lock_until <= now && state.last_failure <= now - (AUTH_WINDOW_SECONDS * 2.0)));
     }
 
-    /// 原版 `_lockout_seconds`：剩余锁定秒数（向上取整，至少 1；未锁定返回 0）。
+    /// Returns the remaining lockout duration in seconds.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn lockout_seconds(&self, client: &str, now: f64) -> i64 {
         let Some(state) = self.states.get(client) else {
@@ -66,7 +60,7 @@ impl AuthFailBook {
         (state.lock_until - now).ceil().max(1.0) as i64
     }
 
-    /// 原版 `_record_auth_failure`：窗口过期则重置；计数达上限则锁定并清零窗口。
+    /// Records a failed authentication attempt.
     pub fn record_failure(&mut self, client: &str, now: f64) {
         let stale = match self.states.get(client) {
             None => true,
@@ -91,7 +85,7 @@ impl AuthFailBook {
         self.states.insert(client.to_string(), state);
     }
 
-    /// 原版 `_clear_auth_failures`。
+    /// Clears failure history after successful authentication.
     pub fn clear(&mut self, client: &str) {
         self.states.remove(client);
     }
@@ -113,12 +107,7 @@ pub enum AuthOutcome {
     Unauthorized,
 }
 
-/// 原版 `auth_middleware` 的鉴权判定（不含 HTTP 细节）。
-///
-/// - 服务器未配置密码 → 拒绝服务（HTTP 层回 503）；
-/// - 锁定中 → [`AuthOutcome::Locked`]；
-/// - 常时时间比较通过 → [`AuthOutcome::Allow`] 并清空失败记录；
-/// - 否则记录失败 → [`AuthOutcome::Unauthorized`]。
+/// Checks the configured password and lockout state before granting access.
 pub fn authorize(
     book: &mut AuthFailBook,
     configured_password: &str,
@@ -127,7 +116,6 @@ pub fn authorize(
     now: f64,
 ) -> AuthOutcome {
     if configured_password.is_empty() {
-        // 与原版 503 分支对应；这里不区分错误类型，HTTP 层先检查空密码。
         return AuthOutcome::Unauthorized;
     }
     book.prune(now);
@@ -135,7 +123,6 @@ pub fn authorize(
     if retry_after > 0 {
         return AuthOutcome::Locked(retry_after);
     }
-    // 原版 hmac.compare_digest；两侧都转 bytes 后常时比较。
     let matched = input_password.as_bytes().ct_eq(configured_password.as_bytes()).into();
     if matched {
         book.clear(client);

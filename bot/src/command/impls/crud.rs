@@ -1,7 +1,4 @@
-//! `/get` `/set` `/del` —— 配置 CRUD。对应 Python `curd.py` 的消息指令部分。
-//!
-//! 底层走 `koipy_core::parser::yaml_path` 的 `YamlCommandExecutor`，
-//! 执行结果的文本形态逐字段复刻原版 `execute_cmd`。
+//! Handles configuration queries and edits by YAML path.
 
 use std::time::Instant;
 
@@ -12,10 +9,7 @@ use super::{format_time_cost, getargs, lang_text, pretty_json};
 use crate::command::{Action, MessageContext};
 use crate::state::AppState;
 
-/// 原版 `curd.execute_cmd`：在配置的原始映射上执行 `/get|set|del`。
-///
-/// `is_reload=true`（原版 `/set`）时把修改后的整个映射 `apply_patch` 回配置——
-/// 与原版一致，**只改内存不落盘**，落盘由「保存并重载」按钮（TG-04）负责。
+/// Runs a configuration command and optionally applies its changes in memory.
 pub(crate) fn execute_cmd(state: &AppState, cmd: &str, is_reload: bool) -> String {
     let started = Instant::now();
 
@@ -88,7 +82,7 @@ fn fail_text(state: &AppState, cmd: &str, started: &Instant, message: &str) -> S
     )
 }
 
-/// `msg.text.lstrip(" ").removeprefix(a).lstrip(" ")...` 的链式等价实现。
+/// Strips successive command prefixes and leading spaces.
 fn lstrip_removeprefix<'a>(text: &'a str, prefix: &str) -> &'a str {
     let stripped = text.trim_start_matches(' ');
     match stripped.strip_prefix(prefix) {
@@ -108,30 +102,25 @@ pub fn get_cfg(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     vec![Action::plain(execute_cmd(state, &cmd, false))]
 }
 
-/// `/set <路径> <值>` —— 覆写配置值（仅内存；落盘由回复附带的
-/// 「保存并重载」按钮链路完成，对照原版 `set_cfg` 附带 `ReloadCFG()` 按钮）。
+/// Updates a setting in memory and offers to save it.
 pub fn set_cfg(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     use crate::query::{Api, InlineButton};
     let args = getargs(&ctx.text, ' ');
     if args.len() < 3 {
         return vec![Action::plain(lang_text(state, "set_help"))];
     }
-    // 原版重建 `/set 路径 原始值`：值部分保留未切分的原始文本（可含空格与换行）。
+    // Preserve spacing and line breaks in the supplied value.
     let value_text = lstrip_removeprefix(
         lstrip_removeprefix(ctx.text.trim_start_matches(' '), &args[0]),
         &args[1],
     );
     let cmd = format!("{} {} {}", args[0], args[1], value_text);
     let text = execute_cmd(state, &cmd, true);
-    // 原版回复附带 ReloadCFG 按钮（进入「保存并重载」确认页）。
     let reload_btn = InlineButton::localized(&lang_text(state, "b_reload_conf"), Api::CFG_RELOAD_PAGE);
     vec![Action::keyboard(text, vec![vec![reload_btn]])]
 }
 
-/// `/del <路径>` —— 删除配置值。
-///
-/// 注意：与原版一致，`del_cfg` 调用 `execute_cmd` 时**没有**开 `is_reload`，
-/// 即 `/del` 只预览执行结果、不改配置（原版即是如此，复刻）。
+/// Previews a deletion without applying it to the configuration.
 pub fn del_cfg(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let args = getargs(&ctx.text, ' ');
     if args.len() < 2 {
@@ -240,7 +229,6 @@ mod tests {
         st.set_config_path(cfg_path.clone());
         st.set_data_dir(dir.clone());
 
-        // /set 只改内存，不落盘（原版行为，落盘由按钮负责）
         let _ = set_cfg(&ctx("/set $.bot.antiGroup true"), &st);
         assert!(st.config().bot.antiGroup);
         let on_disk = std::fs::read_to_string(&cfg_path).expect("读回失败");
@@ -254,7 +242,6 @@ mod tests {
         let st = state();
         let body = only_text(del_cfg(&ctx("/del $.bot.antiGroup"), &st));
         assert!(body.contains("成功"), "实际: {body}");
-        // 原版 /del 不 apply：配置保持不变
         assert!(!st.config().bot.antiGroup);
         assert!(
             st.config()

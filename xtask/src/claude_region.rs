@@ -1,14 +1,4 @@
-//! 更新 Claude 支持区域列表（`resources/scripts/Claude-supported-regions.json`）。
-//!
-//! 移植自 `utils/tools/update_claude_region.py`：
-//! 1. 拉取 pycountry 的 iso3166-1.json（国家代码 + 名称 + flag emoji）
-//! 2. 拉取 Anthropic 支持页，解析出支持区域文本列表
-//! 3. 区域名 -> alpha_2（`name` 子串匹配 / `official_name` / `common_name` 精确匹配）
-//! 4. 写出 `{alpha_2: flag}` 映射
-//!
-//! 有意偏离：原版 lxml + 固定 xpath，这里用 scraper + CSS 选择器 `#main-content article ul li div p`
-//! （同一批元素；页面结构变动时两个实现同样需要人工核对）。
-//! 该 JSON 未被 Git 跟踪（运行时资源），字节格式不要求与 Python 一致。
+//! Generates a JSON map of region codes to flag emoji for regions where Claude is available.
 
 use std::fs;
 use std::path::PathBuf;
@@ -97,7 +87,7 @@ pub fn run(action: ClaudeRegionAction) -> anyhow::Result<()> {
     }
 }
 
-/// 解析支持页，提取区域文本列表（对应原版 xpath 的 `<ul><li><div><p>` 文本）。
+/// Extracts nonempty region names from Anthropic's support page.
 pub fn extract_support_regions(html: &str) -> Vec<String> {
     use scraper::{Html, Selector};
     let document = Html::parse_document(html);
@@ -111,9 +101,7 @@ pub fn extract_support_regions(html: &str) -> Vec<String> {
         .collect()
 }
 
-/// 区域名 -> (alpha_2, flag)。
-/// 匹配规则对齐原版：`region in name`（子串）或 `official_name == region` 或 `common_name == region`；
-/// 找不到时 alpha_2 = "no match region: {region}"、flag = ""（原版占位行为）。
+/// Maps each region name to its ISO code and flag, using a placeholder for unmatched names.
 pub fn match_regions(entries: &[Value], regions: &[String]) -> Vec<(String, String)> {
     regions
         .iter()

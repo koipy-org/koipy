@@ -1,10 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! DRAW-01/02 差分测试：以 Python oracle（`tests/oracle/draw_oracle.py`）生成的
-//! 基线（`tests/../../tests/fixtures/draw_baseline.json`）逐值比对布局计算。
-//!
-//! 文本宽度用基线里的 PIL 度量表（`meter`）注入，从而让 Rust 侧复现与
-//! PIL 完全相同的布局公式结果；字体栅格本身不在本测试范围内。
+//! Checks report formatting and layout against saved examples.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -176,8 +172,6 @@ fn ints(v: &Value) -> Vec<i64> {
     v.as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect()
 }
 
-// ---------------- 纯函数差分 ----------------
-
 #[test]
 fn differential_atof() {
     for case in baseline()["atof"].as_array().unwrap() {
@@ -218,8 +212,6 @@ fn differential_pick_representative() {
             "skip-placeholders" => assert_eq!(got.as_deref(), Some("3.2ms")),
             "all-placeholder" => assert_eq!(got.as_deref(), Some("N/A")),
             "empty" => assert_eq!(got, None),
-            // Python `_pick_representative_value(["",""])` 落到 default（由调用方提供），
-            // Rust 约定 None = 整格占位、调用方补 default，语义等价。
             "none-list" => assert_eq!(got, None),
             other => panic!("未知用例 {other}"),
         }
@@ -261,8 +253,6 @@ fn differential_unlock_stats() {
         assert_eq!(*n, exp[k0.as_str()].as_i64().unwrap(), "unlock_stats[{k0}]");
     }
 }
-
-// ---------------- merge 逻辑差分 ----------------
 
 fn merge_groups() -> HashMap<&'static str, Vec<CellValue>> {
     HashMap::from([
@@ -349,8 +339,6 @@ fn differential_merge_info() {
     }
 }
 
-// ---------------- KoiDraw 布局差分 ----------------
-
 #[test]
 fn differential_koi_basic_layout() {
     let kd = make_koi(
@@ -423,8 +411,6 @@ fn differential_hit_color() {
         );
     }
 }
-
-// ---------------- Pro 布局差分 ----------------
 
 fn assert_layout(got: &ProDraw, exp: &Value, tag: &str) {
     assert_eq!(got.inner.get_key_list(), strings(&exp["key_list"]), "{tag} key_list");

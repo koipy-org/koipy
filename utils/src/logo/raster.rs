@@ -1,11 +1,8 @@
-//! logo 绘制用的小型栅格原语：对应各 `utils/logo/*.py` 里用到的
-//! `ImageDraw.polygon` / `rounded_rectangle` / `ImageFilter.MaxFilter` /
-//! `ImageOps.mirror` 等子集。与 PIL 不做像素级一致（感知阈值即可）。
+//! Provides raster drawing and image storage for protocol logos.
 
 use image::{Rgba, RgbaImage};
 
-/// 多边形扫描线填充（even-odd），坐标为 f32 画布坐标。
-/// 对应 `ImageDraw.polygon(xy, fill=...)`。
+/// Draws a polygon from its vertices.
 pub fn polygon(img: &mut RgbaImage, pts: &[(f32, f32)], color: [u8; 4]) {
     if pts.len() < 2 {
         return;
@@ -41,8 +38,7 @@ pub fn polygon(img: &mut RgbaImage, pts: &[(f32, f32)], color: [u8; 4]) {
     }
 }
 
-/// 实心椭圆，对应 `ImageDraw.ellipse(bbox, fill=...)`（bbox 为外接矩形）。
-/// 用于 miu 的 `_stroke`：在每个顶点画一个半径为 `width/2` 的圆。
+/// Draws an ellipse within the specified bounds.
 pub fn ellipse(img: &mut RgbaImage, x1: f64, y1: f64, x2: f64, y2: f64, color: [u8; 4]) {
     let cx = (x1 + x2) / 2.0;
     let cy = (y1 + y2) / 2.0;
@@ -67,8 +63,7 @@ pub fn ellipse(img: &mut RgbaImage, x1: f64, y1: f64, x2: f64, y2: f64, color: [
     }
 }
 
-/// 粗折线，对应 `ImageDraw.line(points, fill=..., width=...)`：按「到线段的距离
-/// ≤ width/2」填充。PIL 的 `joint="curve"` 圆角由调用方在顶点补圆（见 miu `_stroke`）近似。
+/// Draws a stroke between points.
 pub fn line(img: &mut RgbaImage, points: &[(f64, f64)], width: f64, color: [u8; 4]) {
     if points.len() < 2 {
         return;
@@ -101,7 +96,7 @@ pub fn line(img: &mut RgbaImage, points: &[(f64, f64)], width: f64, color: [u8; 
     }
 }
 
-/// 圆角矩形，对应 `ImageDraw.rounded_rectangle(bbox, radius=r, fill=..., outline=..., width=...)`。
+/// Draws a rectangle with rounded corners.
 #[allow(clippy::too_many_arguments)]
 pub fn rounded_rectangle(
     img: &mut RgbaImage,
@@ -143,8 +138,6 @@ fn quadrant(
     top: bool,
     color: [u8; 4],
 ) {
-    // 圆角弧心在内侧角（对应 PIL rounded_rectangle：角弧与两条边相切）。
-    // 象限框为 radius×radius，故弧心即内侧角。
     let cx = if left { x1 + radius } else { x2 - radius };
     let cy = if top { y1 + radius } else { y2 - radius };
     for y in y1..y2 {
@@ -245,8 +238,7 @@ fn put(img: &mut RgbaImage, x: i64, y: i64, color: [u8; 4]) {
     img.put_pixel(x as u32, y as u32, Rgba(color));
 }
 
-/// alpha 通道的最大值滤波，对应 `alpha.filter(ImageFilter.MaxFilter(size))`。
-/// `size` 为奇数方块核。
+/// Expands the alpha mask using the maximum neighboring opacity.
 pub fn max_filter_alpha(img: &RgbaImage, size: u32) -> RgbaImage {
     let (w, h) = img.dimensions();
     let k = (size / 2) as i64;
@@ -270,11 +262,10 @@ pub fn max_filter_alpha(img: &RgbaImage, size: u32) -> RgbaImage {
     out
 }
 
-/// 垂直线性渐变，对应 logo/surge.py 的 `create_gradient`。
+/// Draws a vertical color gradient.
 pub fn vertical_gradient(width: u32, height: u32, top: [u8; 4], bottom: [u8; 4]) -> RgbaImage {
     let mut img = RgbaImage::new(width.max(1), height.max(1));
     for y in 0..img.height() {
-        // Python: Image.composite(bottom, top, mask)，mask=255 处取 bottom
         let t = y as f64 / height.max(1) as f64;
         let blend = |a: u8, b: u8| -> u8 { (a as f64 * (1.0 - t) + b as f64 * t).round() as u8 };
         for x in 0..img.width() {
@@ -293,17 +284,17 @@ pub fn vertical_gradient(width: u32, height: u32, top: [u8; 4], bottom: [u8; 4])
     img
 }
 
-/// `ImageOps.mirror`：水平镜像。
+/// Flips the image horizontally.
 pub fn mirror(img: &RgbaImage) -> RgbaImage {
     image::imageops::flip_horizontal(img)
 }
 
-/// LANCZOS 降采样近似（image crate 用 CatmullRom，已批准差异候选）。
+/// Resizes the image with Catmull-Rom interpolation.
 pub fn resize_lanczos(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
     image::imageops::resize(img, w.max(1), h.max(1), image::imageops::FilterType::CatmullRom)
 }
 
-/// 读取 PNG（对应 `Image.open(...).convert("RGBA")`）。
+/// Loads a PNG image from disk.
 pub fn load_png(path: &std::path::Path) -> crate::Result<RgbaImage> {
     let img = image::ImageReader::open(path)
         .and_then(|r| {
@@ -314,7 +305,7 @@ pub fn load_png(path: &std::path::Path) -> crate::Result<RgbaImage> {
     Ok(img.to_rgba8())
 }
 
-/// 保存 PNG（对应 `img.save(cache_file)`，目录不存在则创建）。
+/// Saves a rendered logo as a PNG.
 pub fn save_png(img: &RgbaImage, path: &std::path::Path) -> crate::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| crate::Error::io(dir.to_path_buf(), e))?;
@@ -403,7 +394,6 @@ mod tests {
     fn rounded_rectangle_rounds_corners() {
         let mut img = RgbaImage::new(20, 20);
         rounded_rectangle(&mut img, 0, 0, 19, 19, 6, Some([0, 0, 255, 255]), None, 0);
-        // 四角应被圆角裁掉（对应 PIL rounded_rectangle）
         assert_eq!(img.get_pixel(0, 0).0[3], 0);
         assert_eq!(img.get_pixel(19, 19).0[3], 0);
         // 边中点与内部实心

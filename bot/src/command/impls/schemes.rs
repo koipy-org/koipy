@@ -1,13 +1,4 @@
-//! `miaospeed://` 深链处理，对应 Python `bot/impl/schemes/`。
-//!
-//! 原版分三块：
-//! - `constants.py`：scheme 名称常量；
-//! - `route.py`：scheme 分派（`parse_scheme`）；
-//! - `miaospeed.py`：`miaospeed://` 负载的解码与 [`MiaoSpeedSlave`] 构造。
-//!
-//! 本文件移植**纯计算**部分（scheme 识别、base64+JSON 解码、`gen_ms_server`）
-//! 并接上消息分发：`miaospeed://` 深链 → 解析 → 追加临时后端到配置（仅内存，
-//! 对应原版 `CONFIG.slaveConfig.slaves.append`）→ 回复带「永久保存」按钮。
+//! Parses backend registration links and prepares configuration changes.
 
 use koipy_core::config::MiaoSpeedSlave;
 use koipy_core::miaospeed::MiaoSpeedSchemeData;
@@ -18,34 +9,24 @@ use crate::command::{Action, MessageContext};
 use crate::query::{Api, InlineButton};
 use crate::state::AppState;
 
-/// 对应 `constants.py::MIAOSPEED_SCHEME_NAME`。
+/// URL scheme for Miaospeed registration links.
 pub const MIAOSPEED_SCHEME_NAME: &str = "miaospeed://";
 
-/// 对应 `route.py::REGISTERED_SCHEME_NAMES`。
+/// URL schemes handled by the bot.
 pub const REGISTERED_SCHEME_NAMES: &[&str] = &[MIAOSPEED_SCHEME_NAME];
 
-/// 该消息文本是否以已注册的 scheme 开头。
-///
-/// 对应原版 `loader.py` 里注册 scheme handler 用的
-/// `prefix_filter(MIAOSPEED_SCHEME_NAME)`（前缀判定）。
+/// Checks whether a message starts with a registered scheme.
 pub fn is_scheme_message(text: &str) -> bool {
     REGISTERED_SCHEME_NAMES.iter().any(|name| text.starts_with(name))
 }
 
-/// 对应 `route.py`：`str(message.text.split("://")[0]) + "://"`。
-///
-/// 文本里没有 `://` 时，Python 的 `split` 仍返回整串，因此结果是 `text + "://"`。
+/// Extracts the URL scheme from a message.
 pub fn scheme_of(text: &str) -> String {
     let head = text.split("://").next().unwrap_or("");
     format!("{head}://")
 }
 
-/// 对应 `miaospeed_handler` 的解码部分：去掉（最多两层）scheme 前缀
-/// → base64 解码 → UTF-8 → JSON。
-///
-/// 原版用 `str.removeprefix` 连做两次，因此 `miaospeed://miaospeed://<payload>`
-/// 与 `miaospeed://<payload>` 都能解析。解码 / UTF-8 / JSON 任一步失败返回
-/// `None`（原版会抛异常中断 handler）。
+/// Decodes the registration payload from a backend link.
 pub fn decode_payload(text: &str) -> Option<Value> {
     let uri = text.strip_prefix(MIAOSPEED_SCHEME_NAME).unwrap_or(text);
     let payload = uri.strip_prefix(MIAOSPEED_SCHEME_NAME).unwrap_or(uri);
@@ -59,11 +40,7 @@ pub fn tmp_slave_comment(state: &AppState, slave_num: usize) -> String {
     state.language().text("tmp_slave", &[(slave_num + 1).to_string()])
 }
 
-/// 对应 `miaospeed.py::gen_ms_server` 的字段构造部分。
-///
-/// 与原版的差异：`comment`（原版内部用 `lang.tmp_slave` 渲染）作为参数传入，
-/// 让本函数保持纯粹、可离线单测；调用方用 [`tmp_slave_comment`] 生成。
-/// `id` 对应 `uuid.uuid4().hex`（32 位小写十六进制，随机）。
+/// Builds a backend configuration from decoded link data.
 pub fn gen_ms_server(data: &Value, comment: String) -> MiaoSpeedSlave {
     let scheme = MiaoSpeedSchemeData::from_obj(data);
     let mut slave = MiaoSpeedSlave {
@@ -73,12 +50,10 @@ pub fn gen_ms_server(data: &Value, comment: String) -> MiaoSpeedSlave {
         address: Some(scheme.Binder.clone()),
         ..MiaoSpeedSlave::default()
     };
-    // 原版：`if ms_data.MiaoKoSignedTLS: ms.tls = True; ms.skipCertVerify = True`。
     if scheme.MiaoKoSignedTLS {
         slave.tls = true;
         slave.skipCertVerify = true;
     }
-    // 原版：`if ms_data.Path: ms.path = ms_data.Path`（空串保持默认 `None`）。
     if !scheme.Path.is_empty() {
         slave.path = Some(scheme.Path.clone());
     }
@@ -95,21 +70,17 @@ pub fn build_ms_slave(text: &str, state: &AppState) -> Option<MiaoSpeedSlave> {
     Some(gen_ms_server(&data, comment))
 }
 
-/// Python `str()` 对布尔值的呈现（`True`/`False`）。
+/// Formats a boolean as `True` or `False`.
 fn py_bool(value: bool) -> String {
     if value { "True" } else { "False" }.to_string()
 }
 
-/// Python `str()` 对可空字符串的呈现（`None` 或原值）。
+/// Formats an optional string with `None` for missing values.
 fn py_opt_str(value: Option<&str>) -> String {
     value.unwrap_or("None").to_string()
 }
 
-/// Python `str(dict)` / `repr` 的等价实现（用于 `Received data:` 调试回显）。
-///
-/// 仅覆盖 JSON 值形态（dict/list/str/int/float/bool/null）。**已知差异**：serde_json
-/// 未开 `preserve_order` 时对象键按字典序迭代，原版按 JSON 原始顺序 —— 仅影响该
-/// 调试回显的键序，不影响功能。
+/// Formats values for the backend registration preview.
 fn python_repr(value: &Value) -> String {
     match value {
         Value::Null => "None".to_string(),
@@ -133,9 +104,7 @@ fn python_repr(value: &Value) -> String {
     }
 }
 
-/// 把临时后端追加到配置（仅内存），对应原版 `CONFIG.slaveConfig.slaves.append(ms)`。
-///
-/// 原版此时**不落盘**——「永久保存」由回复附带的按钮（`Api.cfg_reload_page`）触发。
+/// Adds a temporary backend until the user saves the configuration.
 fn append_temp_slave(state: &AppState, slave: &MiaoSpeedSlave) {
     let Ok(slave_value) = serde_yaml::to_value(slave) else {
         tracing::error!("临时后端序列化失败，未写入配置");
@@ -149,15 +118,7 @@ fn append_temp_slave(state: &AppState, slave: &MiaoSpeedSlave) {
     state.replace_config(config);
 }
 
-/// 对应 `route.py::parse_scheme` + `miaospeed.py::miaospeed_handler`。
-///
-/// 未注册的 scheme 回 `lang.scheme_not_found`；`miaospeed://` 依次产出：
-/// 1. 调试回显（原版 `Received data: \n\n \`{dict}\``）；
-/// 2. 追加临时后端到配置（仅内存）；
-/// 3. `lang.tmp_slave2` 详情 + 「永久保存」按钮（`Api.cfg_reload_page`）。
-///
-/// 接线点：`bot/src/telegram/mod.rs::handle_update` 的 `NewMessage` 分支
-/// （`Ignore(NotACommand)` 且 [`is_scheme_message`] 且发送者为管理员）。
+/// Routes a link by its registered scheme.
 pub fn parse_scheme(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let scheme = scheme_of(&ctx.text);
     if !REGISTERED_SCHEME_NAMES.contains(&scheme.as_str()) {
@@ -169,10 +130,9 @@ pub fn parse_scheme(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     Vec::new()
 }
 
-/// `miaospeed://` 深链的消息分发（原版 `miaospeed_handler` 的消息侧部分）。
+/// Prepares the registration response for a Miaospeed link.
 fn miaospeed_actions(text: &str, state: &AppState) -> Vec<Action> {
     let Some(data) = decode_payload(text) else {
-        // 原版解码失败会抛异常中断 handler（无回复）；这里回一条错误提示，避免静默。
         tracing::warn!("miaospeed:// 负载解析失败");
         return vec![Action::plain(lang_text(state, "error"))];
     };
@@ -198,7 +158,7 @@ fn miaospeed_actions(text: &str, state: &AppState) -> Vec<Action> {
     vec![Action::plain(debug), Action::keyboard(text_detail, vec![vec![button]])]
 }
 
-/// 对应 `uuid.uuid4().hex`：16 字节随机数按 uuid4 置版本位后编码成 32 位十六进制。
+/// Generates a random UUID without separators.
 fn uuid4_hex() -> String {
     use rand::RngCore;
     use std::fmt::Write as _;
@@ -246,12 +206,11 @@ mod tests {
         AppState::new(KoiConfig::default(), builtin_language())
     }
 
-    /// Python 实测：`base64.b64encode(json.dumps(d).encode())`，d 见下。
+    /// Encoded registration link for the test backend.
     const PAYLOAD: &str = "eyJUb2tlbiI6ICJ0b2sxMjMiLCAiQmluZGVyIjogImV4YW1wbGUuY29tOjQ0MyIsICJNaWFvS29TaWduZWRUTFMiOiB0cnVlLCAiUGF0aCI6ICIvbXMifQ==";
 
     #[test]
     fn scheme_of_matches_python_split() {
-        // Python: `str(t.split("://")[0]) + "://"`。
         assert_eq!(scheme_of("miaospeed://abc"), "miaospeed://");
         assert_eq!(scheme_of("miaospeed://miaospeed://abc"), "miaospeed://");
         assert_eq!(scheme_of("hello"), "hello://");
@@ -289,9 +248,6 @@ mod tests {
 
     #[test]
     fn gen_ms_server_builds_expected_fields() {
-        // Python 实测（CONFIG.slaveConfig.slaves 有 7 项 → 序号 8）：
-        //   comment='临时本地后端8号', token='tok123', address='example.com:443',
-        //   tls=True, skipCertVerify=True, path='/ms', id 为 32 位小写十六进制。
         let data = json!({
             "Token": "tok123",
             "Binder": "example.com:443",
@@ -314,7 +270,6 @@ mod tests {
 
     #[test]
     fn gen_ms_server_defaults_on_empty_data() {
-        // Python 实测：空 dict → token='', address='', tls=True, skip=True, path=None。
         let slave = gen_ms_server(&json!({}), "临时本地后端1号".to_string());
         assert_eq!(slave.token.as_deref(), Some(""));
         assert_eq!(slave.address.as_deref(), Some(""));
@@ -325,7 +280,6 @@ mod tests {
 
     #[test]
     fn gen_ms_server_respects_disabled_signed_tls_and_absent_path() {
-        // Python 实测：MiaoKoSignedTLS=False 且无 Path → tls=True（默认）、path=None。
         let data = json!({ "Token": "t2", "Binder": "h", "MiaoKoSignedTLS": false });
         let slave = gen_ms_server(&data, "x".to_string());
         assert!(slave.tls);
@@ -335,7 +289,6 @@ mod tests {
 
     #[test]
     fn tmp_slave_comment_renders_one_based_number() {
-        // Python 实测：loc_text(lang.tmp_slave, 8) == '临时本地后端8号'。
         assert_eq!(tmp_slave_comment(&state(), 7), "临时本地后端8号");
         assert_eq!(tmp_slave_comment(&state(), 0), "临时本地后端1号");
     }
@@ -353,7 +306,6 @@ mod tests {
 
     #[test]
     fn parse_scheme_reports_unknown_scheme() {
-        // Python: scheme 'http://' 不在 REGISTERED_SCHEME_NAMES → lang.scheme_not_found。
         let actions = parse_scheme(&ctx("http://example.com"), &state());
         match actions.into_iter().next() {
             Some(Action::Reply { text, .. }) => assert_eq!(text, "无法处理此URI"),

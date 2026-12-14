@@ -1,4 +1,4 @@
-//! 字体加载与文本度量：对应 `ImageFont.truetype` + `draw.textlength`（Basic 布局）。
+//! Loads fonts and measures report text.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,20 +13,12 @@ type FontEntry = (Arc<FontVec>, Arc<Vec<u8>>);
 /// 路径 → 已解析字体。
 type FontCache = HashMap<PathBuf, FontEntry>;
 
-/// 进程级字体缓存。
-///
-/// 一次出图原先会读盘并解析同一份 7.3 MB 字体最多三次（主字体、构造期的
-/// `TextMeter`、水印派生字号）。字号只是 `PxScaleFont` 的缩放视图，字体数据本身
-/// 与字号无关，因此按路径共享一份即可。缓存只存成功解析的结果，
-/// 资源包/字体文件后续替换不会写入脏数据。
+/// Shares parsed fonts across report renders.
 static FONT_CACHE: OnceLock<Mutex<FontCache>> = OnceLock::new();
 
-/// 文本度量抽象。
-///
-/// 布局计算全部经由该 trait，差分测试可注入「Python PIL 量得的宽度」
-/// 来逐值比对布局公式，而不依赖栅格差异。
+/// Measures text for layout calculations.
 pub trait TextMeter {
-    /// 对应 `KoiDraw.text_width`：`int(draw.textlength(text))`。
+    /// Returns the width of rendered text.
     fn text_width(&self, text: &str) -> i64;
 
     /// `font.size`（即 frontsize）。
@@ -53,11 +45,7 @@ impl KoiFont {
         }
     }
 
-    /// 对应 `ImageFont.truetype(path, size)`。失败时返回错误
-    /// （原版回退到 PIL 位图默认字体，属于配置错误场景，这里显式报错）。
-    ///
-    /// 命中进程级缓存时既不读盘也不解析。未命中时先释放锁再解码，避免
-    /// 一个慢 I/O 阻塞其它并发出图任务。
+    /// Loads the requested font.
     pub fn load(path: impl AsRef<Path>, size: i64) -> Result<Self> {
         let path = path.as_ref();
         let cache = FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -86,19 +74,7 @@ impl KoiFont {
         Ok(Self::from_font_vec(font, data, size))
     }
 
-    /// 缩放视图（生命周期绑定到 `&self`）。
-    ///
-    /// ⚠️ 这里**不能**直接 `font.as_scaled(size)`：ab_glyph 的 [`PxScale`] 语义是
-    /// 「ascent + descent 的总高度」，而 PIL/FreeType 的 `size`（`ImageFont.truetype(f, size)`）
-    /// 是 **em 方框的像素高度**。两者差一个 `height_unscaled / units_per_em` 系数
-    /// （本字体 hhea 1060/-340、unitsPerEm 1000 → 1.4 倍）。
-    ///
-    /// 用 `as_scaled(size)` 的实际后果（实测）：
-    /// - 字形只按 38/1400 缩放 → em 只有 27px，比原版小 28.6%（整图宽度 1056 vs 1497）；
-    /// - `ascent()` 只有 28.8px（PIL 41px）→ baseline 偏上约 12px，
-    ///   表格里文字看着「贴着上半行、不居中」（FIX-009）。
-    ///
-    /// 因此按 PIL 语义换算：`scale = size × height_unscaled / units_per_em`。
+    /// Scales the font to the requested size.
     pub fn scaled(&self) -> PxScaleFont<&FontVec> {
         let units_per_em = self.font.units_per_em().unwrap_or(1000.0);
         let height = self.font.height_unscaled();
@@ -113,7 +89,7 @@ impl KoiFont {
         }
     }
 
-    /// 对应 `font.getbbox(text)` 的 `(x1, y1)`（右/下边界，原版直接当宽高用）。
+    /// Returns the right and bottom edges of the text bounds.
     pub fn text_bbox_bottom_right(&self, text: &str) -> (i64, i64) {
         let scaled = self.scaled();
         let mut pen = 0.0f32;
@@ -130,7 +106,7 @@ impl KoiFont {
         (right as i64, bottom as i64)
     }
 
-    /// 对应 `font.getlength` 的浮点值（逐字符 advance 求和，Basic 布局无 kerning）。
+    /// Measures text advance with fractional precision.
     pub fn text_length_f(&self, text: &str) -> f64 {
         let scaled = self.scaled();
         let mut total = 0.0f64;
@@ -180,17 +156,11 @@ mod tests {
 
     const FONT: &[u8] = include_bytes!("../../../resources/alibaba-Regular.otf");
 
-    /// 回归（FIX-009）：`size` 必须按 **PIL 的 em 语义**缩放。
-    ///
-    /// `as_scaled(size)` 是 ab_glyph 的「ascent+descent 高度」语义，本字体
-    /// （hhea 1060/-340，unitsPerEm 1000）会让字形只有 71.4% 大、ascent 只有 28.8px，
-    /// 于是整图偏窄、文字偏上（表格里看着不居中）。
+    /// Checks that the requested size scales the font's em square.
     #[test]
     fn scaled_matches_pil_em_semantics() {
         let font = KoiFont::from_bytes(FONT.to_vec(), 38).unwrap();
         let scaled = font.scaled();
-        // 基准值来自原版：`ImageFont.truetype(f, 38).getmetrics() == (41, 13)`
-        // （FreeType 会把 40.28 / 12.92 四舍五入到整数像素）。
         assert!(
             (scaled.ascent() - 41.0).abs() <= 1.0,
             "ascent 应≈41（PIL），实际 {}",

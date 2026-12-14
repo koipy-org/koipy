@@ -1,4 +1,4 @@
-//! 订阅采集器，对应 Python `utils/collector.py::SubCollector`。
+//! Downloads subscription content and reads usage metadata.
 
 use std::time::Duration;
 
@@ -9,26 +9,26 @@ use crate::config::{AgeCfg, KoiConfig, NetworkCfg, SubConverterCfg};
 use crate::safe::decrypt_age_if_needed;
 use crate::types::subinfo::SubInfo;
 
-/// 订阅下载的大小上限：50 MiB（原版 `52428800`）。
+/// Maximum subscription body size.
 pub const SUB_SIZE_LIMIT: usize = 52428800;
 
 const DEFAULT_SUB_UA: &str = "ClashMetaForAndroid/2.8.9.Meta Mihomo/0.16 Clash-verge/1.7.5";
 
-/// `get_sub_config` 的三种返回形态，对应 Python 返回 bytes / True / False。
+/// Outcome of fetching a subscription.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubConfigResult {
-    /// 订阅内容（原版返回 bytes）。
+    /// Subscription bytes returned in memory.
     Data(Vec<u8>),
-    /// 已写入 `save_path`（原版返回 True）。
+    /// Subscription saved to disk.
     Saved,
-    /// 失败（原版返回 False）。
+    /// Failed subscription download.
     Failed,
 }
 
 /// 订阅采集器，默认采集 clash 配置文件。
 #[derive(Debug)]
 pub struct SubCollector {
-    /// 有序 header 列表（原版是 dict，注入 age publicKey header 时追加在后面）。
+    /// HTTP headers used for subscription requests.
     pub headers: Vec<(String, String)>,
     pub subcvt_conf: Option<SubConverterCfg>,
     pub sub_age: Option<AgeCfg>,
@@ -38,7 +38,7 @@ pub struct SubCollector {
 }
 
 impl SubCollector {
-    /// 对应 `__init__`：在下载订阅前读取订阅转换配置（subconverter）。
+    /// Creates a subscription collector.
     pub fn new(suburl: &str, config: Option<&KoiConfig>) -> Self {
         let mut headers = vec![("user-agent".to_string(), DEFAULT_SUB_UA.to_string())];
         let mut subcvt_conf = None;
@@ -68,7 +68,6 @@ impl SubCollector {
         let cvt_url = if raw_url.contains("target=") {
             raw_url.clone()
         } else {
-            // Python: sub_convert(self.raw_url, self.subcvt_conf)，conf 为 None 时返回 ''
             subcvt_conf
                 .as_ref()
                 .map_or_else(String::new, |conf| crate::cleaner::sub_convert(&raw_url, conf))
@@ -84,7 +83,7 @@ impl SubCollector {
         }
     }
 
-    /// 对应 `_local_subconvet_target`。
+    /// Determines the target format for local conversion.
     pub fn local_subconvet_target(&self) -> String {
         let Some(conf) = &self.subcvt_conf else {
             return "ClashMeta".to_string();
@@ -98,7 +97,7 @@ impl SubCollector {
         "ClashMeta".to_string()
     }
 
-    /// 对应 `_decrypt_age_if_needed`：解密失败时返回 `None`（原版返回 False）。
+    /// Decrypts the subscription when it uses age encryption.
     fn decrypt_age_if_needed(&self, data: Vec<u8>) -> Option<Vec<u8>> {
         let Some(age) = &self.sub_age else {
             return Some(data);
@@ -115,7 +114,7 @@ impl SubCollector {
         }
     }
 
-    /// 把 header 列表转成 reqwest 的 HeaderMap；非法键值对应原版请求时抛错。
+    /// Builds the HTTP header map for a request.
     fn header_map(&self) -> CollectorResult<HeaderMap> {
         let mut map = HeaderMap::new();
         for (name, value) in &self.headers {
@@ -142,7 +141,7 @@ impl SubCollector {
             .map_err(|e| CollectorError::Http(format!("client build failed: {e}")))
     }
 
-    /// 对应 `get_site_title`：抓站点标题，失败回退二级域名。
+    /// Extracts the site title from the response.
     pub async fn get_site_title(&self, proxy: Option<&str>) -> String {
         let Ok(client) = self.build_client(5, proxy) else {
             return String::new();
@@ -189,15 +188,11 @@ impl SubCollector {
         domain_title
     }
 
-    /// 对应 `get_sub_traffic`：拉订阅响应头，解析 `subscription-userinfo`。
-    ///
-    /// 返回 `Ok(None)` 表示超时 / 连接失败（原版返回 None）；
-    /// `Err` 对应原版会继续向外抛的异常（非法 header 数值等）。
+    /// Fetches subscription traffic and expiry information.
     pub async fn get_sub_traffic(&self, proxy: Option<&str>) -> CollectorResult<Option<SubInfo>> {
         let client = match self.build_client(20, proxy) {
             Ok(client) => client,
             Err(error) => {
-                // 原版连接失败路径：ClientConnectorError → None
                 tracing::warn!("{error}");
                 return Ok(None);
             }
@@ -238,14 +233,11 @@ impl SubCollector {
         } else {
             Some(site_url.to_string())
         };
-        // Python 侧：header 缺失/为空 → 0，存在 → int(值)，非法值外抛 ValueError
         sub_info.update_interval = Some(parse_update_interval(update_interval_raw)?);
         Ok(Some(sub_info))
     }
 
-    /// 对应 `get_sub_config`：下载订阅内容（含大小限制 / age 解密 / 本地转换 / 回退）。
-    ///
-    /// 2.1.1 起入口回退到 `network.httpProxy`，且回退重试保留 `save_path` 与 `proxy`。
+    /// Fetches subscription data for use in memory or on disk.
     pub async fn get_sub_config(
         &mut self,
         save_path: Option<&str>,
@@ -306,7 +298,7 @@ impl SubCollector {
         }
     }
 
-    /// 对应下载成功后的 age 解密 + 本地转换分发逻辑。
+    /// Processes subscription data after download.
     fn after_download(&self, data: Vec<u8>) -> CollectorResult<SubConfigResult> {
         let Some(data) = self.decrypt_age_if_needed(data) else {
             return Ok(SubConfigResult::Failed);
@@ -330,7 +322,7 @@ impl SubCollector {
     }
 }
 
-/// 对应 `safe_read`：content-length 预检 + 流式累计，超限返回 `Failed`。
+/// Reads the response body within the size limit.
 async fn read_body(response: reqwest::Response, save_path: Option<&str>) -> CollectorResult<SubConfigResult> {
     if let Some(length) = response.content_length()
         && length as usize > SUB_SIZE_LIMIT
@@ -387,10 +379,7 @@ async fn read_body(response: reqwest::Response, save_path: Option<&str>) -> Coll
     Ok(SubConfigResult::Data(data))
 }
 
-/// 对应 `get_sub_traffic` 里 `subscription-userinfo` 的解析：
-/// `k=v; k=v` → 映射 → `SubInfo::from_obj`。
-///
-/// 与原版一致：`=` 缺失的段跳过；空值当 0.0；非数字值报错（原版抛 ValueError）。
+/// Parses traffic counters and expiry from the subscription user info header.
 pub fn parse_userinfo_header(header: &str) -> CollectorResult<SubInfo> {
     let mut info2 = serde_json::Map::new();
     info2.insert("upload".to_string(), serde_json::json!(0.0f64));
@@ -419,7 +408,7 @@ pub fn parse_userinfo_header(header: &str) -> CollectorResult<SubInfo> {
     Ok(SubInfo::from_obj(&serde_json::Value::Object(info2)))
 }
 
-/// 对应 `int(update_interval) if update_interval else 0`。
+/// Parses the subscription refresh interval.
 pub fn parse_update_interval(raw: Option<&str>) -> CollectorResult<i64> {
     match raw {
         None | Some("") => Ok(0),
@@ -430,8 +419,7 @@ pub fn parse_update_interval(raw: Option<&str>) -> CollectorResult<i64> {
     }
 }
 
-/// `get_site_title` 里的二级域名推导（原版是内联代码，抽出来便于测试）。
-/// `a.b.example.com:8443` → `example.com:8443`；无点号 → 空串。
+/// Extracts the second-level domain from a host name.
 pub fn second_level_domain(netloc: &str) -> String {
     if netloc.contains('.') {
         let parts: Vec<&str> = netloc.split('.').collect();
@@ -466,7 +454,6 @@ mod tests {
             collector.headers,
             vec![("user-agent".to_string(), DEFAULT_SUB_UA.to_string())]
         );
-        // 原版 sub_convert(url, None) → ''
         assert_eq!(collector.cvt_url, "");
     }
 
@@ -557,7 +544,6 @@ mod tests {
         // 空串 → 全 0
         let info = parse_userinfo_header("").unwrap();
         assert_eq!(info.upload, 0.0);
-        // 非数字 → Err（原版 ValueError 外抛）
         assert!(parse_userinfo_header("upload=abc").is_err());
     }
 
@@ -566,7 +552,6 @@ mod tests {
         assert_eq!(parse_update_interval(None).unwrap(), 0);
         assert_eq!(parse_update_interval(Some("")).unwrap(), 0);
         assert_eq!(parse_update_interval(Some("24")).unwrap(), 24);
-        // 原版 int("20.5") 抛 ValueError
         assert!(parse_update_interval(Some("20.5")).is_err());
     }
 

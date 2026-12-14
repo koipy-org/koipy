@@ -19,6 +19,5 @@ pub mod types;
 
 pub use error::{Error, Result};
 
-/// 与 Python 版 `utils/__init__.py` 对齐的版本号来源。
-/// 迁移后以 workspace 的 package version 作为唯一来源。
+/// Version of the core library.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

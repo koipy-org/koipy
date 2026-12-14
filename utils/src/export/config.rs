@@ -1,7 +1,6 @@
 #![allow(non_snake_case)]
 
-//! 绘图配置与语言文案：对应 `utils/types/draw.py::DrawConfig`、
-//! `export.py` 里用到的 `Translation` 字段（Export_*）以及 `SlaveRequest` 视图。
+//! Resolves layout, language, and task options for report rendering.
 
 use std::path::PathBuf;
 
@@ -9,11 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::model::{ImageCfg, MiaoSpeedSlave};
 
-/// 耗时的**数值段**：不含尾部的 `s` —— 页脚模板是 `耗时={wtime}s`（会自己拼 s）。
-///
-/// 原版 `timeused = str(int(result.timeUsed))` 只有整数秒；这里按负责人要求**提前实现**
-/// 单位换算：`82 → "1m22"`（页脚渲染成 `耗时=1m22s`）、`3600 → "1h0m0"`、`86400 → "1d0h0m0"`。
-/// caption / 文本回退等不经过页脚模板的场景请用 [`format_duration`]（自带 s）。
+/// Formats elapsed time without a label.
 pub fn format_duration_bare(total_secs: i64) -> String {
     let total = total_secs.max(0);
     let d = total / 86_400;
@@ -44,10 +39,7 @@ pub struct DrawFilter {
     pub exclude: String,
 }
 
-/// `SlaveRequest` 里绘图实际消费的字段视图。
-///
-/// 完整的 `SlaveRequest` 类型属 MS-03 范围；这里只承载绘图需要的部分，
-/// 由上层从真实请求构造。
+/// Task fields needed for report rendering.
 #[derive(Debug, Clone, Default)]
 pub struct SlaveReqView {
     /// 单后端（主后端）。
@@ -66,7 +58,7 @@ pub struct SlaveReqView {
     pub contain_geo: bool,
     /// 是否含 ping 测项（`contain_ping()`）。
     pub contain_ping: bool,
-    /// 主后端是否 ready（原版 `slave.ready()`，决定 unsafe 提示是否生效）。
+    /// Indicates whether the primary backend has all required settings.
     pub slave_ready: bool,
     /// `runtime.pingURL`：决定 HTTP(S)延迟 列的表头文案。
     pub ping_url: String,
@@ -78,7 +70,7 @@ impl SlaveReqView {
     }
 }
 
-/// 绘图配置，字段与 `DrawConfig` 逐字对齐。
+/// Settings used to draw a task report.
 #[derive(Debug, Clone)]
 pub struct DrawConfig {
     pub basedata_num: usize,
@@ -94,21 +86,20 @@ pub struct DrawConfig {
     pub slave_version: String,
     pub thread_num: String,
     pub last_index_compensation: i64,
-    /// Python 类体里 `int(linespace / 2 - frontsize / 2)` 是**定义期常量**（=13），
-    /// 不随后续 linespace 修改而重算，这里同样固定。
+    /// Fixed text offset independent of row spacing.
     pub ctofs: f64,
     pub speed_block_width: i64,
     pub no_footer: bool,
     pub no_unlocked_stats: bool,
     pub image: ImageCfg,
     pub slavereq: SlaveReqView,
-    /// 资源根目录（栈图片/emoji/字体的查找基准，原版是相对 CWD 的 `resources/`）。
+    /// Directory containing drawing resources.
     pub resources_dir: PathBuf,
-    /// 应用版本号（footer1 的 `版本=` 值；原版来自 `utils.__version__`）。
+    /// Application version shown on reports.
     pub app_version: String,
-    /// footer2 钟点 emoji 覆盖（差分测试用；None 取当前小时）。
+    /// Optional clock emoji for reproducible rendering.
     pub clock_emoji_override: Option<String>,
-    /// footer2 时区名覆盖（差分测试用；None 取本机偏移）。
+    /// Optional time zone override for the report.
     pub tz_override: Option<String>,
 }
 
@@ -161,7 +152,7 @@ impl DrawConfig {
 }
 
 impl DrawConfig {
-    /// 对应 `DrawConfig.set_image_cfg`。
+    /// Applies the configured image settings.
     pub fn set_image_cfg(&mut self, cfg: ImageCfg) -> &mut Self {
         self.xline_c = cfg.color.as_ref().map(|c| c.xline.value.clone()).unwrap_or_default();
         self.yline_c = cfg.color.as_ref().map(|c| c.yline.value.clone()).unwrap_or_default();
@@ -169,37 +160,35 @@ impl DrawConfig {
         self
     }
 
-    /// 对应 `MiaoSpeedSlave.is_unsafe`（绘图域需要的判定）。
+    /// Checks whether the selected backend needs a security warning.
     fn slave_is_unsafe(slave: &MiaoSpeedSlave) -> bool {
         slave.is_unsafe()
     }
 
-    /// 对应 `DrawUtils.is_unsafe_backend`。
+    /// Determines whether to show a backend security warning.
     pub fn is_unsafe_backend(&self) -> bool {
         if !self.slavereq.slaves.is_empty() {
             return self.slavereq.slaves.iter().any(Self::slave_is_unsafe);
         }
         match &self.slavereq.slave {
-            // 对应 Python `slave.ready()` gate：未就绪的后端不参与不可信判定。
+            // Skip transport warnings for incomplete backend settings.
             Some(slave) if self.slavereq.slave_ready => Self::slave_is_unsafe(slave),
             _ => false,
         }
     }
 
-    /// 对应 `SlaveRequest.contain_geo`。
+    /// Checks for topology results.
     pub fn contain_geo(&self) -> bool {
         self.slavereq.contain_geo
     }
 
-    /// 对应 `SlaveRequest.contain_ping`。
+    /// Checks for ping measurements.
     pub fn contain_ping(&self) -> bool {
         self.slavereq.contain_ping
     }
 }
 
-/// `export.py` 消费的 `Translation` 字段子集，默认值取 zh-CN。
-///
-/// 完整语言包由上层 `LanguagePack` 提供，可用 [`ExportLang::from_pack`] 填充。
+/// Localized text used in exported reports.
 #[derive(Debug, Clone)]
 pub struct ExportLang {
     pub Export_Mutil_Backend: String,
@@ -304,8 +293,7 @@ impl Default for ExportLang {
 }
 
 impl ExportLang {
-    /// 语言包覆盖：键 `Export_NodeName` ↔ 语言包键 `Export-NodeName`。
-    /// 与原版 `Translation` 的「逐字段覆盖」语义一致：缺失键保留旧值。
+    /// Loads report labels from a language pack.
     pub fn from_pack(pack: &crate::localization::pack::LanguagePack) -> Self {
         let mut lang = Self::default();
         for (field, value) in Self::default().into_field_pairs() {

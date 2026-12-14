@@ -1,6 +1,4 @@
-//! 对应 Python `utils/cleaner.py::ResultCleaner` 中 geo 聚类相关的纯函数：
-//! `normalize_proxy_type` / `ip_mask` / `get_stack` / `cleaning_geo` /
-//! `cleaning_geo_multi`（MS-04 依赖，cleaner 全量清洗属 SUB-03）。
+//! Groups network endpoints and formats location data for topology reports.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -14,18 +12,15 @@ use super::super::miaospeed::task_types::SlaveRuntimeOption;
 // 基础纯函数
 // ---------------------------------------------------------------------------
 
-/// 对应 `ResultCleaner.normalize_proxy_type`。
-///
-/// 实现已收敛到 `koipy_core::cleaner::result::normalize_proxy_type`（`ResultCleaner`
-/// 本身也要用它），这里只做转发，避免两处逻辑漂移。
+/// Normalizes proxy names for display in topology reports.
 pub fn normalize_proxy_type(value: &Value) -> String {
     koipy_core::cleaner::result::normalize_proxy_type(value)
 }
 
-/// 2.1.1 的 `IPV6_MASKED_GROUPS`：IPv6 固定打码末尾 4 组。
+/// Number of trailing IPv6 groups hidden by masking.
 const IPV6_MASKED_GROUPS: usize = 4;
 
-/// 对应 `ResultCleaner.ip_mask`（2.1.1 起基于 `ipaddress` 实现）。
+/// Masks the requested number of IPv4 octets or the last four IPv6 groups.
 pub fn ip_mask(ip_str: &str, mask_level: usize) -> String {
     let raw = ip_str.split('%').next().unwrap_or("").trim();
     if raw.is_empty() {
@@ -45,7 +40,7 @@ pub fn ip_mask(ip_str: &str, mask_level: usize) -> String {
         }
         IpAddr::V6(v6) => {
             let octets = v6.octets();
-            // Python 的 `ipv4_mapped`：::ffff:a.b.c.d 退回 IPv4 分支。
+            // Treat IPv4-mapped IPv6 addresses as IPv4.
             if octets[..10] == [0; 10] && octets[10] == 0xff && octets[11] == 0xff {
                 let mapped = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
                 return ip_mask(&mapped.to_string(), mask_level);
@@ -62,7 +57,7 @@ pub fn ip_mask(ip_str: &str, mask_level: usize) -> String {
     }
 }
 
-/// 对应 `ResultCleaner.get_stack`。
+/// Identifies which IP versions the endpoint supports.
 pub fn get_stack(payload: &Map<String, Value>) -> String {
     let stack1 = truthy(payload.get("IPv4Stack"));
     let stack2 = truthy(payload.get("IPv6Stack"));
@@ -102,7 +97,7 @@ fn main_stack_field(payload: &Map<String, Value>, field: &str) -> String {
 // cleaning_geo
 // ---------------------------------------------------------------------------
 
-/// 对应 `ResultCleaner.cleaning_geo`：单后端 GEOIP 结果 → 入口/出口两张表。
+/// Builds the entry and exit tables for one backend.
 pub fn cleaning_geo(res: &[Value], runtime: &SlaveRuntimeOption, keys: &ResultKeys) -> Map<String, Value> {
     let k = keys;
     let mut inbound: Map<String, Value> = Map::new();
@@ -154,10 +149,7 @@ pub fn cleaning_geo(res: &[Value], runtime: &SlaveRuntimeOption, keys: &ResultKe
             };
             let mtype = m.get("Type").and_then(Value::as_str).unwrap_or("");
             if mtype == "GEOIP_INBOUND" {
-                // region
-                // KI-002：原版 CN 分支曾把 region 追加两次，使「地区」列比其他列长 1，
-                // 重建入口表时按下标取列 → 地区整列错位一格（SG 显示成 CN）。
-                // 已与原版同步修正：每个矩阵只追加一次 region。
+                // Append one region per matrix to keep all columns aligned.
                 let mut region = main_stack_field(payload, "country_code");
                 region = region.trim().to_string();
                 if region.chars().count() > 2 {
@@ -213,7 +205,6 @@ pub fn cleaning_geo(res: &[Value], runtime: &SlaveRuntimeOption, keys: &ResultKe
             }
         }
     }
-    // 出口表的入口地址列 = 入口表的同名列（原版直接赋引用，此处复制）。
     let inbound_addresses = inbound.get(&k.inbound_address).cloned().unwrap_or_else(|| json!([]));
     outbound.insert(k.inbound_address.clone(), inbound_addresses);
 
@@ -224,7 +215,6 @@ pub fn cleaning_geo(res: &[Value], runtime: &SlaveRuntimeOption, keys: &ResultKe
         .map(|key| outbound.get(key).and_then(Value::as_array).cloned().unwrap_or_default())
         .collect();
     let rows = zip_columns(&columns);
-    // 按入口地址（倒数第二列）降序排（原版 sorted(key=x[-2], reverse=True)）。
     let mut sorted_rows = rows.clone();
     sorted_rows.sort_by(|a, b| cmp_value_desc(&a[a.len() - 2], &b[b.len() - 2]));
 
@@ -238,7 +228,7 @@ pub fn cleaning_geo(res: &[Value], runtime: &SlaveRuntimeOption, keys: &ResultKe
         }
     }
 
-    // 入口编号：同一入口地址同一编号（原版 Counter 保序）。
+    // Assign the same number to all rows sharing an entry address.
     let address_list: Vec<String> = sorted_data
         .get(&k.inbound_address)
         .and_then(Value::as_array)
@@ -262,7 +252,6 @@ pub fn cleaning_geo(res: &[Value], runtime: &SlaveRuntimeOption, keys: &ResultKe
     }
     sorted_data.insert(k.entrance.clone(), json!(a));
 
-    // 分入口排序（原版按 x[-3] 即出口 ip 列降序）。
     let mut sorted_rows2: Vec<Vec<Value>> = Vec::new();
     let mut slice_start = 0usize;
     for (_, count) in &ct {
@@ -404,13 +393,7 @@ fn zip_columns(columns: &[Vec<Value>]) -> Vec<Vec<Value>> {
         .collect()
 }
 
-/// 降序排序键（原版 `reverse=True`）：数值优先，字符串退化为字典序反转。
-/// 原版直接对 Python 值排序；这里等价转换为升序键。
-/// Python `sorted(rows, key=lambda x: x[idx], reverse=True)` 的比较器。
-///
-/// 原版是**字符串降序**（例如入口地址 `"10.0.0.3" > "10.0.0.2" > "10.0.0.1"`）。
-/// 旧实现用「反转字符串后升序」近似降序 —— 那只对**首字符**最重要的场景成立，
-/// 这里把最后一个字符变成了最高位，结果等价于升序，整列顺序被倒过来。
+/// Compares values in descending order for topology reports.
 fn cmp_value_desc(a: &Value, b: &Value) -> std::cmp::Ordering {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => {
@@ -425,7 +408,7 @@ fn cmp_value_desc(a: &Value, b: &Value) -> std::cmp::Ordering {
 // cleaning_geo_multi
 // ---------------------------------------------------------------------------
 
-/// 对应 `ResultCleaner.cleaning_geo_multi`：多个单后端 geo 结果 → 扁平表格。
+/// Flattens topology reports from multiple backends into one table.
 pub fn cleaning_geo_multi(
     geo_results: &[Option<Map<String, Value>>],
     slave_names: &[String],
@@ -757,7 +740,6 @@ fn stable_source_id(backend: &str, category: &str, row: &Map<String, Value>) -> 
         .filter(|(key, _)| !key.starts_with('_'))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    // 对齐 Python json.dumps(sort_keys=True, ensure_ascii=False, default=str)。
     let mut keys: Vec<&String> = payload.keys().collect();
     keys.sort();
     let mut encoded = String::from("{");
@@ -783,7 +765,7 @@ fn json_string(value: &Value) -> String {
     }
 }
 
-/// 对应 `_canonical_sort_key`：IP 数值序，其余自然序。
+/// Creates a stable sort key for nested values.
 fn canonical_sort_key(value: &str) -> (u8, i128, String) {
     let text = value.trim();
     if let Ok(addr) = text.parse::<std::net::IpAddr>() {

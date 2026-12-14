@@ -1,18 +1,4 @@
-//! 构建期元数据注入：`/version` `/panel` `/about` 里的提交哈希与编译时间。
-//!
-//! 之前只有 CI（`.github/workflows/release.yml`）、`xtask release-pack`、Dockerfile
-//! 会往进程里塞 `KOIPY_COMMIT` / `KOIPY_BUILD_TIME`；普通 `cargo build` / `cargo test`
-//! 没有这两个变量，bot crate 里的 `option_env!` 就一律落到 `"unknown"`。
-//!
-//! 这里用 `cargo:rustc-env` 在**编译期**补上，优先级：
-//!
-//! 1. 外部已注入（CI / xtask / Docker）→ 原样沿用，发布产物保持可复现；
-//! 2. `SOURCE_DATE_EPOCH` → 转成 UTC 时间，便于本地可复现构建；
-//! 3. 本地 `git rev-parse HEAD` + 当前 UTC 时间；git 不可用才回退 `unknown`
-//!    （与 Python 原版 `get_git_commit()` 的回退一致）。
-//!
-//! commit 格式与 `xtask::util::git_commit()` 一致（完整 hash），时间格式与
-//! CI / xtask 一致：`%Y-%m-%dT%H:%M:%SZ`。
+//! Embeds build metadata for version and system reports.
 
 use std::path::Path;
 use std::process::Command;

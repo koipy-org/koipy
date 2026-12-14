@@ -1,12 +1,4 @@
-//! 回环 fake server 单测（HANDOFF 要求的 fake server 方式）。
-//!
-//! 在 `127.0.0.1` 随机端口起本地 ws server（tokio-tungstenite `accept_async`），
-//! 按 msr-v1 文本帧协议回帧，覆盖 `MiaoSpeedClient` 的：
-//! - `start()`：Progress → Result 流（含观察者回调与结果累积）
-//! - `start()`：Error 帧（Remote 错误写入 `result.data["error"]`）
-//! - `start()`：连接被服务端关闭（ws_conn_err6）
-//! - 取消：`ConnectionRegistry::stop` 触发取消令牌终止会话
-//! - `ping()`：测延迟 + 版本
+//! Exercises backend communication against a local test server.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -154,7 +146,6 @@ async fn spawn_fake_server(script: Vec<Step>) -> u16 {
 
 async fn handle_conn(ws: WebSocketStream<tokio::net::TcpStream>, script: Vec<Step>) {
     let (mut sink, mut stream) = ws.split();
-    // 读客户端的签名请求帧（内容不做校验，协议签名属 MS-01/02 覆盖）。
     while let Some(Ok(msg)) = stream.next().await {
         if matches!(msg, Message::Text(_)) {
             break;
@@ -252,7 +243,6 @@ async fn start_receives_progress_and_result() {
     assert!(result.data.get("error").is_none(), "不应有错误: {:?}", result.data);
     // 矩阵累积：TEST_PING_RTT → TLS RTT 列（PingAddress 默认 https）。
     assert_eq!(result.data.get("TLS RTT"), Some(&json!([42])));
-    // 参考节点对齐后的节点名列。
     assert_eq!(result.data.get("节点名称"), Some(&json!(["n1"])));
     // 版本元数据。
     assert_eq!(result.data.get("version"), Some(&json!("9.9.9")));
@@ -327,11 +317,7 @@ async fn registry_stop_cancels_running_session() {
     assert_eq!(observer.snapshot(), vec!["error:❌已取消:".to_string()]);
 }
 
-/// FIX-010 回归：用户点「🛑中止测试」时，客户端必须发 **Close(GOING_AWAY=1001)** 帧。
-///
-/// 原版 `ws.close(code=WSCloseCode.GOING_AWAY)` 会让后端立刻丢弃任务；
-/// 只 drop socket（无关闭帧）时后端会继续把任务跑完 —— 实机现象就是
-/// 「点了中止，后端还在测」。
+/// Checks that stopping a connection sends a going-away close frame.
 #[tokio::test]
 async fn registry_stop_sends_going_away_close_frame() {
     let slot: Arc<Mutex<Option<(u16, String)>>> = Arc::new(Mutex::new(None));

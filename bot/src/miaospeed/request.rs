@@ -1,4 +1,4 @@
-//! 对应 Python `bot/miaospeed/request.py`：请求归一化、矩阵构造与签名。
+//! Converts task options and nodes into Miaospeed request payloads.
 
 use serde_json::{Map, Value};
 
@@ -12,11 +12,10 @@ use koipy_core::types::items::{self, ItemType};
 use super::domain::{BackendRunMetadata, BackendRunSpec};
 use super::task_types::{OUTPUT_IMAGE, SlaveRuntimeOption, TaskRequest};
 
-/// 对应 `DEFAULT_BUILD_TOKEN`（原样复刻的默认构建令牌）。
+/// Default token used to build a request.
 pub const DEFAULT_BUILD_TOKEN: &str = "MIAOKO4|580JxAo049R|GEnERAl|1X571R930|T0kEN";
 
-/// 矩阵项的参数工厂（对应 `MatrixParamsFactory`）：
-/// `_empty_params` → ""，`_zero_params` → "0"，`_script_name` → 脚本名。
+/// Resolves the parameters for a test item.
 fn params_for(item: &ItemType) -> String {
     match item.name.as_str() {
         "SPEED_AVERAGE" | "SPEED_MAX" | "SPEED_PER_SECOND" | "USPEED_PER_SECOND" | "USPEED_AVERAGE" | "USPEED_MAX"
@@ -28,7 +27,7 @@ fn params_for(item: &ItemType) -> String {
     }
 }
 
-/// 矩阵类型映射（对应 `MATRIX_RULES` 的键集合）。不在表里的名字被跳过。
+/// Maps a test item to its backend matrix type.
 fn matrix_type_for(name: &str) -> Option<SlaveRequestMatrixType> {
     let t = match name {
         "TEST_SCRIPT" => SlaveRequestMatrixType::TestScript,
@@ -57,7 +56,7 @@ fn matrix_type_for(name: &str) -> Option<SlaveRequestMatrixType> {
     Some(t)
 }
 
-/// 对应 `build_request_matrix`：把任务测试项翻译成协议矩阵项，无副作用。
+/// Builds the measurement matrix for the requested tests.
 pub fn build_request_matrix(items: Option<&[ItemType]>) -> Vec<SlaveRequestMatrixEntry> {
     let Some(items) = items else {
         return Vec::new();
@@ -78,10 +77,9 @@ pub fn build_request_matrix(items: Option<&[ItemType]>) -> Vec<SlaveRequestMatri
     entries
 }
 
-/// 对应 `resolve_runtime_options`：返回归一化副本，不改输入。
+/// Combines request options with runtime defaults.
 pub fn resolve_runtime_options(runtime: &SlaveRuntimeOption, defaults: Option<&RuntimeCfg>) -> SlaveRuntimeOption {
     let mut resolved = runtime.clone();
-    // 原版 `defaults or CONFIG.runtime`：未注入配置时用内置默认值兜底。
     let fallback = RuntimeCfg::default();
     let defaults = defaults.unwrap_or(&fallback);
     if resolved.ipstack.is_none() {
@@ -105,7 +103,7 @@ pub fn resolve_runtime_options(runtime: &SlaveRuntimeOption, defaults: Option<&R
     resolved
 }
 
-/// 对应 `normalize_slave`：补一个合法的 WebSocket path。
+/// Normalizes backend settings for request construction.
 pub fn normalize_slave(slave: &MiaoSpeedSlave) -> MiaoSpeedSlave {
     let mut normalized = slave.clone();
     let empty_path = normalized.path.as_deref().map(str::is_empty).unwrap_or(true);
@@ -115,7 +113,7 @@ pub fn normalize_slave(slave: &MiaoSpeedSlave) -> MiaoSpeedSlave {
     normalized
 }
 
-/// 对应 `MiaoSpeedRequestFactory`：单/多后端流程构造同一个协议请求。
+/// Constructs requests for Miaospeed backends.
 #[derive(Debug)]
 pub struct MiaoSpeedRequestFactory;
 
@@ -126,9 +124,7 @@ pub struct BuiltRequest {
 }
 
 impl MiaoSpeedRequestFactory {
-    /// 对应 `build`。
-    ///
-    /// `app_version` / `default_invoker` 由调用方（service）从 bot 状态取。
+    /// Builds the payload for one backend run.
     pub fn build(
         &self,
         task_request: &TaskRequest,
@@ -181,7 +177,6 @@ impl MiaoSpeedRequestFactory {
             .collect();
         protocol_request.apply_extra(Some(&Value::Object(task_request.extra.clone())));
         append_scripts(&mut protocol_request, &task_request.items);
-        // 原版 BuiltRequest.config 与 request.Configs 是同一对象，apply_extra 的版本提升要同步。
         let config = protocol_request.Configs.clone();
         Ok(BuiltRequest {
             spec: BackendRunSpec {
@@ -210,20 +205,15 @@ fn runtime_for_merge(runtime: &SlaveRuntimeOption) -> koipy_core::miaospeed::typ
     }
 }
 
-/// 节点字典 → payload 字符串。
-///
-/// **原版是 `str(node)`，即 Python `dict` 的 repr**（单引号、`", "`/`": "` 分隔、
-/// `True/False/None`）——不是 JSON。后端按 Python 字面量解析 payload，
-/// 用 JSON 的双引号形态会被整体跳过（表现为「有节点但结果为空」）。
+/// Serializes a node for the backend request.
 fn node_to_payload(node: &serde_json::Value) -> String {
     match node {
-        // 订阅里可能直接给节点链接（原版 `str("ss://…")` 也是带引号的）
         serde_json::Value::String(s) => s.clone(),
         other => python_repr(other),
     }
 }
 
-/// Python `repr()`：`None`/`True`/`False`、单引号字符串、`[a, b]`、`{k: v}`。
+/// Formats nested node values using the backend's literal syntax.
 pub fn python_repr(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::Null => "None".to_string(),
@@ -244,7 +234,7 @@ pub fn python_repr(value: &serde_json::Value) -> String {
     }
 }
 
-/// Python `repr(str)`：默认单引号；含单引号且不含双引号时改用双引号。
+/// Quotes and escapes string literals for node payloads.
 fn python_str_repr(text: &str) -> String {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
@@ -270,7 +260,7 @@ fn python_str_repr(text: &str) -> String {
     out
 }
 
-/// 对应 `MiaoSpeedRequestFactory._append_scripts`。
+/// Appends script tests to the request.
 fn append_scripts(request: &mut SlaveRequest, items: &[ItemType]) {
     for item in items {
         let Some(script) = &item.script else {
@@ -403,8 +393,7 @@ mod payload_tests {
 
     use super::*;
 
-    /// payload 必须是 Python `str(dict)`（后端按 Python 字面量解析）。
-    /// 期望值取自 Python 原版实跑输出，逐字节对齐。
+    /// Checks the wire representation of node values.
     #[test]
     fn node_payload_matches_python_str() {
         let node = serde_json::json!({

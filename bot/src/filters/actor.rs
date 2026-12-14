@@ -1,17 +1,10 @@
-//! 用户身份判定，对应 Python `bot/check.py` 的 `_split_actor_config` /
-//! `_actor_identity` / `is_admin_actor` / `is_user_actor` / `is_member_actor` /
-//! `is_actor_in`（原版读取全局 CONFIG，这里改为显式传入配置切片，保持纯函数）。
+//! Checks sender identities against configured access lists.
 
 use std::collections::HashSet;
 
 use serde_yaml::Value;
 
-/// 把 ID/用户名混合配置列表拆成 `{int id}` 与 `{小写用户名}`，兼容数字字符串。
-///
-/// 与原版一致的两处细节：
-/// - Python 里 `bool` 是 `int` 的子类，`admin: [true]` 会被当成 ID `1`，这里照搬；
-/// - `str.isdigit()` 只按 ASCII 数字近似（全角/Unicode 数字在原版里会走 `int()`，
-///   实际配置不会出现，见报告）。
+/// Separates numeric actor IDs from usernames.
 pub fn split_actor_config(values: &[Value]) -> (HashSet<i64>, HashSet<String>) {
     let mut ids = HashSet::new();
     let mut names = HashSet::new();
@@ -22,7 +15,6 @@ pub fn split_actor_config(values: &[Value]) -> (HashSet<i64>, HashSet<String>) {
                     ids.insert(id);
                 }
             }
-            // Python: isinstance(True, int) == True
             Value::Bool(b) => {
                 ids.insert(i64::from(*b));
             }
@@ -61,10 +53,7 @@ fn actor_hits_config(config: &[Value], actor_id: Option<i64>, username: Option<&
     !ids.is_disjoint(&cfg_ids) || !names.is_disjoint(&cfg_names)
 }
 
-/// 判断 actor 是否为管理员（ID 或用户名，大小写不敏感）。
-///
-/// `actor_id` 传 `None` 时等价于原版 `get_tgid` 兜底出的 `-1` 之外「无发送者」
-/// 的情形（调用方也可以直接传 `-1`，两种写法行为一致，只要 `-1` 不在配置里）。
+/// Checks whether an actor has administrator access.
 pub fn is_admin_actor(admin: &[Value], actor_id: i64, username: Option<&str>) -> bool {
     actor_hits_config(admin, Some(actor_id), username)
 }

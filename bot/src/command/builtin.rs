@@ -1,11 +1,4 @@
-//! 内置指令实现：`/start` `/help` `/id` `/version`。
-//!
-//! 全部是纯函数：不碰网络、不读文件，只根据 `MessageContext` 与 `AppState`
-//! 产出要发送的内容。
-//!
-//! `/help` 按原版 `help.py` 分层输出（游客/用户/管理员各见其段）；
-//! `/start` 按原版是邀请深链入口，无深链参数时回复 `invite_3`
-//! （邀请流程依赖 TG-04/TG-05，本轮保留应答行为）。
+//! Handles welcome, help, identity, and version commands.
 
 use super::{Action, MessageContext};
 use crate::state::AppState;
@@ -19,7 +12,7 @@ fn text(state: &AppState, key: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
-/// `help.py` 里的硬编码兜底文案（语言包对应键为空时使用，如实复刻）。
+/// Fallback help text for visitors without a localized entry.
 const HELP_TOURIST_FALLBACK: &str = "
 **>/help [游客]获取帮助菜单
 >/version [游客]输出版本信息(__VERSION__)
@@ -56,24 +49,16 @@ const HELP_ADMIN_FALLBACK: &str = ">/reboot [管理]重启整个程序
 >killme [管理]杀死bot的自身进程||
 ";
 
-/// `/start` —— 原版入口是邀请深链（`invite_pass`）。
-///
-/// 无深链参数时回复 `invite_3`（与原版一致）；带深链参数时交给 telegram 层的
-/// [`crate::telegram::invite::run_invite_pass`]（对应 `invite.py::invite_pass`）。
+/// Handles invitation links and ordinary start messages.
 pub fn start(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let args: Vec<&str> = ctx.text.split_whitespace().skip(1).collect();
     if args.is_empty() {
         return vec![Action::plain(text(state, "invite_3", "输入 /help 查看使用说明"))];
     }
-    // 深链参数 `<key>_<type>_<params...>` 交给 telegram 层的异步邀请验证
-    // （原版 `loader.py:189` 把 `/start` 直接转给 `invite.py::invite_pass`）。
     vec![Action::InvitePass { params: args.join(" ") }]
 }
 
-/// `/help` —— 按身份分层输出帮助（原版 `help.py::helps`）。
-///
-/// 管理员看到全部三段，授权用户看到游客+用户两段，其余只有游客段。
-/// 语言包对应键非空时覆盖硬编码兜底（原版 `if lang.help_x:` 语义）。
+/// Selects help text for the sender's access level.
 pub fn help(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let title = text(state, "help_title", "节点测试BOT，可用指令如下：");
     let tail = text(state, "help_tail", "");
@@ -91,7 +76,6 @@ pub fn help(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     } else {
         format!("{title}\n{tourist}\n{tail}")
     };
-    // 原版把回复排进 message_delete_queue（10 秒删除）。
     vec![Action::ephemeral(body, 10)]
 }
 
@@ -106,10 +90,7 @@ fn section(state: &AppState, key: &str, fallback: &str) -> String {
     }
 }
 
-/// `/id` —— 输出发送者与群组 ID（原版 `myuid` 的核心两行）。
-///
-/// 与原版差异：原版还会以折叠引用输出 pyrogram 对象的完整 `str()` 形式，
-/// 该形式不可复刻；群聊里原版 20 秒自动删除（TG-05）。
+/// Reports the sender and chat IDs.
 pub fn id(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let uid_label = text(state, "born_3", "您的UID为");
     let chat_label = text(state, "born_5", "群组ID: ");
@@ -121,11 +102,8 @@ pub fn id(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     vec![Action::plain(body)]
 }
 
-/// `/version` —— 版本、提交哈希、编译时间（原版 `info.py::version`/`botinfo`）。
-///
-/// 与原版差异：原版回复 10 秒后自动删除（message_delete_queue，TG-05）。
+/// Reports the running version and build metadata.
 pub fn version(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
-    // 原版 info.py::version 回复 10 秒后自动删除。
     vec![Action::ephemeral(crate::command::impls::info::botinfo(state), 10)]
 }
 
@@ -184,7 +162,6 @@ mod tests {
     fn start_with_deeplink_args_routes_to_invite_pass() {
         let mut context = ctx();
         context.text = "/start AbCdEf_test_xyz".to_string();
-        // 深链交给 telegram 层的异步邀请验证（原版 `loader.py:189`）。
         match &start(&context, &state())[0] {
             Action::InvitePass { params } => assert_eq!(params, "AbCdEf_test_xyz"),
             other => panic!("应路由到 InvitePass，实际 {other:?}"),

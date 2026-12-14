@@ -1,16 +1,4 @@
-//! `ResultCleaner` 的 Python/Rust 差分测试。
-//!
-//! 基线由 `tests/oracle/result_cleaner_oracle.py` 在 Python 侧跑**原版实现**生成
-//! （见 `MIGRATION_PLAN.md` Phase 0 的 Python oracle 要求）。这里逐用例比较：
-//! 1. 清洗后的**顶层键顺序**（就是结果图的列顺序）；
-//! 2. 清洗后的数据（键排序后的 canonical JSON，比数值/文案）。
-//!
-//! 基线重新生成方式：
-//! ```text
-//! cd $KOIPY_PY
-//! ./.venv/Scripts/python.exe $KOIPY_RUST\tests\oracle\result_cleaner_oracle.py \
-//!   > $KOIPY_RUST\tests\fixtures\result_cleaner_baseline.json
-//! ```
+//! Checks result formatting and sorting against saved examples.
 #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
@@ -35,7 +23,7 @@ fn parse(text: &str, what: &str) -> Value {
     serde_json::from_str(text).unwrap_or_else(|e| panic!("{what} 必须可解析: {e}"))
 }
 
-/// Python `json.dumps(..., ensure_ascii=True, sort_keys=True, separators=(",", ":"))`。
+/// Serializes JSON with a stable key order for comparison.
 fn canonical_json(value: &Value) -> String {
     ensure_ascii_escape(&serde_json::to_string(&sort_keys(value)).expect("序列化失败"))
 }
@@ -56,7 +44,7 @@ fn sort_keys(value: &Value) -> Value {
     }
 }
 
-/// fixture 漂移守卫：基线里的 `input_sha256` 必须与当前用例文件一致。
+/// Checks that the saved input checksum matches the current fixture.
 #[test]
 fn baseline_input_not_drifted() {
     let digest = format!("{:x}", Sha256::digest(CASES.as_bytes()));

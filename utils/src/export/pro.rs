@@ -1,7 +1,4 @@
-//! Pro 系列绘图：多后端嵌套列表结果。
-//!
-//! 对应 `export.py::KoiDrawPro`、`TopoInboundPro`、`TopoOutboundPro`、
-//! `TopoDraw`、`TopoDrawPro`。布局公式逐字段对齐 Python。
+//! Renders Pro layouts for test results and network topology.
 
 use ab_glyph::ScaleFont;
 
@@ -22,7 +19,7 @@ fn pick_compare(value: &CellValue) -> String {
     value.pick_compare()
 }
 
-/// 速度块的数值解析（原版持有 float，这里从字符串解析）。
+/// Parses a displayed speed measurement.
 fn parse_speed(s: &str) -> Option<f64> {
     let v = atof(s);
     if v == 0.0 && !s.chars().any(|c| c.is_ascii_digit()) {
@@ -65,7 +62,7 @@ fn pro_koi_variant(variant: ProVariant) -> KoiVariant {
 }
 
 impl ProDraw {
-    /// 对应 KoiDrawPro/TopoInboundPro/TopoOutboundPro 的 `__init__`。
+    /// Creates a Pro report renderer.
     pub fn new(
         variant: ProVariant,
         primarykey: &str,
@@ -78,7 +75,7 @@ impl ProDraw {
         Self::new_with_meter(variant, primarykey, allinfo, cfg, lang, font, slave_names, None)
     }
 
-    /// 构造期即注入文本度量（对应 Python Recorder 语义）。
+    /// Creates a Pro renderer with custom text measurement.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_meter(
         variant: ProVariant,
@@ -125,7 +122,6 @@ impl ProDraw {
             }
         }
 
-        // 重新计算尺寸（对应子类重算 height/width）
         inner.height = inner.get_height();
         let (width, width_list) = inner.get_width(0);
         inner.width = width;
@@ -199,8 +195,7 @@ impl ProDraw {
             if size_mul != 1.0 {
                 logosize = (logosize as f64 * size_mul) as i64;
             }
-            // 与 Koi 路径共用进程级 logo 缓存：原先 Pro 每个节点都会
-            // 重新 draw + resize 一次（N 个节点 = N 次 1000x1000 解码降采样）。
+            // Share resized logos with the standard renderer.
             logo_img = inner.logo_for(kind, &bg_color, content_lower == "shadowsocksr", logosize);
         }
 
@@ -217,7 +212,7 @@ impl ProDraw {
 
     // ---------------- merge 逻辑 ----------------
 
-    /// 对应 `KoiDrawPro.merge_pos`。
+    /// Calculates positions for merged cells.
     pub fn merge_pos(&self, value_list: &[CellValue], idx: usize) -> (f64, bool, bool) {
         let display: Vec<String> = value_list.iter().map(|c| c.display()).collect();
         let (left, right) = count_continuous_elements(&display, idx);
@@ -236,7 +231,7 @@ impl ProDraw {
         (offset_y, is_draw_text, is_draw_line)
     }
 
-    /// 对应 `merge_pos_pro`（Topo Pro 系列）。
+    /// Calculates merged cell positions for Pro topology tables.
     pub fn merge_pos_pro(&self, value_list: &[CellValue], idx: usize) -> (f64, bool, bool) {
         let compare: Vec<String> = value_list.iter().map(pick_compare).collect();
         let (left, right) = count_continuous_elements(&compare, idx);
@@ -354,7 +349,7 @@ impl ProDraw {
         Ok(())
     }
 
-    /// `KoiDrawPro.draw_block`。
+    /// Draws a block of measurements in the Pro report.
     fn draw_block_koi_pro(&self, img: &mut Canvas, t: usize, key_list: &[String], width_list: &[i64]) -> Result<()> {
         let inner = &self.inner;
         let ls = inner.cfg.linespace;
@@ -406,7 +401,7 @@ impl ProDraw {
         }
     }
 
-    /// 对应 `KoiDrawPro.draw`。
+    /// Renders a Pro task report.
     pub fn render_koi_pro(&self) -> Result<Canvas> {
         let inner = &self.inner;
         let ls = inner.cfg.linespace;
@@ -474,7 +469,6 @@ impl ProDraw {
                     continue;
                 }
 
-                // should_merge 在原版恒为 False（死分支），不复刻
                 let list = self.as_list(&content);
                 for (s_idx, ct) in list.iter().enumerate() {
                     let current_y = ls * (base_y_idx + s_idx as i64);
@@ -496,7 +490,7 @@ impl ProDraw {
         Ok(img)
     }
 
-    /// 对应 `TopoInboundPro.draw`（outbound=false）/ `TopoOutboundPro.draw`（outbound=true）。
+    /// Renders a Pro topology report.
     pub fn render_topo_pro(&self, outbound: bool) -> Result<Canvas> {
         let inner = &self.inner;
         let ls = inner.cfg.linespace;
@@ -752,7 +746,7 @@ fn compose_images(img1: Canvas, img2: Canvas, linespace: i64) -> Result<(Canvas,
     Ok((out, (out_w, out_h.max(1))))
 }
 
-/// 对应 `TopoDraw`：普通双图拼接。
+/// Renderer for network topology tables.
 #[derive(Debug)]
 pub struct TopoDraw;
 
@@ -815,7 +809,7 @@ impl TopoDraw {
     }
 }
 
-/// 对应 `TopoDrawPro`：多后端双图拼接（flat 数据走普通 Topo，嵌套走 Pro）。
+/// Renderer for Pro topology tables.
 #[derive(Debug)]
 pub struct TopoDrawPro;
 
@@ -940,7 +934,7 @@ impl TopoDrawPro {
     }
 }
 
-/// 对应 `_topo_multi_flat`：`allinfo["_topo_multi_flat"]` 的真值判定。
+/// Flattens results from multiple backends for topology rendering.
 fn topo_multi_flat(t: &InfoTable) -> bool {
     t.get("_topo_multi_flat")
         .and_then(|col| col.first())

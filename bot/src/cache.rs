@@ -1,16 +1,4 @@
-//! 进程级缓存实例，对应 Python `bot/cache.py`。
-//!
-//! 原版在模块级创建一批全局缓存对象（asyncio 单线程，未加锁）。Rust 侧把它们
-//! 收拢进 [`ProcessCaches`]，每个缓存各自用 `Mutex` 包裹 —— 比「一把大锁」粒度更细，
-//! 也与本仓库其它共享状态（`AppState` / `queue`）的加锁风格一致。
-//!
-//! 与原版的差异（已在汇报中说明）：
-//! 1. `INVITE_CACHE` / `BOT_MESSAGE_CACHE` 原版存 pyrogram `Message`；Rust 侧存
-//!    [`MessageHandle`]（chat_id + message_id 的寻址句柄，足够编辑/删除定位）。
-//! 2. `SUB_CACHE` 原版存 `(deepcopy(ClashCleaner), time.time())`；Rust 侧改用
-//!    `Arc<ClashCleaner>` 共享（无需深拷贝），时间戳语义不变。
-//! 3. 原版 `TASK_SESSION_CACHE` / `TASK_TARGET_CACHE` 仅经 `TASK_SESSION_REPO`
-//!    使用，Rust 侧由 [`TaskSessionRepository`] 直接持有，不再单列全局。
+//! Stores shared bot state and indexes active tasks by message.
 
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -23,35 +11,26 @@ use crate::miaospeed::task_types::TaskRequest;
 use crate::query::SelectionCache;
 use crate::queue::BoundedOrderedMap;
 
-/// 对应原版 `bot/config.py::TASK_CACHE_MAX_SIZE`。
+/// Maximum number of cached tasks.
 pub const TASK_CACHE_MAX_SIZE: usize = 256;
-/// 对应原版 `bot/config.py::TASK_CACHE_TTL_SECONDS`。
+/// Task cache lifetime in seconds.
 pub const TASK_CACHE_TTL_SECONDS: u64 = 1800;
 
-/// 消息寻址句柄：替代原版缓存里的 pyrogram `Message`。
-///
-/// 缓存消费者（编辑/删除被邀请人消息、bot 消息）只需要 chat_id + message_id 定位。
+/// Identifies a Telegram message by chat and message ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessageHandle {
     pub chat_id: i64,
     pub message_id: i32,
 }
 
-/// 会话类型擦除别名：任务会话仓库以 `dyn TaskSession` 存放（`TaskContext` 接入后实现该 trait 即可）。
+/// Shared task session stored without its concrete context type.
 pub type DynTaskSession = Arc<dyn TaskSession>;
 
-/// `ACCEPT_CACHE` 的值形态（原版是 `dict`）。
-///
-/// 原版每格是一个 `msg_cache` 字典；Rust 侧换成显式的 [`SelectionCache`]，
-/// 字段逐条对应字典键（`selected`/`slaves`/`slave`/`sort`/`suburl`/`request` …）。
+/// Cached selections for an inline keyboard.
 type AcceptCache = LastUpdatedOrderedMap<String, SelectionCache>;
-/// `SLAVE_REQ_CACHE` 的值形态（原版是 `SlaveRequest`）。
+/// Cached requests for submitted tasks.
 type SlaveReqCache = LastUpdatedOrderedMap<String, TaskRequest>;
-/// `SUB_CACHE` 的值形态：`(原始订阅文本, 写入时间)`。
-///
-/// 原版存 `(deepcopy(ClashCleaner), time.time())`；Rust 的 `ClashCleaner` 不是 `Clone`
-/// （内含解析后的 YAML 树，深拷贝代价也不低），而缓存要解决的其实是**重复拉取**，
-/// 所以这里存原始文本、命中后重新清洗一次（纯 CPU，无网络）。
+/// Raw subscription content and its insertion time.
 type SubCache = BoundedOrderedMap<String, (String, f64)>;
 /// 邀请消息缓存（被邀请人原消息 / bot 消息）。
 type InviteMsgCache = TimedBoundedCache<String, MessageHandle>;
@@ -60,27 +39,27 @@ type InviteSessionCache = TimedBoundedCache<String, Arc<Mutex<InviteSession>>>;
 /// 任务会话仓库（内含 `TASK_SESSION_CACHE` 与 `TASK_TARGET_CACHE`）。
 pub type TaskSessionRepo = TaskSessionRepository<dyn TaskSession>;
 
-/// 进程级缓存集合，对应原版 `bot/cache.py` 的模块级全局对象。
+/// Caches shared by all bot handlers in this process.
 #[derive(Debug)]
 pub struct ProcessCaches {
-    /// 后端连通性检查结果缓存（原版 `CHECK_SLAVE_CACHE`）。
+    /// Latest backend connectivity report.
     pub check_slave: Mutex<CheckSlaveCache>,
-    /// TG 内联按钮结果临时缓存（原版 `ACCEPT_CACHE`，容量 100）。
+    /// Temporary selections for inline keyboards.
     pub accept: Mutex<AcceptCache>,
-    /// 后端任务请求缓存（原版 `SLAVE_REQ_CACHE`，容量 100）。
+    /// Backend requests available for repeat tasks.
     pub slave_req: Mutex<SlaveReqCache>,
-    /// 订阅缓存（原版 `SUB_CACHE`，容量 100，满即整表清空）。
+    /// Cached subscription bodies and timestamps.
     pub sub: Mutex<SubCache>,
     document_sub: Mutex<SubCache>,
-    /// 回复文档 id（原版直接从 `reply_to_message.document` 读取，容量 100）。
+    /// Document IDs for messages referenced by replies.
     pub reply_doc: Mutex<BoundedOrderedMap<String, i64>>,
-    /// 被邀请人原消息（原版 `INVITE_CACHE`）。
+    /// Original messages associated with invitations.
     pub invite: Mutex<InviteMsgCache>,
-    /// bot 发送消息的上下文关联缓存（原版 `BOT_MESSAGE_CACHE`）。
+    /// Context associated with outgoing bot messages.
     pub bot_message: Mutex<InviteMsgCache>,
-    /// 邀请相关会话缓存（原版 `INVITE_SESSION_CACHE`）。
+    /// Active invitation sessions.
     pub invite_session: Mutex<InviteSessionCache>,
-    /// 任务会话仓库（原版 `TASK_SESSION_REPO`）。
+    /// Active tasks indexed by their Telegram messages.
     pub task_session_repo: Mutex<TaskSessionRepo>,
 }
 
@@ -107,19 +86,10 @@ impl Default for ProcessCaches {
     }
 }
 
-/// 进程级单例，对应原版模块级全局对象。
+/// Shared caches for the running bot.
 pub static PROCESS_CACHES: LazyLock<ProcessCaches> = LazyLock::new(ProcessCaches::new);
 
-// ---------------------------------------------------------------------------
-// 任务会话（对应原版 `utils/types/task.py::TaskContext` 的仓库交互面）
-// ---------------------------------------------------------------------------
-
-/// 任务会话在会话仓库里需要的最小信息。
-///
-/// 原版 `TaskContext` 还携带 `state` / `selection` / `executor` / `source_message`
-/// 等 UI 相关字段；Rust 侧这些各自归属（选择器状态在 `SelectionCache`、进度在
-/// `miaospeed::progress`），仓库只需要 `task_id` 与 `target_key` 的联动，
-/// 因此这里只实现 [`TaskSession`] 契约。
+/// Identifies a task and its associated messages.
 #[derive(Debug)]
 pub struct TaskContext {
     task_id: String,
@@ -152,10 +122,7 @@ impl TaskSession for TaskContext {
     }
 }
 
-/// [`register_task_session`] 返回的守卫：`Drop` 时注销对应会话。
-///
-/// 对应原版 `submit.py::_run_chat_task` 的 `async with self.sessions.track(context)`
-/// —— 任务无论正常结束、失败还是取消，都会注销会话与目标键。
+/// Unregisters the task session when dropped.
 #[derive(Debug)]
 pub struct TaskSessionGuard {
     task_id: String,
@@ -173,10 +140,7 @@ impl Drop for TaskSessionGuard {
     }
 }
 
-/// 任务启动时登记会话（对应 `submit.py::_create_chat_context` + `track`）。
-///
-/// `target_key` 用 `chat_key(bot_msg_chat_id, bot_msg_id)`，与停止测速
-/// （`stopspeed.py::resolve_conn_key`）和 callback 反查用的键一致。
+/// Registers a task until the returned guard is dropped.
 pub fn register_task_session(task_id: &str, chat_id: i64, message_id: i64) -> TaskSessionGuard {
     let target_key = TaskSessionRepo::chat_key(chat_id, message_id);
     let context: Arc<dyn TaskSession> = Arc::new(TaskContext::new(task_id, Some(target_key)));
@@ -190,7 +154,7 @@ pub fn register_task_session(task_id: &str, chat_id: i64, message_id: i64) -> Ta
     }
 }
 
-/// 注销会话（对应 `TaskSessionRepository.unregister`）。
+/// Removes a finished task from the session index.
 pub fn unregister_task_session(task_id: &str) {
     let mut repo = PROCESS_CACHES
         .task_session_repo
@@ -199,7 +163,7 @@ pub fn unregister_task_session(task_id: &str) {
     repo.unregister(task_id);
 }
 
-/// 按消息坐标反查会话（对应 `stopspeed.py::resolve_conn_key` 的 `TASK_SESSION_REPO.resolve`）。
+/// Finds the active task associated with a Telegram message.
 pub fn resolve_task_id_for_message(chat_id: i64, message_id: i64) -> Option<String> {
     let target_key = TaskSessionRepo::chat_key(chat_id, message_id);
     let mut repo = PROCESS_CACHES
@@ -210,12 +174,7 @@ pub fn resolve_task_id_for_message(chat_id: i64, message_id: i64) -> Option<Stri
         .map(|ctx| ctx.task_id().to_string())
 }
 
-// ---------------------------------------------------------------------------
-// `SLAVE_REQ_CACHE`（原版按 **creator** 为键，供 `/re` 复用上一次的请求）
-// ---------------------------------------------------------------------------
-
-/// 写入 `SLAVE_REQ_CACHE[creator]`（对应 `submit.py::_run_chat_task` 的
-/// `SLAVE_REQ_CACHE[slavereq.task.creator] = deepcopy(slavereq)`）。
+/// Saves a request for later reuse by its creator.
 pub fn store_slave_request(creator: i64, request: &TaskRequest) {
     let mut cache = PROCESS_CACHES
         .slave_req
@@ -224,7 +183,7 @@ pub fn store_slave_request(creator: i64, request: &TaskRequest) {
     cache.insert(creator.to_string(), request.clone());
 }
 
-/// 读取 `SLAVE_REQ_CACHE[creator]`（对应 `repeat.py::repeat_task` 的 `SLAVE_REQ_CACHE.get(ID)`）。
+/// Looks up a creator's most recent task request.
 pub fn load_slave_request(creator: i64) -> Option<TaskRequest> {
     let cache = PROCESS_CACHES
         .slave_req
@@ -233,7 +192,7 @@ pub fn load_slave_request(creator: i64) -> Option<TaskRequest> {
     cache.get(&creator.to_string()).cloned()
 }
 
-/// 读取最近一次 `/checkslave(s)` 的结果（对应原版 `CHECK_SLAVE_CACHE.get(UNIQ_KEY)`）。
+/// Returns the latest backend health report.
 pub fn latest_check_slave() -> Option<koipy_core::types::ipcheck::NetworkMetricResult> {
     let cache = PROCESS_CACHES
         .check_slave
@@ -242,8 +201,7 @@ pub fn latest_check_slave() -> Option<koipy_core::types::ipcheck::NetworkMetricR
     cache.get(CheckSlaveCache::UNIQ_KEY).cloned()
 }
 
-/// 写入 `CHECK_SLAVE_CACHE[UNIQ_KEY]`（对应 `checkslaves.py::check_to_image` 的
-/// `CHECK_SLAVE_CACHE[CHECK_SLAVE_CACHE.UNIQ_KEY] = metric_result`）。
+/// Caches the latest backend health report.
 pub fn store_check_slave(result: &koipy_core::types::ipcheck::NetworkMetricResult) {
     let mut cache = PROCESS_CACHES
         .check_slave
@@ -256,15 +214,7 @@ pub fn store_check_slave(result: &koipy_core::types::ipcheck::NetworkMetricResul
 // `SUB_CACHE`（订阅正文缓存，TTL = `bot.cacheTime`）
 // ---------------------------------------------------------------------------
 
-/// 对应 `bot/check.py::is_reload` 的**反向**判断：返回可复用的缓存正文。
-///
-/// 原版语义：
-/// ```python
-/// cache_time = CONFIG.bot.cacheTime if 0 <= CONFIG.bot.cacheTime else 60
-/// if cache_time == 0: pass                      # 0 → 每次都重新拉
-/// elif time.time() - sub_time <= CONFIG.bot.cacheTime: need_reload = False
-/// ```
-/// 注意比较用的是**配置原值**（可能是负数），所以负数等价于「永不命中」。
+/// Returns the cached subscription body while its age is within the configured lifetime.
 pub fn cached_sub_raw(url: &str, cache_time: i64, now: f64) -> Option<String> {
     if cache_time <= 0 {
         return None;
@@ -443,7 +393,7 @@ mod tests {
         store_sub_raw(url, "proxies: []", 1000.0);
         // 未过期
         assert_eq!(cached_sub_raw(url, 60, 1030.0).as_deref(), Some("proxies: []"));
-        // 正好等于 TTL 仍算命中（原版 `<=`）
+        // An entry remains valid at the exact expiry boundary.
         assert_eq!(cached_sub_raw(url, 60, 1060.0).as_deref(), Some("proxies: []"));
         // 过期
         assert_eq!(cached_sub_raw(url, 60, 1061.0), None);
@@ -455,7 +405,7 @@ mod tests {
         store_sub_raw(url, "x", 10.0);
         // cacheTime=0 → 每次都重新拉
         assert_eq!(cached_sub_raw(url, 0, 10.0), None);
-        // 负数 → 原版比较的是配置原值，等价于永不命中
+        // A negative lifetime disables cache hits.
         assert_eq!(cached_sub_raw(url, -1, 10.0), None);
     }
 

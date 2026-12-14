@@ -1,13 +1,4 @@
-//! 反向模式下的客户端回环测试（MS-05 接线）。
-//!
-//! 与 `loopback_fake_server.rs` 的区别：那边是「koipy 拨 fake server」，
-//! 这里是「fake 后端拨 koipy」，任务经**反向池**借到连接后跑完并归还。
-//! 断言的关键行为：
-//!
-//! - `MiaoSpeedClient::start` 在反向模式下借连接、发请求、收结果，跑完**归还**
-//!   而不是关闭；
-//! - 第二个任务复用同一条连接（后端只握一次手）；
-//! - 后端没拨进来时，任务报错走「连不上」路径而不是 panic。
+//! Exercises the reverse client against a local WebSocket server.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

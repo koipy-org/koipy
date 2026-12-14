@@ -1,8 +1,4 @@
-//! `KoiConfig` 字段树的结构差分：与 Python 侧的 dataclass 字段树逐路径比对。
-//!
-//! 只比对**结构**（键与嵌套形状），不比对值，因此不受运行环境影响。
-//! 目的是抓出「Rust 结构体多了/少了字段」这类偏差。
-//! 基线由 `tests/oracle/config_fields_oracle.py` 生成。
+//! Checks that serialized configuration includes the expected field paths.
 #![allow(clippy::panic)]
 
 use std::collections::BTreeSet;
@@ -12,7 +8,7 @@ use serde_yaml::Value;
 
 const BASELINE: &str = include_str!("../../tests/fixtures/config_fields_baseline.json");
 
-/// 把 Python 导出的字段树 JSON 摊平成点分路径集合。
+/// Collects nested field paths from the expected JSON structure.
 fn flatten_json(value: &serde_json::Value, prefix: &str, out: &mut BTreeSet<String>) {
     match value {
         serde_json::Value::Object(map) => {
@@ -35,10 +31,7 @@ fn flatten_json(value: &serde_json::Value, prefix: &str, out: &mut BTreeSet<Stri
     }
 }
 
-/// 把 Rust 配置序列化后的 YAML 值摊平成点分路径集合。
-///
-/// 序列不向下钻取元素：Python 侧的 `field_tree` 对 list 字段也只给一个叶子，
-/// 两边保持同样的粒度才能公平比对。
+/// Collects field paths from the serialized YAML configuration.
 fn flatten_yaml(value: &Value, prefix: &str, out: &mut BTreeSet<String>) {
     match value {
         Value::Mapping(map) if !map.is_empty() => {
@@ -91,7 +84,6 @@ fn every_python_field_path_exists_in_rust() {
     let py = python_paths();
     let rs = rust_paths();
 
-    // 只检查 Python 侧声明的路径是否都能在 Rust 侧找到（序列里的元素形状单独看）。
     let missing: Vec<&String> = py.difference(&rs).collect();
     assert!(
         missing.is_empty(),

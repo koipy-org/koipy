@@ -1,6 +1,4 @@
-//! 订阅与后端状态指令：`/subinfo` `/checkslave(s)`。
-//!
-//! 对应 Python `subinfo.py` / `checkslaves.py`。
+//! Reports subscription usage and backend health.
 
 use koipy_core::config::{ParsedSlave, SlaveConfig};
 
@@ -10,20 +8,14 @@ use crate::miaospeed::executor::MiaoSpeedBackendPinger;
 use crate::perf::{RenderSource, RenderTimer};
 use crate::state::AppState;
 
-/// `/subinfo` `/traffic` `/流量查询` —— 查询订阅流量（原版 `get_subinfo`）。
-///
-/// 未授权用户且未配置 http 代理时直接拒绝（`subinfo6`）；
-/// 缺参数回复用法（`subinfo2`）；有参数时先回「正在查询」（`subinfo3`），
-/// 再拉取订阅流量（`SubCollector::get_sub_traffic`）并按 `pretty_str` 渲染。
+/// Fetches and displays subscription traffic and expiry details.
 pub fn subinfo(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let sender_id = ctx.sender_id.unwrap_or(-1);
     let config = state.config();
 
-    // 原版：`if ID not in CONFIG.user and not CONFIG.network.httpProxy`
     let is_member = config.user.iter().any(|v| super::value_as_i64(v) == Some(sender_id));
     let has_proxy = config.network.httpProxy.as_deref().is_some_and(|p| !p.is_empty());
     if !is_member && !has_proxy {
-        // 原版提示 10 秒后自动删除（TG-05）。
         return vec![Action::plain(lang_text(state, "subinfo6"))];
     }
 
@@ -32,7 +24,6 @@ pub fn subinfo(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         return vec![Action::plain(lang_text(state, "subinfo2"))];
     }
 
-    // 原版先发 `subinfo3` 提示，再编辑为结果。
     let mut actions = vec![Action::plain(lang_text(state, "subinfo3"))];
 
     let subname = args.get(1).cloned().unwrap_or_default();
@@ -73,9 +64,7 @@ pub fn subinfo(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     actions
 }
 
-/// 同步拉取订阅流量（handler 是同步上下文，借多线程 runtime 阻塞等待）。
-///
-/// 无 runtime（单元测试）时返回 `None`，与原版失败路径同形。
+/// Fetches subscription usage with a blocking request.
 fn fetch_sub_traffic(url: &str, config: &koipy_core::config::KoiConfig) -> Option<koipy_core::types::subinfo::SubInfo> {
     let url = url.to_string();
     let config = config.clone();
@@ -90,7 +79,7 @@ fn fetch_sub_traffic(url: &str, config: &koipy_core::config::KoiConfig) -> Optio
     }
 }
 
-/// 输出形态（原版 `OutputType`：`?output=text|image|json`，默认 image）。
+/// Resolves the requested health report format.
 fn output_type_of(cmd_opt: &serde_json::Value) -> String {
     cmd_opt
         .get("output")
@@ -100,7 +89,7 @@ fn output_type_of(cmd_opt: &serde_json::Value) -> String {
         .to_lowercase()
 }
 
-/// 最近一次文本体检结果（原版 `CHECK_TIME`）。
+/// Caches the most recent text report.
 fn check_time_cache() -> &'static std::sync::Mutex<Vec<(f64, String)>> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(f64, String)>>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
@@ -113,9 +102,7 @@ fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// 原版 `should_refresh_check_time`：非管理员一律看缓存；管理员 10 秒内也不重查。
-///
-/// 返回 `Some(要回复的文本)` 表示「不要重新检查」。
+/// Reuses the cached report for regular users and for admins within ten seconds.
 fn cached_check_text(ctx: &MessageContext, state: &AppState) -> Option<String> {
     let (t1, alive) = {
         let guard = check_time_cache().lock().unwrap_or_else(|p| p.into_inner());
@@ -144,14 +131,13 @@ fn store_check_text(text: String) {
     guard.push((now_secs(), text));
 }
 
-/// 文本报告（原版 `check_to_text` 的拼装）。
+/// Formats backend health checks as a text report.
 fn build_text_report(state: &AppState, slaves: &[ParsedSlave], results: &[(i64, String)]) -> String {
     let ws_info = lang_text(state, "ws_info");
     let colon = lang_text(state, "colon");
     let mut ok_lines = Vec::new();
     let mut fail_lines = Vec::new();
     for (slave, (latency, version)) in slaves.iter().zip(results.iter()) {
-        // 原版 `check_to_text` 会跳过非 miaospeed 后端（`if not isinstance(_ws, MiaoSpeedSlave): continue`）。
         if !matches!(slave, ParsedSlave::MiaoSpeed(_)) {
             continue;
         }
@@ -184,7 +170,7 @@ fn build_text_report(state: &AppState, slaves: &[ParsedSlave], results: &[(i64, 
     text
 }
 
-/// 采集体检指标（原版 `check_to_image` 的 metrics 组装）。
+/// Collects backend measurements for a health report.
 fn build_metric_result(
     state: &AppState,
     slaves: &[ParsedSlave],
@@ -249,7 +235,7 @@ fn measure_sync(
     }
 }
 
-/// `address` → `(host, port)`；非法地址返回 `None`（原版 `probe_endpoint`）。
+/// Splits a backend address into host and port.
 fn parse_host_port(address: &str) -> Option<(String, u16)> {
     let idx = address.rfind(':')?;
     if idx == 0 {
@@ -266,9 +252,7 @@ fn slave_json(slave: &ParsedSlave) -> serde_json::Value {
     })
 }
 
-/// 渲染报告图（DRAW-03 的 image 形态）；字体/资源缺失时返回 `None` 交由调用方退化。
-///
-/// `measure_secs` 对应原版 `int(time.time() - t2)`（测量阶段耗时，写进页脚）。
+/// Renders backend metrics as a PNG report.
 fn render_metrics_png(
     state: &AppState,
     result: &koipy_core::types::ipcheck::NetworkMetricResult,
@@ -291,7 +275,6 @@ fn render_metrics_png(
         ..DrawConfig::default()
     };
     cfg.slavereq.task_name = lang_text(state, "checkslaves_report");
-    // 原版 `draw_cfg.filter.include/exclude = include/exclude`（页脚过滤器行）。
     cfg.filter.include = include.to_string();
     cfg.filter.exclude = exclude.to_string();
     cfg.timeused = measure_secs.to_string();
@@ -304,25 +287,12 @@ fn render_metrics_png(
     Some((png, size))
 }
 
-/// `/checkslave` `/checkslaves` —— 后端连通性体检（原版 `checkslaves.py::check`）。
-///
-/// 三种输出形态：`?output=text` 文本列表、`?output=json` JSON 文档、默认渲染报告图。
-///
-/// 执行顺序严格对齐原版：文本形态的缓存刷新判断 → `SAFE_LOCK` → 回 `ws_info9` →
-/// 解析后端 → 探测 → 按形态产出。
-///
-/// **探测不在这里做**：原版每个 handler 是独立 asyncio task，体检期间其它指令照常
-/// 响应；Rust 侧更新循环是串行的，同步 handler 里 `block_in_place` 会把整条更新流
-/// 堵住（实测：体检结束前其它指令全无响应）。所以这里只做纯判定并占名额，
-/// `ws_info9` 提示与探测 + 出图都交给 telegram 层的 [`Action::CheckSlaves`] 分支
-/// （它需要那条提示消息的 id 才能像原版一样 `botmsg.edit(...)`）。
+/// Schedules a backend health check or returns a cached report.
 pub fn checkslaves(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let args = getargs(&ctx.text, ' ');
     let cmd_opt = koipy_core::cleaner::parse_command_option(args.first().map(String::as_str).unwrap_or(""));
     let include = cmd_opt.get("include").and_then(serde_json::Value::as_str).unwrap_or("");
     let exclude = cmd_opt.get("exclude").and_then(serde_json::Value::as_str).unwrap_or("");
-    // 原版 `cmd_opt.get("slaves", cmd_opt.get("slave", None))`：
-    // `slaves` 是列表，`slave` 是单个字符串。
     let slaveid = cmd_opt
         .get("slaves")
         .and_then(serde_json::Value::as_array)
@@ -347,16 +317,11 @@ pub fn checkslaves(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         return vec![Action::plain(cached)];
     }
 
-    // 2) 对应 `if SAFE_LOCK.locked(): await message.reply(lang.ws_info8); return`。
     let Some(slot) = try_acquire_check_slot() else {
         return vec![Action::plain(lang_text(state, "ws_info8"))];
     };
 
-    // 3) 原版先 reply `ws_info9`，再解析后端并执行。
-    //
-    // 注意：`ws_info9` **不在这里发出**。它由 telegram 层的 `Action::CheckSlaves`
-    // 分支负责发送，因为那条提示消息的 id 必须交给后台任务（原版 `botmsg.edit(...)`
-    // 与 `check_photo(..., botmsg, ...)` 都依赖它）。handler 只做纯判定。
+    // Telegram sends the progress prompt so the job can use its message ID.
     let config = state.config();
     let ws_slave = resolve_ws_slaves(&config.slaveConfig, include, exclude, slaveid.as_deref());
 
@@ -371,11 +336,7 @@ pub fn checkslaves(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     })]
 }
 
-/// `SAFE_LOCK` 的占用标记（原版 `asyncio.Lock`）。
-///
-/// 旧实现用 `MutexGuard` 表达「检查中」，但 guard 只能在同步 handler 内持有；
-/// 现在探测跑在后台线程，guard 无法跨 `spawn_blocking` 传递，因此改成一个显式的
-/// 「进行中」标记 —— 由 [`CheckSlot`] 的 `Drop` 清理。
+/// Tracks whether a backend health check is already running.
 fn check_inflight() -> &'static std::sync::atomic::AtomicBool {
     static INFLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     &INFLIGHT
@@ -417,10 +378,7 @@ impl Drop for CheckSlot {
     }
 }
 
-/// 后台体检任务的执行体（由 telegram 层在 `spawn_blocking` 里调用）。
-///
-/// 对应原版 `async with SAFE_LOCK:` 之后的全部逻辑：探测 → 缓存 → 文本/JSON/图片。
-/// 返回要发出去的动作；`bot_msg_id` 的编辑由调用方完成（原版 `botmsg.edit(...)`）。
+/// Runs the health check and delivers the requested report format.
 pub fn run_check_job(state: &AppState, job: &crate::command::CheckSlavesJob) -> Vec<Action> {
     let pinger = MiaoSpeedBackendPinger;
     let measured_at = std::time::Instant::now();
@@ -436,13 +394,11 @@ pub fn run_check_job(state: &AppState, job: &crate::command::CheckSlavesJob) -> 
         }
         _ => {
             let result = build_metric_result(state, &job.slaves, &results);
-            // 原版：一条指标都没有时直接退化为文本（并记一条 warning）。
             if result.metrics.is_empty() {
                 tracing::warn!("Checkslaves: no backend in the slave list, falling back to text");
                 actions.push(Action::plain(build_text_report(state, &job.slaves, &results)));
                 return actions;
             }
-            // 原版在 JSON / 图片分支之前就把结果写进 `CHECK_SLAVE_CACHE`。
             crate::cache::store_check_slave(&result);
             if job.output == "json" {
                 actions.push(Action::SendDocument {
@@ -460,8 +416,6 @@ pub fn run_check_job(state: &AppState, job: &crate::command::CheckSlavesJob) -> 
                         name: "checkslaves.png".to_string(),
                         caption: Some(lang_text(state, "checkslaves_report")),
                         delete_after_secs: None,
-                        // 原版 `check_photo(..., size, ...)` 内部同样走
-                        // `ImageDeliveryPolicy.requires_document`。
                         force_document: koipy_core::export::requires_document(
                             Some(size),
                             false,
@@ -477,17 +431,12 @@ pub fn run_check_job(state: &AppState, job: &crate::command::CheckSlavesJob) -> 
     actions
 }
 
-/// 后端探测接口（MS-03 未接入前的占位 trait）。
-///
-/// 形态对齐原版 `safe_ping` 的返回：`(延迟 ms, 版本描述)`；
-/// 探测失败或不可达时返回 `(0, "N/A")`。
+/// Measures backend reachability for health reports.
 pub trait BackendPinger: Send + Sync {
     fn ping(&self, slave: &ParsedSlave) -> (i64, String);
 }
 
-/// `checkslaves.py::resolve_ws_slaves`：按 include/exclude 正则与 slaveid 筛选后端。
-///
-/// 都没有命中时回退为全部 miaospeed 类型后端。
+/// Resolves the WebSocket backends to check.
 pub fn resolve_ws_slaves(
     slave_config: &SlaveConfig,
     include: &str,
@@ -528,7 +477,7 @@ pub fn resolve_ws_slaves(
     selected
 }
 
-/// `ParsedSlave` 没有实现 `PartialEq`，按 `(id, type)` 判等即可满足原版去重语义。
+/// Checks whether two entries refer to the same backend.
 pub(crate) fn same_slave(a: &ParsedSlave, b: &ParsedSlave) -> bool {
     match (a, b) {
         (ParsedSlave::MiaoSpeed(x), ParsedSlave::MiaoSpeed(y)) => x.id == y.id,
@@ -537,7 +486,7 @@ pub(crate) fn same_slave(a: &ParsedSlave, b: &ParsedSlave) -> bool {
     }
 }
 
-/// 原版 `re.findall(pattern, comment)` 为真的过滤。
+/// Filters backends by matching their comments against a pattern.
 fn filter_by_comment(slaves: &[ParsedSlave], pattern: &str) -> Vec<ParsedSlave> {
     let regex = regex::Regex::new(pattern).ok();
     slaves
@@ -701,7 +650,7 @@ mod tests {
         let picked = resolve_ws_slaves(&config.slaveConfig, "US", "US-01", None);
         assert_eq!(picked.len(), 1);
         assert_eq!(slave_id(&picked[0]), Some("s3"));
-        // 原版怪癖：只给 exclude 而没有 include 时，筛选结果为空 → 回退全部 miaospeed
+        // An exclusion alone leaves the selection empty and triggers the default backend list.
         let picked = resolve_ws_slaves(&config.slaveConfig, "", "US", None);
         assert_eq!(picked.len(), 2);
         // slaveid 精确选择
@@ -713,10 +662,7 @@ mod tests {
         assert_eq!(picked.len(), 2);
     }
 
-    /// 原版 `cmd_opt.get("slaves", cmd_opt.get("slave", None))`：单个 `?slave=` 也要生效。
-    /// 新架构下 `checkslaves` 只产出 `Action::CheckSlaves`（提示消息由 telegram 层发），
-    /// 真正的结果要用 `run_check_job` 跑。测试没有 tokio runtime，
-    /// `MiaoSpeedBackendPinger::ping` 恒为 `(0, "N/A")`，所以得到「0 个存活」。
+    /// Executes a backend check job.
     fn run_job(st: &AppState, actions: Vec<Action>) -> Vec<Action> {
         let job = actions
             .into_iter()
@@ -794,7 +740,7 @@ mod tests {
         assert!(matches!(actions[0], Action::CheckSlaves(_)), "实际: {actions:?}");
     }
 
-    /// 名额互斥（原版 `SAFE_LOCK`）：体检进行中再发，回 `ws_info8` 且不再派任务。
+    /// Verifies that only one backend check can run at a time.
     #[test]
     fn checkslaves_rejects_concurrent_run_while_slot_held() {
         let _guard = checkslaves_guard();
@@ -817,11 +763,7 @@ mod tests {
         assert!(matches!(third[0], Action::CheckSlaves(_)), "释放后应可再次体检");
     }
 
-    /// 真实 runtime 上的并发守卫：体检在后台线程跑时，其它指令照常响应。
-    ///
-    /// 复刻原版「每个 handler 是独立 task」：`run_check_job` 丢到 `spawn_blocking`
-    /// 之后，主线程必须能立刻继续处理别的请求（这里用一个短 sleep 代表「其它指令」
-    /// 并断言它在体检结束前就完成）。
+    /// Checks that backend probes leave the async runtime responsive.
     #[test]
     fn checkslaves_job_does_not_block_the_runtime() {
         // 串行锁在 runtime 之外持有：它保护的是进程级全局状态，不是 async 资源。

@@ -1,15 +1,4 @@
-//! 定时任务（对应 Python `bot/cron/*`）。
-//!
-//! 四个 cron 循环与原版的对应关系：
-//! - [`cron_edit_message`]   ← `cron_message.py::cron_edit_message`
-//! - [`cron_delete_message`] ← `cron_message.py::cron_delete_message`
-//! - [`cron_ws_message`]     ← `cron_queue.py::cron_ws_message`
-//! - [`cron_image_send`]     ← `cron_queue.py::cron_image_send`
-//! - [`cron_handler_expiry`] ← `cron_handler.py::cron_delete_handler`
-//!
-//! 每个函数都是「处理一个周期」：drain 队列 → 逐条判断 → 执行/放回。
-//! 通过 [`MessageOps`] + [`Clock`] 注入，离线可测；真实接线由
-//! `telegram::ops` 提供，`spawn_all` 按 1 秒周期在后台跑。
+//! Drains scheduled message queues and expires idle handlers.
 
 use std::sync::Arc;
 
@@ -19,7 +8,7 @@ use crate::queue::message::{MessageDeleteQueue, MessageEditQueue};
 use crate::queue::ws_message::{ImageSendItem, WsMessageItem, WsMessageQueue};
 use crate::queue::{Clock, CronCounters, MIN_EDIT_INTERVAL, MessageOps, group_rate_limit_ok};
 
-/// 处理消息编辑队列的一个周期（原版 `cron_edit_message`）。
+/// Processes pending message edits.
 pub async fn cron_edit_message(
     queue: &MessageEditQueue,
     ops: &mut dyn MessageOps,
@@ -28,7 +17,6 @@ pub async fn cron_edit_message(
 ) {
     let now = clock.now_secs();
     for edit in queue.take_batch() {
-        // 原版：chat_id / msg_id 缺失（0）时跳过 get_messages，直接判空丢弃
         if edit.chat_id == 0 || edit.msg_id == 0 {
             continue;
         }
@@ -55,7 +43,6 @@ pub async fn cron_edit_message(
             queue.defer(edit);
             continue;
         }
-        // 执行编辑；MessageNotModified 等错误按原版吞掉
         let Some(_in_flight) = queue.begin_edit(&edit) else {
             continue;
         };
@@ -82,7 +69,7 @@ pub async fn cron_edit_message(
     }
 }
 
-/// 处理消息删除队列的一个周期（原版 `cron_delete_message`）。
+/// Deletes messages whose scheduled time has arrived.
 pub async fn cron_delete_message(queue: &MessageDeleteQueue, ops: &mut dyn MessageOps, clock: &dyn Clock) {
     let now = clock.now_secs();
     for request in queue.take_batch() {
@@ -99,13 +86,7 @@ pub async fn cron_delete_message(queue: &MessageDeleteQueue, ops: &mut dyn Messa
     }
 }
 
-/// 处理 WS 消息队列的一个周期（原版 `cron_ws_message`）。
-///
-/// 关键行为：
-/// - 同一条消息 `(chat_id, msg_id)` 只保留最后一次更新（去重）；
-/// - 冷却期内（同消息 2 秒内已编辑过）放回；
-/// - 未到 delay 时间放回；触发群组频率限制放回；
-/// - 编辑成功记录冷却时间。
+/// Coalesces pending updates per message and retries edits after cooldown.
 pub async fn cron_ws_message(
     queue: &WsMessageQueue,
     ops: &mut dyn MessageOps,
@@ -114,7 +95,7 @@ pub async fn cron_ws_message(
 ) {
     let now = clock.now_secs();
 
-    // 去重：对同一条消息只保留最后一次更新（保持首次出现的位置，原版 dict 语义）
+    // Keep the latest edit for each message in first-seen order.
     let mut unique: Vec<WsMessageItem> = Vec::new();
     let mut seen: Vec<(i64, i32)> = Vec::new();
     for item in queue.drain() {
@@ -170,12 +151,10 @@ pub async fn cron_ws_message(
     }
 }
 
-/// 图片发送每周期批量上限（原版 `batch_size = 3`）。
+/// Maximum number of images processed per batch.
 pub const IMAGE_BATCH_SIZE: usize = 3;
 
-/// 处理图片发送队列的一个周期（原版 `cron_image_send`）。
-///
-/// 每周期最多发 [`IMAGE_BATCH_SIZE`] 张；实际发送通过 [`ImageSender`] 注入。
+/// Delivers a batch of queued images.
 pub async fn cron_image_send(
     sender: &mut dyn ImageSender,
     queue: &crate::queue::ws_message::ImageSendQueue,
@@ -193,7 +172,7 @@ pub async fn cron_image_send(
 
 /// 图片实际发送抽象（grammers 实现见 `telegram::ops`；离线可 mock）。
 pub trait ImageSender: Send {
-    /// 发送图片/文档。`Err` 表示 RPC 失败（原版吞掉并记日志）。
+    /// Sends a photo or document and reports delivery errors.
     fn send<'a>(&'a mut self, item: &'a ImageSendItem) -> BoxFuture<'a, Result<(), crate::error::Error>>;
 }
 
@@ -203,10 +182,7 @@ async fn send_image(sender: &mut dyn ImageSender, item: &ImageSendItem) {
     }
 }
 
-/// 临时 handler 到期清理的一个周期（原版 `cron_delete_handler`）。
-///
-/// 返回已到期的句柄列表，由调用方执行实际的取消动作
-/// （Rust 侧没有 pyrogram 动态 handler 机制）。
+/// Expires inactive message handlers.
 pub fn cron_handler_expiry(queue: &crate::queue::HandlerExpiryQueue, clock: &dyn Clock) -> Vec<String> {
     let now = clock.now_secs();
     let entries = queue.drain();

@@ -1,10 +1,5 @@
 #![allow(non_snake_case)]
-//! miaospeed 协议类型，对应 Python `utils/types/miaospeed.py`。
-//!
-//! 协议没有正式 schema，Python 源码是唯一权威。JSON 键顺序 = dataclass
-//! 字段声明顺序；`SlaveRequest::to_json` 的 `<` / `>` / `&` 转义、
-//! `SlaveRequestConfigs` 按 ApiVersion 删字段（`patch_version`）等非显而易见
-//! 行为全部按原版复刻。
+//! Defines Miaospeed request and response formats.
 
 use serde_json::{Map, Value, json};
 
@@ -13,12 +8,6 @@ use crate::config::model::{
 };
 
 use super::signature::hash_ms;
-
-// ---------------------------------------------------------------------------
-// 标量解码辅助：DictCFG 的兼容规则是「类型完全匹配才赋值，None/null 保持默认」。
-// JSON 侧对应：str 字段只接受字符串，int 字段只接受整数（bool 不算 int），
-// bool 字段只接受布尔。
-// ---------------------------------------------------------------------------
 
 fn wire_str(obj: &Map<String, Value>, key: &str) -> Option<String> {
     obj.get(key).and_then(Value::as_str).map(str::to_string)
@@ -43,7 +32,7 @@ fn obj_of(value: &Value) -> Option<&Map<String, Value>> {
 // 枚举
 // ---------------------------------------------------------------------------
 
-/// 对应 `ScriptType`。`from_obj` 里未知值回落到 `STypeMedia`。
+/// Script format sent to the backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptType {
     Media,
@@ -66,7 +55,7 @@ impl ScriptType {
     }
 }
 
-/// 对应 `SSLType`（int 值枚举）。
+/// TLS mode for a backend request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SslType {
     None,
@@ -92,7 +81,7 @@ impl SslType {
     }
 }
 
-/// 对应 `SlaveRequestMatrixType`。枚举的 name 与 value 相同。
+/// Measurement type requested in a matrix entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlaveRequestMatrixType {
     SpeedAverage,
@@ -175,7 +164,7 @@ impl SlaveRequestMatrixType {
         }
     }
 
-    /// 对应 `SlaveRequestMatrixType(raw_v)`：未知值回落到 `INVALID`。
+    /// Parses the measurement type from its wire name.
     pub fn from_wire(raw: &str) -> Self {
         SlaveRequestMatrixType::ALL
             .iter()
@@ -185,8 +174,7 @@ impl SlaveRequestMatrixType {
     }
 }
 
-/// 对应 `VendorType`，额外带一个 `Empty` 变体：原版 `sign_request` 会把
-/// `Vendor` 属性直接改成 `""`（绕过枚举），参与 Challenge 的哈希输入。
+/// Backend implementation identified by the protocol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VendorType {
     Local,
@@ -205,7 +193,7 @@ impl VendorType {
         }
     }
 
-    /// 对应 `VendorType(raw_v)`：未知值回落到 `VendorInvalid`。
+    /// Parses the vendor from its wire name.
     pub fn from_wire(raw: &str) -> Self {
         match raw {
             "Local" => VendorType::Local,
@@ -220,7 +208,7 @@ impl VendorType {
 // 请求侧类型
 // ---------------------------------------------------------------------------
 
-/// 对应 `Script`。
+/// Script definition for a backend test.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Script {
     pub ID: String,
@@ -246,7 +234,6 @@ impl Script {
         let Some(obj) = obj_of(value) else {
             return s;
         };
-        // 原版 from_obj 先弹出 Type 并做枚举回落。
         if let Some(raw) = obj.get("Type")
             && let Some(text) = raw.as_str()
         {
@@ -274,7 +261,7 @@ impl Script {
     }
 }
 
-/// 对应 `patch_version` 之后被删除的字段集合。
+/// Fields affected by backend API version restrictions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VersionPatch {
     /// 未调用 `patch_version`：所有字段照常序列化。
@@ -286,7 +273,7 @@ pub enum VersionPatch {
     V2,
 }
 
-/// 对应 `SlaveRequestConfigs`。
+/// Configuration sent with a measurement request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlaveRequestConfigs {
     pub STUNURL: String,
@@ -303,8 +290,7 @@ pub struct SlaveRequestConfigs {
     pub UploadURL: String,
     pub UploadDuration: i64,
     pub UploadThreading: i64,
-    /// 原版 `patch_version` 用 `delattr` 物理删除实例属性；这里用补丁状态
-    /// 在序列化时排除对应字段。
+    /// Tracks which fields to omit for the selected API version.
     pub patch: VersionPatch,
 }
 
@@ -363,7 +349,6 @@ impl SlaveRequestConfigs {
             c.TaskRetry = v;
         }
         if let Some(raw) = obj.get("DNSServers") {
-            // 原版类型标注是无参数的 `list`：任何列表都整表接受。
             if let Some(list) = raw.as_array() {
                 c.DNSServers = list.clone();
             }
@@ -386,8 +371,7 @@ impl SlaveRequestConfigs {
         c
     }
 
-    /// 对应 `SlaveRequestConfigs.from_option`：把配置侧 `MiaoSpeedOption`
-    /// （Rust 里叫 `SlaveOption`）铺进请求配置。
+    /// Builds request settings from backend options.
     pub fn from_option(option: &SlaveOption) -> Self {
         Self {
             STUNURL: option.stunURL.clone(),
@@ -407,14 +391,13 @@ impl SlaveRequestConfigs {
         }
     }
 
-    /// 对应 `apply_mihomo_dns_inject`。
+    /// Applies Mihomo DNS settings to the request.
     pub fn apply_mihomo_dns_inject(
         &mut self,
         runtime_cfg: Option<&SlaveRuntimeOption>,
         dns_cfg: Option<&Value>,
         hosts_cfg: Option<&Value>,
     ) {
-        // 原版判定是 `enableDNSInject is not False`：None 也算开启。
         let enabled = runtime_cfg.is_some_and(|r| r.enableDNSInject != Some(false));
         let injector = MihomoDnsInjector::new(dns_cfg, hosts_cfg);
         self.DNSServers = injector
@@ -424,7 +407,7 @@ impl SlaveRequestConfigs {
             .collect();
     }
 
-    /// 对应 `merge_runtime`：runtime 局部覆盖优先于全局 option。
+    /// Merges runtime overrides into request settings.
     pub fn merge_runtime(
         &mut self,
         runtime_cfg: Option<&SlaveRuntimeOption>,
@@ -432,8 +415,6 @@ impl SlaveRequestConfigs {
         hosts_cfg: Option<&Value>,
     ) {
         let Some(runtime_cfg) = runtime_cfg else {
-            // 原版 None 时直接在 `if runtime_cfg.speedThreads` 处抛 AttributeError，
-            // 正常调用链不会传入 None；这里按「无覆盖」处理。
             return;
         };
         if let Some(threads) = runtime_cfg.speedThreads
@@ -452,7 +433,6 @@ impl SlaveRequestConfigs {
             self.DownloadDuration = duration;
         }
         if !runtime_cfg.speedFiles.is_empty() && self.DownloadURL == "DYNAMIC:ALL" {
-            // 对应 random.choice(runtime_cfg.speedFiles)：均匀随机挑一个测速文件。
             use rand::seq::SliceRandom;
             if let Some(picked) = runtime_cfg.speedFiles.choose(&mut rand::thread_rng()) {
                 self.DownloadURL = picked.clone();
@@ -466,7 +446,7 @@ impl SlaveRequestConfigs {
         self.apply_mihomo_dns_inject(Some(runtime_cfg), dns_cfg, hosts_cfg);
     }
 
-    /// 对应 `patch_version`。
+    /// Adjusts the serialized fields for the selected API version.
     pub fn patch_version(&mut self) {
         self.patch = match self.ApiVersion {
             0 | 1 => VersionPatch::V1,
@@ -475,7 +455,7 @@ impl SlaveRequestConfigs {
         };
     }
 
-    /// 对应 `check`：字段范围校验 + 版本补丁。错误文本与原版一致。
+    /// Validates field ranges and applies API version restrictions.
     pub fn check(&mut self) -> Result<(), crate::Error> {
         if self.DownloadDuration < 1 || self.DownloadDuration > 120 {
             return Err(crate::Error::Config(
@@ -546,8 +526,7 @@ impl SlaveRequestConfigs {
     }
 }
 
-/// 对应 `utils/types/task.py::SlaveRuntimeOption` 中 `merge_runtime` 用到的
-/// 字段；MS-03 移植任务层时应迁到独立的 task 类型模块。
+/// Per-task overrides for backend request settings.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SlaveRuntimeOption {
     pub pingURL: Option<String>,
@@ -558,7 +537,7 @@ pub struct SlaveRuntimeOption {
     pub enableDNSInject: Option<bool>,
 }
 
-/// 对应 `SlaveRequestBasics`（字段无默认值，但 wire 上始终全量输出）。
+/// Basic metadata for a backend request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlaveRequestBasics {
     pub ID: String,
@@ -569,7 +548,7 @@ pub struct SlaveRequestBasics {
 }
 
 impl SlaveRequestBasics {
-    /// 对应原版 `SlaveRequest` 默认工厂里的 Basics。
+    /// Creates sample request metadata.
     pub fn example_default() -> Self {
         Self {
             ID: "114514".to_string(),
@@ -619,7 +598,7 @@ impl SlaveRequestBasics {
     }
 }
 
-/// 对应 `SlaveRequestMatrixEntry`。
+/// One test in the backend measurement matrix.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlaveRequestMatrixEntry {
     pub Type: SlaveRequestMatrixType,
@@ -653,7 +632,7 @@ impl SlaveRequestMatrixEntry {
         e
     }
 
-    /// 对应 `SlaveRequestMatrixEntry.Ping()`。
+    /// Creates a ping measurement entry.
     pub fn ping() -> Self {
         Self {
             Type: SlaveRequestMatrixType::TestPingRtt,
@@ -669,7 +648,7 @@ impl SlaveRequestMatrixEntry {
     }
 }
 
-/// 对应 `SlaveRequestOptions`。
+/// Options for running the requested measurements.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SlaveRequestOptions {
     pub Filter: String,
@@ -701,7 +680,7 @@ impl SlaveRequestOptions {
     }
 }
 
-/// 对应 `SlaveRequestNode`。
+/// Node entry sent to the backend.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SlaveRequestNode {
     pub Name: String,
@@ -730,10 +709,10 @@ impl SlaveRequestNode {
     }
 }
 
-/// 对应 `EXTRA_MIN_API_VERSION`：能承载协议附加参数的最低 API 版本。
+/// Earliest API version supporting extra request fields.
 pub const EXTRA_MIN_API_VERSION: i64 = 4;
 
-/// 对应 `canonical_extra`：递归排序映射键，让签名 JSON 对齐 Go 编码器。
+/// Sorts nested object keys for deterministic request signing.
 pub fn canonical_extra(extra: &Value) -> Value {
     match extra {
         Value::Object(map) => {
@@ -752,7 +731,7 @@ pub fn canonical_extra(extra: &Value) -> Value {
     }
 }
 
-/// 对应 Python `if not extra` 的真假判定。
+/// Checks whether the extra request data is empty.
 fn extra_is_empty(extra: &Value) -> bool {
     match extra {
         Value::Null => true,
@@ -764,7 +743,7 @@ fn extra_is_empty(extra: &Value) -> bool {
     }
 }
 
-/// 对应 `SlaveRequest`：miaospeed 的任务请求帧。
+/// Complete measurement request for a backend.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlaveRequest {
     pub Basics: SlaveRequestBasics,
@@ -772,7 +751,7 @@ pub struct SlaveRequest {
     pub Configs: SlaveRequestConfigs,
     pub Vendor: VendorType,
     pub Nodes: Vec<SlaveRequestNode>,
-    /// 对应 `Extra`：字段顺序与 Go 结构体一致，位于 Nodes 之后。
+    /// Additional fields for backends that support them.
     pub Extra: Value,
     pub RandomSequence: String,
     pub Challenge: String,
@@ -794,7 +773,7 @@ impl Default for SlaveRequest {
 }
 
 impl SlaveRequest {
-    /// 对应 `apply_extra`：附加协议参数并把 API 版本抬到能承载它的等级。
+    /// Applies extra fields to the request when supported.
     pub fn apply_extra(&mut self, extra: Option<&Value>) {
         let Some(extra) = extra.filter(|v| !extra_is_empty(v)) else {
             self.Extra = Value::Object(Map::new());
@@ -853,12 +832,12 @@ impl SlaveRequest {
         r
     }
 
-    /// 对应 `default=lambda o: o.__dict__` 的嵌套序列化：Extra 始终输出。
+    /// Builds the request's wire representation.
     pub fn to_wire_value(&self) -> Value {
         self.wire_value(true)
     }
 
-    /// 对应 `payload_dict`：低于 v4 时裁掉 Extra。
+    /// Omits extra fields when the backend API version does not support them.
     pub fn payload_wire_value(&self) -> Value {
         self.wire_value(self.Configs.ApiVersion >= EXTRA_MIN_API_VERSION)
     }
@@ -881,7 +860,7 @@ impl SlaveRequest {
         Value::Object(obj)
     }
 
-    /// 对应 `SlaveRequest.to_json`：紧凑 JSON + Go 风格的 `<`/`>`/`&` 转义。
+    /// Encodes the request as JSON.
     pub fn to_json(&self) -> String {
         let s = serde_json::to_string(&self.payload_wire_value()).unwrap_or_default();
         s.replace('<', "\\u003c")
@@ -889,10 +868,7 @@ impl SlaveRequest {
             .replace('&', "\\u0026")
     }
 
-    /// 对应 `bot/miaospeed/request.py::sign_request`：返回签名后的副本。
-    ///
-    /// `RandomSequence` 固定写 `"random"`（不是真随机）；Challenge 的哈希输入
-    /// 是 Challenge 与 Vendor 都清空后的完整请求 JSON。
+    /// Returns a signed request.
     pub fn signed(&self, token: &str, build_token: &str) -> Self {
         let mut signed = self.clone();
         signed.RandomSequence = "random".to_string();
@@ -908,7 +884,7 @@ impl SlaveRequest {
 // 响应侧类型
 // ---------------------------------------------------------------------------
 
-/// 对应 `ProxyInfo`。原版字段默认 None，wire 上输出 null。
+/// Proxy details reported by the backend.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ProxyInfo {
     pub Name: Option<String>,
@@ -936,7 +912,7 @@ impl ProxyInfo {
     }
 }
 
-/// 对应 `MatrixResponse`。Type 缺失保持 None；未知字符串回落到 INVALID。
+/// Measurement data returned for a matrix entry.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MatrixResponse {
     pub Type: Option<SlaveRequestMatrixType>,
@@ -966,7 +942,7 @@ impl MatrixResponse {
     }
 }
 
-/// 对应 `SlaveEntrySlot`。
+/// Node slot in the backend result table.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SlaveEntrySlot {
     pub Grouping: String,
@@ -1010,7 +986,7 @@ impl SlaveEntrySlot {
     }
 }
 
-/// 对应 `SlaveTask`。
+/// Task information returned by a backend.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SlaveTask {
     pub Request: SlaveRequest,
@@ -1044,7 +1020,7 @@ impl SlaveTask {
     }
 }
 
-/// 对应 `SlaveProgress`。
+/// Progress update for a running task.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SlaveProgress {
     pub Index: i64,
@@ -1081,7 +1057,7 @@ impl SlaveProgress {
     }
 }
 
-/// 对应 `SlaveResponse`：miaospeed 的任务响应/进度/错误帧。
+/// Response from a Miaospeed backend.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SlaveResponse {
     pub ID: String,
@@ -1130,7 +1106,7 @@ impl SlaveResponse {
     }
 }
 
-/// 对应 `MiaoSpeedSchemeData`（`miaospeed://` scheme 的负载）。
+/// Backend configuration carried in a Miaospeed link.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MiaoSpeedSchemeData {
     pub Token: String,
@@ -1245,11 +1221,7 @@ impl MiaoSpeedSchemeData {
     }
 }
 
-// ---------------------------------------------------------------------------
-// mihomo DNS 注入，对应 `utils/helper.py::MihomoDNSInjector`
-// ---------------------------------------------------------------------------
-
-/// 对应 `MihomoDNSInjector`。
+/// Applies Mihomo DNS settings to backend requests.
 #[derive(Debug, Clone)]
 pub struct MihomoDnsInjector {
     dns_config: Option<Value>,
@@ -1271,7 +1243,7 @@ impl MihomoDnsInjector {
         value.is_some_and(|v| v.as_object().is_some_and(|o| !o.is_empty()))
     }
 
-    /// 对应 `MihomoDNSInjector.apply`。
+    /// Applies the configured DNS options.
     pub fn apply(&self, servers: &[Value], enabled: bool) -> Vec<String> {
         let normalized = Self::normalize_servers(servers);
         if !enabled || !Self::is_non_empty_mapping(self.dns_config.as_ref()) {
@@ -1280,13 +1252,13 @@ impl MihomoDnsInjector {
         match self.encode_token() {
             Ok(token) => self.prepend_once(normalized, &token),
             Err(_) => {
-                // 配置非法或令牌过长时，保留原有 DNS 服务器并仅执行去重。
+                // Keep the deduplicated DNS servers when token encoding fails.
                 self.prepend_once(normalized, "")
             }
         }
     }
 
-    /// 对应 `MihomoDNSInjector.encode_token`。
+    /// Encodes a DNS configuration token.
     pub fn encode_token(&self) -> Result<String, crate::Error> {
         use base64::Engine as _;
         if !Self::is_non_empty_mapping(self.dns_config.as_ref()) {
@@ -1313,7 +1285,7 @@ impl MihomoDnsInjector {
         Ok(token)
     }
 
-    /// 对应 `MihomoDNSInjector.is_token`。
+    /// Checks whether a value is a DNS configuration token.
     pub fn is_token(server: &Value) -> bool {
         server
             .as_str()
@@ -1349,10 +1321,7 @@ impl MihomoDnsInjector {
     }
 }
 
-/// 从配置侧从端构造协议请求的便捷入口：`from_option + merge_runtime + check`
-/// 一条链（对应 `MiaoSpeedRequestFactory.build` 里的 Configs 部分）。
-///
-/// `merge_runtime` 的 `DYNAMIC:ALL` 随机选择尚未注入随机源（见 TODO）。
+/// Resolves backend settings for a measurement request.
 pub fn build_request_configs(
     slave: &MiaoSpeedSlave,
     runtime: Option<&SlaveRuntimeOption>,

@@ -1,10 +1,10 @@
-//! 颜色工具：对应 `export.py` 的 `getrgb` 与 `ColorResolver`。
+//! Resolves colors and per-cell styles for report tables.
 
 use crate::config::model::Color;
 use crate::localization::color as pil_color;
 use crate::{Error, Result};
 
-/// 对应 `export.getrgb`：只接受 `#rrggbb` 十六进制，否则报错。
+/// Converts a color specification to RGB components.
 pub fn getrgb(hexcolor: &str) -> Result<[u8; 3]> {
     let body = hexcolor
         .strip_prefix('#')
@@ -25,10 +25,10 @@ pub fn getrgb(hexcolor: &str) -> Result<[u8; 3]> {
     Ok([pair(0)?, pair(2)?, pair(4)?])
 }
 
-/// 对应 `ColorResolver.STYLE_KEY`。
+/// Result key containing cell styles.
 pub const STYLE_KEY: &str = "_cell_styles";
 
-/// 对应 `ColorResolver`：脚本样式单元格背景色的解析。
+/// Resolves report colors from values and style overrides.
 #[derive(Debug)]
 pub struct ColorResolver;
 
@@ -37,7 +37,7 @@ impl ColorResolver {
         format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
     }
 
-    /// 对应 `_parse_csv_rgb`：支持 `225,21,210` / `(225, 21, 210)` / `225，21，210`。
+    /// Parses comma-separated RGB components.
     fn parse_csv_rgb(text: &str) -> Option<String> {
         let mut csv_text = text.replace('，', ",").trim().to_string();
         if csv_text.starts_with('(') && csv_text.ends_with(')') {
@@ -57,7 +57,6 @@ impl ColorResolver {
             if part.is_empty() {
                 return None;
             }
-            // Python `int(float(part))`：截断而非四舍五入。
             let v: f64 = part.parse().ok()?;
             if !v.is_finite() {
                 return None;
@@ -82,7 +81,7 @@ impl ColorResolver {
         text
     }
 
-    /// 对应 `ColorResolver.normalize_color`：任意输入 → `#rrggbb` 或 `None`。
+    /// Normalizes a valid color to `#rrggbb`.
     pub fn normalize_color(raw: &str) -> Option<String> {
         let text = raw.trim();
         if text.is_empty() {
@@ -97,7 +96,7 @@ impl ColorResolver {
         pil_color::parse(text)
     }
 
-    /// 对应 `extract_script_style`：只认 `Background` 键，返回 `{"bg": "#rrggbb"}`。
+    /// Extracts styling from a script result.
     pub fn extract_script_style(payload: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
         let mut out = serde_json::Map::new();
         let Some(obj) = payload.as_object() else {
@@ -113,7 +112,7 @@ impl ColorResolver {
         out
     }
 
-    /// 对应 `get_cell_style`：取 `style_map[key][row]`（可选再取 `[slave]`）。
+    /// Looks up the style for a report cell.
     pub fn get_cell_style<'a>(
         style_map: &'a serde_json::Value,
         key: &str,
@@ -133,14 +132,13 @@ impl ColorResolver {
             None => row_style,
             Some(slave) => match row_style {
                 serde_json::Value::Array(list) => list.get(slave).unwrap_or(&serde_json::Value::Null),
-                // Python: `elif slave == 0 and isinstance(row_style, dict)`
                 _ if slave == 0 && row_style.is_object() => row_style,
                 _ => &serde_json::Value::Null,
             },
         }
     }
 
-    /// 对应 `resolve_background_color`：脚本样式命中则覆盖背景色。
+    /// Chooses a background color for a cell.
     pub fn resolve_background_color(
         style_map: &serde_json::Value,
         key: &str,
@@ -164,7 +162,7 @@ impl ColorResolver {
     }
 }
 
-/// 对应 Python `Color.__eq__`：逐字段比较（`DictCFG` 子类重写了相等语义）。
+/// Compares colors by their normalized values.
 pub(crate) fn color_eq(a: &crate::config::model::Color, b: &crate::config::model::Color) -> bool {
     a.label == b.label && a.name == b.name && a.value == b.value && a.alpha == b.alpha && a.end_color == b.end_color
 }

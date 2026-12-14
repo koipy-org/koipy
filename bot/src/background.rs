@@ -1,16 +1,4 @@
-//! 对应 Python `bot/init/background.py`：后台任务的引用保持与退出清理。
-//!
-//! 原版 `BackgroundTaskManager` 做三件事：
-//! 1. `create` 启动一个协程任务并**持有引用**（否则 asyncio 可能提前回收）；
-//! 2. 任务结束时通过 done-callback 从集合中移除，并记录未捕获异常；
-//! 3. `cancel_all` 在退出时取消全部任务并等待其结束。
-//!
-//! Rust/tokio 侧 spawned task 由 runtime 持有、不会提前回收，因此「引用保持」不是
-//! 缺口；但「统一登记 + 退出前取消并等待 + 异常记日志」仍需一个显式管理器，
-//! 否则 `tokio::spawn` 的 `JoinHandle` 被丢弃后无法在退出时干净收尾。
-//!
-//! 用法：在生命周期装配处（`telegram::run` / `app::main`）创建一个实例，
-//! 用 [`BackgroundTaskManager::create`] 托管后台循环，退出时 `await cancel_all()`。
+//! Tracks background tasks through completion and shutdown.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,7 +21,7 @@ impl ManagedTask {
     }
 }
 
-/// 对应 `BackgroundTaskManager`。
+/// Owns the handles of active background tasks.
 #[derive(Debug, Default)]
 pub struct BackgroundTaskManager {
     tasks: Mutex<Vec<ManagedTask>>,
@@ -46,9 +34,7 @@ impl BackgroundTaskManager {
         Self::default()
     }
 
-    /// 对应 `create`：托管一个后台 future，返回其自增 ID。
-    ///
-    /// 与原版一样，`name` 仅用于日志（原版传给 `loop.create_task(..., name=...)`）。
+    /// Spawns a future and tracks its lifetime.
     pub fn create<F>(&self, name: Option<&str>, future: F) -> u64
     where
         F: std::future::Future<Output = ()> + Send + 'static,
@@ -73,10 +59,7 @@ impl BackgroundTaskManager {
         self.len() == 0
     }
 
-    /// 对应 `_on_task_done` 的「从集合移除 + 记录异常」部分：收割已结束的任务。
-    ///
-    /// 返回本次收割的数量。任务若以 panic 结束，会记一条错误日志但**不向上传播**
-    /// （对应原版 `except Exception: logger.exception(...)`）。
+    /// Removes completed tasks from the active set.
     pub fn reap_finished(&self) -> usize {
         let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         let mut reaped = 0;
@@ -97,9 +80,7 @@ impl BackgroundTaskManager {
         reaped
     }
 
-    /// 对应 `cancel_all`：取消全部在管任务并等待其结束，然后清空集合。
-    ///
-    /// 正常取消（`is_cancelled`）不记日志；panic 记错误日志。
+    /// Cancels all tracked tasks and waits for them to stop.
     pub async fn cancel_all(&self) {
         let tasks = {
             let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());

@@ -1,4 +1,4 @@
-//! 对应 `utils/logo/surge.py`：渐变圆角条形 logo。
+//! Renders the Surge logo.
 
 use std::path::Path;
 

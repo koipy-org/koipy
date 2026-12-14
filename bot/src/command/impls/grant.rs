@@ -1,4 +1,4 @@
-//! `/grant` `/ungrant` —— 授权用户管理。对应 Python `grant.py`。
+//! Grants and revokes user access.
 
 use serde_yaml::Value;
 
@@ -6,13 +6,11 @@ use super::{getargs, invoked_name, lang_text, value_as_i64};
 use crate::command::{Action, MessageContext};
 use crate::state::AppState;
 
-/// `/grant`（授权）与 `/ungrant`（移除授权），别名复用一个 handler。
-///
-/// 支持两种输入：回复一条消息（授权其发送者），或在参数里给出一串 UID。
+/// Grants or revokes access for a replied-to sender or a list of user IDs.
 pub fn grant(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let reverse = invoked_name(ctx) != "grant";
 
-    // 目标：优先回复消息的发送者，否则取参数列表（原版 check_argnum(num=2)）。
+    // Prefer the sender of the replied-to message over explicit IDs.
     let grant_target: Vec<i64> = match ctx.reply_to_sender_id {
         Some(reply_id) => vec![reply_id],
         None => {
@@ -20,7 +18,6 @@ pub fn grant(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
             if args.len() < 2 {
                 return vec![Action::plain(lang_text(state, "usage_grant"))];
             }
-            // 原版：`[int(i) for i in grant_target]`，任一项非法则整体置空。
             args[1..]
                 .iter()
                 .map(|s| s.trim().parse::<i64>().ok())
@@ -30,7 +27,6 @@ pub fn grant(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     };
 
     if grant_target.is_empty() {
-        // 原版提示 10 秒后自动删除（TG-05）。
         return vec![Action::plain(lang_text(state, "error_3"))];
     }
 
@@ -49,7 +45,6 @@ pub fn grant(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     match state.commit_config(config) {
         Ok(()) => {
             let key = if reverse { "grant_2" } else { "grant_1" };
-            // 原版直接拼接 Python 列表 repr：`f"{suc_text}{grant_target}"`。
             vec![Action::plain(format!("{}{:?}", lang_text(state, key), grant_target))]
         }
         Err(err) => {

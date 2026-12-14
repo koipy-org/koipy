@@ -1,4 +1,4 @@
-//! 对应 `utils/logo/hysteria.py`：橙色斜杠 + 反色字母 H。
+//! Renders the Hysteria protocol logo.
 
 use std::path::Path;
 

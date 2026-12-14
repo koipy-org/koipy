@@ -1,10 +1,5 @@
-//! 对应 Python `utils/types/task.py` 的任务层类型（`Task` / `SlaveRequest` /
-//! `TaskResult` / `SlaveRuntimeOption`）。
-//!
-//! 这些类型在 Python 里位于 utils，但依赖 Telegram 任务语义与 items 目录，
-//! MS 切片按交接约定放在 bot 侧；`utils/src/types/items.rs` 只承载测试项目录。
+//! Defines task requests, runtime options, and results.
 
-// 字段名与 Python 原版保持一致（wire 语义），禁用 snake_case 命名检查。
 #![allow(non_snake_case)]
 
 use serde_json::{Map, Value};
@@ -17,7 +12,7 @@ use koipy_core::types::items::{self, ItemType};
 // Task
 // ---------------------------------------------------------------------------
 
-/// 对应 `Task`。
+/// Describes the work requested by a task creator.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Task {
     pub taskID: String,
@@ -34,7 +29,7 @@ pub struct Task {
 }
 
 impl Task {
-    /// 对应 `Task.ready`。
+    /// Checks that the task has an ID, subscription URL, site, and creator.
     pub fn ready(&self) -> bool {
         !self.taskID.is_empty() && !self.url.is_empty() && !self.site.is_empty() && self.creator.is_some()
     }
@@ -44,7 +39,7 @@ impl Task {
 // SlaveRuntimeOption
 // ---------------------------------------------------------------------------
 
-/// 对应 `SlaveRuntimeOption`（任务级 runtime 覆盖，全字段版本）。
+/// Runtime options for a backend task.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SlaveRuntimeOption {
     pub pingURL: Option<String>,
@@ -66,7 +61,7 @@ pub struct SlaveRuntimeOption {
 }
 
 impl SlaveRuntimeOption {
-    /// 对应 `from_runtime`：只拷贝非空字段。
+    /// Converts task runtime settings into backend options.
     pub fn from_runtime(&mut self, runtime: &RuntimeCfg) -> &mut Self {
         if let Some(v) = &runtime.pingURL
             && !v.is_empty()
@@ -144,7 +139,7 @@ impl SlaveRuntimeOption {
         self
     }
 
-    /// 从配置 YAML 的局部覆盖对象还原（对应 `DictCFG.from_obj` 兼容规则）。
+    /// Reads runtime settings from an object.
     pub fn from_obj(obj: &Map<String, Value>) -> Self {
         let mut o = Self::default();
         for (key, value) in obj {
@@ -196,8 +191,7 @@ impl SlaveRuntimeOption {
 // TaskRequest（task 层的 SlaveRequest）
 // ---------------------------------------------------------------------------
 
-/// 对应 task 层的 `SlaveRequest`（与协议层的 `koipy_core::miaospeed::SlaveRequest`
-/// 区分，这里叫 [`TaskRequest`]）。
+/// Inputs for a task submitted to a backend.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TaskRequest {
     pub slave: Option<MiaoSpeedSlave>,
@@ -206,17 +200,15 @@ pub struct TaskRequest {
     pub items: Vec<ItemType>,
     pub task: Task,
     pub runtime: SlaveRuntimeOption,
-    /// 订阅清洗后的节点字典（原版 `proxies: List[dict]`）。
+    /// Proxy nodes selected for the task.
     pub proxies: Vec<Value>,
-    /// 对应 `extra`：按协议划分的附加参数。
+    /// Additional task parameters.
     pub extra: Map<String, Value>,
     pub dns_conf: Value,
     pub hosts_conf: Value,
     pub ready: bool,
     pub error: Option<String>,
-    /// 执行时由服务层回填的「实际发给后端的 wire 配置」（原版 `publish(request, result, source_config)`
-    /// 里的 `source_config`）。渲染层（`publishing.rs::build_draw_config`）从它取
-    /// `DownloadThreading` / `UploadThreading` 填报告页脚的 `线程=↓N`。
+    /// Configuration entries used by this request.
     pub configs: Option<koipy_core::miaospeed::SlaveRequestConfigs>,
 }
 
@@ -236,7 +228,7 @@ impl TaskRequest {
         self.items.iter().any(|i| items::is_uspeed_item(&i.name))
     }
 
-    /// 对应 `contain_geo`：item 名或脚本名命中 GEO_ITEMS 都算。
+    /// Checks whether the task includes a topology test.
     pub fn contain_geo(&self) -> bool {
         self.items
             .iter()
@@ -247,19 +239,19 @@ impl TaskRequest {
         self.items.iter().any(|i| i.name == "TEST_SCRIPT")
     }
 
-    /// 对应 `contain_ping`。
+    /// Checks whether the task includes a ping test.
     pub fn contain_ping(&self) -> bool {
         self.items
             .iter()
             .any(|i| items::is_ping_item(&i.name) || i.script.as_ref().is_some_and(|s| items::is_ping_item(&s.name)))
     }
 
-    /// 对应 `ready`。
+    /// Requires a configured backend, selected test items, and a complete task.
     pub fn is_ready(&self) -> bool {
         self.slave.as_ref().is_some_and(|s| s.ready()) && !self.items.is_empty() && self.task.ready()
     }
 
-    /// 对应 `merge_items`：把测试项名字清单合并进 items 并按 rank 排序。
+    /// Adds matching scripts before falling back to built-in tests.
     pub fn merge_items(&mut self, items_list: &[String], config: &koipy_core::config::KoiConfig) {
         for item_str in items_list {
             if let Some(item) = items::script_item_from_scripts(item_str, config.scripts()) {
@@ -271,7 +263,7 @@ impl TaskRequest {
         items::sort_items_by_rank(&mut self.items);
     }
 
-    /// 对应 `set_slave`：按 id（可选 comment 匹配）从后端清单挑出目标。
+    /// Selects backends by ID and optional comment and uses the first as primary.
     pub fn set_slave(&mut self, slave_ids: &[&str], slaves_list: &[MiaoSpeedSlave], slave_comment: Option<&str>) {
         self.slaves.clear();
         for sid in slave_ids {
@@ -291,14 +283,14 @@ impl TaskRequest {
         self.slave = self.slaves.first().cloned();
     }
 
-    /// 对应 `copy`：快照副本，重置构建时间。
+    /// Copies the request with a fresh creation time.
     pub fn copy(&self) -> Self {
         let mut sr = self.clone();
         sr.task.createTime = now_secs();
         sr
     }
 
-    /// 对应 `clone`：独立执行副本，换新任务 ID。
+    /// Creates a copy with a fresh timestamp and task ID.
     pub fn clone_new_task(&self) -> Self {
         let mut sr = self.copy();
         sr.task.taskID = new_task_id();
@@ -306,7 +298,7 @@ impl TaskRequest {
     }
 }
 
-/// `uuid4().hex` 的本地实现（随机 32 个十六进制字符）。
+/// Generates a random task ID as 32 hexadecimal digits.
 pub fn new_task_id() -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 16];
@@ -325,8 +317,7 @@ pub fn now_secs() -> f64 {
 // TaskResult
 // ---------------------------------------------------------------------------
 
-/// 对应 `TaskResult`。`data` 的键顺序 = Python dict 插入序
-/// （serde_json 开启 preserve_order）。
+/// Result data and timing for a completed task.
 #[derive(Debug, Clone, Default)]
 pub struct TaskResult {
     pub data: Map<String, Value>,
@@ -337,7 +328,7 @@ pub struct TaskResult {
 }
 
 impl TaskResult {
-    /// 原版 `__bool__`：`bool(self.data)`。
+    /// Checks whether the task produced result data.
     pub fn has_data(&self) -> bool {
         !self.data.is_empty()
     }
@@ -356,7 +347,7 @@ impl TaskResult {
 // 配置侧辅助
 // ---------------------------------------------------------------------------
 
-/// 从 `ParsedSlave` 拿出 miaospeed 后端（对应 `isinstance(slave, MiaoSpeedSlave)`）。
+/// Returns the Miaospeed settings if the backend uses that protocol.
 pub fn miaospeed_slave(slave: &ParsedSlave) -> Option<&MiaoSpeedSlave> {
     match slave {
         ParsedSlave::MiaoSpeed(s) => Some(s),

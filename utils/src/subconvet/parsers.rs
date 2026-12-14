@@ -1,7 +1,4 @@
-//! 订阅解析，对应 Python 的 `utils/subconvet/parsers.py`。
-//!
-//! 覆盖：结构化（YAML/JSON）文档、base64 整包订阅、各协议 URI、
-//! 以及 Clash/QuantumultX 风格的平台行。
+//! Parses structured subscriptions and individual proxy links.
 
 use serde_yaml::{Mapping, Value};
 
@@ -11,7 +8,7 @@ use super::util::{
     value_to_bool,
 };
 
-/// 原版 `SUPPORTED_PROXY_TYPES`。
+/// Proxy protocols recognized by the parser.
 pub const SUPPORTED_PROXY_TYPES: &[&str] = &[
     "anytls",
     "http",
@@ -39,18 +36,18 @@ pub enum ParseError {
 
 pub type Result<T> = std::result::Result<T, ParseError>;
 
-/// 对应 `SubscriptionDocument`。
+/// Parsed proxies and comments from a subscription.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SubscriptionDocument {
     pub proxies: Vec<Proxy>,
     pub metadata: Mapping,
-    /// 对应 `comments`：订阅里的 `#!` 注释行，转换时前置回输出。
+    /// Comments retained from structured input.
     pub comments: Vec<String>,
 }
 
 // ---------------------------------------------------------------- 平台无关小工具
 
-/// Python 的 `or` 链语义：取第一个「真值」。
+/// Returns the first nonempty value.
 fn first_truthy<'a>(candidates: &[Option<&'a Value>]) -> Option<&'a Value> {
     candidates.iter().flatten().copied().find(|v| truthy(v))
 }
@@ -67,7 +64,7 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
-/// 把 `Value` 按 Python `str()` 的方式转成字符串。
+/// Converts a subscription value to text.
 fn as_py_str(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -114,7 +111,7 @@ fn ensure_map<'a>(proxy: &'a mut Proxy, key: &str) -> &'a mut Mapping {
 
 // ---------------------------------------------------------------- transport / tls / reality
 
-/// 对应 `_set_transport`。
+/// Applies transport settings to a proxy.
 fn set_transport(proxy: &mut Proxy, query: &Mapping, network: Option<&str>) {
     let raw = network
         .map(str::to_string)
@@ -183,7 +180,7 @@ fn set_transport(proxy: &mut Proxy, query: &Mapping, network: Option<&str>) {
     }
 }
 
-/// 对应 `_apply_tls`。
+/// Applies TLS settings to a proxy.
 fn apply_tls(proxy: &mut Proxy, query: &Mapping, security: Option<&str>) {
     let sec_raw = security
         .map(str::to_string)
@@ -228,7 +225,7 @@ fn apply_tls(proxy: &mut Proxy, query: &Mapping, security: Option<&str>) {
     }
 }
 
-/// 对应 `_apply_reality`。
+/// Applies Reality settings to a proxy.
 fn apply_reality(proxy: &mut Proxy, query: &Mapping) {
     let mut opts = Mapping::new();
     if let Some(pbk) = query_str(query, "pbk") {
@@ -247,7 +244,7 @@ fn apply_reality(proxy: &mut Proxy, query: &Mapping) {
 
 // ---------------------------------------------------------------- 各协议 URI
 
-/// 对应 `_parse_ss_uri`。
+/// Parses a Shadowsocks link into a proxy entry.
 fn parse_ss_uri(line: &str) -> Result<Proxy> {
     let body = line.strip_prefix("ss://").unwrap_or(line);
     let (raw, fragment) = split_fragment(body);
@@ -296,7 +293,7 @@ fn set_if_port(proxy: &mut Proxy, port: Option<u16>) {
     }
 }
 
-/// 对应 `_apply_ss_plugin`。
+/// Adds Shadowsocks plugin options to a proxy.
 fn apply_ss_plugin(proxy: &mut Proxy, plugin_raw: Option<&str>) {
     let Some(plugin_raw) = plugin_raw.filter(|p| !p.is_empty()) else {
         return;
@@ -364,7 +361,7 @@ fn apply_ss_plugin(proxy: &mut Proxy, plugin_raw: Option<&str>) {
     }
 }
 
-/// 对应 `_parse_ssr_uri`。
+/// Parses a ShadowsocksR link into a proxy entry.
 fn parse_ssr_uri(line: &str) -> Result<Proxy> {
     let decoded = b64decode_component(line.strip_prefix("ssr://").unwrap_or(line));
     let (main, query_raw) = match decoded.split_once("/?") {
@@ -413,7 +410,7 @@ fn parse_ssr_uri(line: &str) -> Result<Proxy> {
     Ok(proxy)
 }
 
-/// 对应 `_parse_vmess_uri`。
+/// Parses a VMess link into a proxy entry.
 fn parse_vmess_uri(line: &str) -> Result<Proxy> {
     let body = b64decode_component(line.strip_prefix("vmess://").unwrap_or(line));
     let data: serde_json::Value =
@@ -509,7 +506,7 @@ fn json_int(value: &serde_json::Value) -> Option<i64> {
     }
 }
 
-/// 对应 `_parse_vless_uri`。
+/// Parses a VLESS link into a proxy entry.
 fn parse_vless_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
@@ -538,7 +535,7 @@ fn parse_vless_uri(line: &str) -> Result<Proxy> {
     Ok(proxy)
 }
 
-/// 对应 `_parse_trojan_uri`。
+/// Parses a Trojan link into a proxy entry.
 fn parse_trojan_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
@@ -564,7 +561,7 @@ fn parse_trojan_uri(line: &str) -> Result<Proxy> {
     Ok(proxy)
 }
 
-/// 对应 `_parse_hysteria2_uri`。
+/// Parses a Hysteria 2 link into a proxy entry.
 fn parse_hysteria2_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
@@ -621,7 +618,7 @@ fn split_list(raw: &str) -> Value {
     )
 }
 
-/// 对应 `_parse_hysteria_uri`。
+/// Parses a Hysteria link into a proxy entry.
 fn parse_hysteria_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
@@ -674,7 +671,7 @@ fn parse_hysteria_uri(line: &str) -> Result<Proxy> {
     Ok(proxy)
 }
 
-/// 对应 `_parse_tuic_uri`。
+/// Parses a TUIC link into a proxy entry.
 fn parse_tuic_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
@@ -728,7 +725,7 @@ fn parse_tuic_uri(line: &str) -> Result<Proxy> {
     Ok(proxy)
 }
 
-/// 对应 `_parse_anytls_uri`。
+/// Parses an AnyTLS link into a proxy entry.
 fn parse_anytls_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
@@ -752,7 +749,7 @@ fn parse_anytls_uri(line: &str) -> Result<Proxy> {
     Ok(proxy)
 }
 
-/// 对应 `_parse_x365_uri`。
+/// Parses an X365 link into a proxy entry.
 fn parse_x365_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
@@ -827,7 +824,7 @@ fn parse_x365_uri(line: &str) -> Result<Proxy> {
     Ok(proxy)
 }
 
-/// 对应 `_parse_miu_uri`。
+/// Parses a MIU link into a proxy entry.
 fn parse_miu_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
@@ -881,7 +878,7 @@ fn parse_miu_uri(line: &str) -> Result<Proxy> {
     Ok(proxy)
 }
 
-/// 对应 `_parse_socks_uri`。
+/// Parses a SOCKS link into a proxy entry.
 fn parse_socks_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let (server, port) = (parsed.hostname.clone(), parsed.port);
@@ -907,7 +904,7 @@ fn parse_socks_uri(line: &str) -> Result<Proxy> {
     Ok(proxy)
 }
 
-/// 对应 `_parse_http_proxy_uri`。
+/// Parses an HTTP proxy link into a proxy entry.
 fn parse_http_proxy_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     if parsed.port.is_none() && parsed.username.is_none() && parsed.fragment.is_empty() {
@@ -938,7 +935,7 @@ fn parse_http_proxy_uri(line: &str) -> Result<Proxy> {
     Ok(proxy)
 }
 
-/// 对应 `_parse_wireguard_uri`。
+/// Parses a WireGuard link into a proxy entry.
 fn parse_wireguard_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
@@ -981,7 +978,7 @@ fn parse_wireguard_uri(line: &str) -> Result<Proxy> {
 
 // ---------------------------------------------------------------- 平台行
 
-/// 对应 `_split_csv`：支持引号与括号嵌套的逗号切分。
+/// Splits comma-separated proxy fields.
 pub fn split_csv(value: &str) -> Vec<String> {
     let mut items = Vec::new();
     let mut current = String::new();
@@ -1019,7 +1016,7 @@ pub fn split_csv(value: &str) -> Vec<String> {
     items.into_iter().filter(|item| !item.is_empty()).collect()
 }
 
-/// 对应 `_platform_options`。
+/// Extracts options from platform-specific fields.
 fn platform_options(tokens: &[String]) -> Mapping {
     let mut options = Mapping::new();
     for token in tokens {
@@ -1033,7 +1030,7 @@ fn platform_options(tokens: &[String]) -> Mapping {
     options
 }
 
-/// 对应 `_parse_platform_line`。
+/// Parses a platform-specific proxy definition.
 fn parse_platform_line(line: &str) -> Option<Proxy> {
     let (left, right) = line.split_once('=')?;
     let left = left.trim();
@@ -1271,7 +1268,7 @@ fn apply_platform_options(proxy: &mut Proxy, options: &Mapping, positional: &[&S
 
 // ---------------------------------------------------------------- 结构化文档
 
-/// 对应 `_looks_like_proxy_dict`。
+/// Checks whether a mapping resembles a proxy entry.
 fn looks_like_proxy_dict(value: &Value) -> bool {
     let Value::Mapping(map) = value else {
         return false;
@@ -1282,7 +1279,7 @@ fn looks_like_proxy_dict(value: &Value) -> bool {
     map.contains_key(Value::String("server".to_string())) || ty.to_lowercase() == "direct"
 }
 
-/// 对应 `_extract_structured_proxies`。
+/// Extracts proxy entries from structured data.
 fn extract_structured_proxies(data: &Value) -> Vec<Proxy> {
     match data {
         Value::Mapping(map) => {
@@ -1307,7 +1304,7 @@ fn extract_structured_proxies(data: &Value) -> Vec<Proxy> {
     }
 }
 
-/// 对应 `str.splitlines()`：按 Python 的换行边界切分，末尾不产生空行。
+/// Splits subscription text at line boundaries.
 fn python_splitlines(text: &str) -> Vec<&str> {
     let mut lines = Vec::new();
     let mut start = 0;
@@ -1344,7 +1341,7 @@ fn python_splitlines(text: &str) -> Vec<&str> {
     lines
 }
 
-/// 对应 `_extract_comments`：收集以 `#!` 开头的注释行。
+/// Collects comments from a structured subscription.
 fn extract_comments(text: &str) -> Vec<String> {
     python_splitlines(text)
         .iter()
@@ -1354,7 +1351,7 @@ fn extract_comments(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// 对应 `_parse_structured_document`。
+/// Parses a structured subscription document.
 fn parse_structured_document(text: &str) -> Option<SubscriptionDocument> {
     let data: Value = serde_yaml::from_str(text).ok()?;
     let proxies = extract_structured_proxies(&data);
@@ -1376,7 +1373,7 @@ fn parse_structured_document(text: &str) -> Option<SubscriptionDocument> {
     })
 }
 
-/// 对应 `_parse_structured_line`。
+/// Parses a single structured proxy entry.
 fn parse_structured_line(line: &str) -> Option<Proxy> {
     if !(line.starts_with('{') || line.starts_with("- {")) {
         return None;
@@ -1395,7 +1392,7 @@ fn parse_structured_line(line: &str) -> Option<Proxy> {
     }
 }
 
-/// 对应 `_maybe_decode_subscription_base64`。
+/// Decodes the subscription when its contents are base64 encoded.
 fn maybe_decode_subscription_base64(text: &str) -> String {
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     if compact.is_empty() || compact.contains("://") || compact.len() < 12 {
@@ -1417,7 +1414,7 @@ fn maybe_decode_subscription_base64(text: &str) -> String {
     text.to_string()
 }
 
-/// 对应 `_iter_subscription_lines`。
+/// Iterates over the lines of a subscription.
 fn iter_subscription_lines(text: &str) -> Vec<String> {
     text.replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -1437,7 +1434,7 @@ fn iter_subscription_lines(text: &str) -> Vec<String> {
 
 // ---------------------------------------------------------------- 顶层解析器
 
-/// 行解析器类型（对应原版三个 LineParser 子类）。
+/// Supported formats for a subscription line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineKind {
     Structured,
@@ -1445,7 +1442,7 @@ enum LineKind {
     Platform,
 }
 
-/// 与原版 `default_line_parsers()` 的顺序**完全一致**，顺序会影响匹配结果。
+/// Parsers used to recognize individual proxy lines.
 const LINE_PARSERS: &[(LineKind, &str)] = &[
     (LineKind::Structured, "structured"),
     (LineKind::Prefix("ss://"), "ss-uri"),
@@ -1490,7 +1487,7 @@ fn dispatch_prefix(prefix: &str, line: &str) -> Result<Proxy> {
     }
 }
 
-/// 对应 `SubscriptionParser`。
+/// Extracts proxy entries from supported subscription formats.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SubscriptionParser {
     pub strict: bool,
@@ -1540,7 +1537,7 @@ impl SubscriptionParser {
         Ok(self.parse_document(raw)?.proxies)
     }
 
-    /// 对应 `parse_document`。
+    /// Parses a subscription and preserves structured comments.
     pub fn parse_document(&self, raw: &str) -> Result<SubscriptionDocument> {
         let text = raw.strip_prefix('\u{feff}').unwrap_or(raw).to_string();
 
@@ -1592,12 +1589,12 @@ impl SubscriptionParser {
     }
 }
 
-/// 对应模块级 `parse_subscription`。
+/// Collects proxy entries from a subscription.
 pub fn parse_subscription(raw: &str, strict: bool) -> Result<Vec<Proxy>> {
     SubscriptionParser::new(strict).parse(raw)
 }
 
-/// 对应模块级 `parse_line`。
+/// Parses one subscription line into a proxy entry.
 pub fn parse_line(line: &str) -> Result<Proxy> {
     SubscriptionParser::default().parse_line(line)
 }

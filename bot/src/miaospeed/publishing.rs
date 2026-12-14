@@ -1,8 +1,4 @@
-//! GAP-011：任务结果 → 表格图片 → 发送，对应 `bot/miaospeed/publishing.py` 的渲染部分。
-//!
-//! 原版把 `result.data` 直接当作 `KoiDraw` 的 `allinfo`（**列标签 → 每节点值列表**），
-//! 再按 `contain_geo()` / `_slave_names` 选择 KoiDraw / KoiDrawPro / TopoDraw / TopoDrawPro。
-//! 这里复刻同一决策链。
+//! Renders task results and selects their Telegram delivery format.
 
 use std::path::Path;
 
@@ -25,11 +21,11 @@ use crate::perf::{RenderSource, RenderTimer};
 pub struct RenderedImage {
     pub bytes: Vec<u8>,
     pub size: (u32, u32),
-    /// 原版对视频产物用 document 发送；图片为 `false`。
+    /// Sends the result as an uncompressed document.
     pub force_document: bool,
 }
 
-/// 原版 `image_renderer` 的变体选择结果（便于测试断言决策链）。
+/// Available report layouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderKind {
     Koi,
@@ -38,7 +34,7 @@ pub enum RenderKind {
     TopoPro,
 }
 
-/// 决定用哪种渲染器（对应 `publishing.py::image_renderer` 的分支顺序）。
+/// Selects a report layout for the task data.
 #[must_use]
 pub fn select_render_kind(request: &TaskRequest, data: &Map<String, Value>) -> RenderKind {
     if request.contain_geo() {
@@ -55,9 +51,7 @@ pub fn select_render_kind(request: &TaskRequest, data: &Map<String, Value>) -> R
     }
 }
 
-/// `result.data` → `InfoTable`（原版 `allinfo` 形态：列标签 → 每节点值列表）。
-///
-/// 标量按 Python `str()` 语义字符串化；嵌套列表 → [`CellValue::Nested`]。
+/// Converts result columns into a table for rendering.
 #[must_use]
 pub fn info_table_from_data(data: &Map<String, Value>) -> InfoTable {
     let mut table = InfoTable::new();
@@ -81,7 +75,7 @@ fn cell_from_value(value: &Value) -> CellValue {
     }
 }
 
-/// Python `str(value)`：`None` → `"None"`，布尔 → `True/False`，数字保持原样。
+/// Converts a result value to display text.
 fn stringify(value: &Value) -> String {
     match value {
         Value::Null => "None".to_string(),
@@ -108,7 +102,7 @@ fn slave_names_of(data: &Map<String, Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// 构造绘制配置（对应原版 `publishing.py::_draw_config` 的关键字段）。
+/// Builds drawing settings from configuration and task options.
 fn build_draw_config(
     request: &TaskRequest,
     result: &TaskResult,
@@ -123,10 +117,7 @@ fn build_draw_config(
         app_version: app_version.to_string(),
         ..DrawConfig::default()
     };
-    // 原版：不含 geo 时关闭解锁统计列；不含速度项时也不显示解锁统计。
     cfg.no_unlocked_stats = !request.contain_geo() || !request.contain_speed();
-    // 对应 `config.sort = SORT_STR_MAP.get(request.runtime.sort, SortType.ORIGIN)`：
-    // 未指定/无法识别时是「订阅原序」，而不是 DrawConfig 的占位值。
     cfg.sort = request
         .runtime
         .sort
@@ -134,13 +125,10 @@ fn build_draw_config(
         .and_then(|raw| koipy_core::config::sort_alias(&raw.to_lowercase()))
         .unwrap_or("订阅原序")
         .to_string();
-    // 原版 `timeused=str(int(result.timeUsed))`；这里按原版计划提前做单位换算。
     cfg.timeused = koipy_core::export::config::format_duration_bare(result.timeUsed as i64);
-    // 原版 `config.trafficused = result.data.get(lang.Export_TrafficUsed, 0)`
-    // —— 键是**本地化列名**（由 `ResultCleaner.calc_used` 写入），不是 `traffic_used`。
     let traffic_key = lang.get_or("Export_TrafficUsed", "消耗流量");
     cfg.trafficused = result.data.get(traffic_key).and_then(Value::as_f64).unwrap_or(0.0);
-    // GAP-012 报告「过滤器」行：`config.filter.include/exclude = runtime.include/excludeFilter`。
+    // Show the active node filters in the report.
     cfg.filter.include = request.runtime.includeFilter.clone();
     cfg.filter.exclude = request.runtime.excludeFilter.clone();
     // `config.slaveVersion = result.data.get("version", "")`（后端名后缀）。
@@ -150,8 +138,6 @@ fn build_draw_config(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    // 页脚 `线程=↓N`（原版 `DrawConfigFactory.build` 从 `source_config` 取
-    // `DownloadThreading`；含上传测速时追加 `↑UploadThreading`）。
     let (download_threads, upload_threads) = request
         .configs
         .as_ref()
@@ -178,8 +164,6 @@ fn build_draw_config(
 }
 
 fn load_font(resources_dir: &Path, config: &KoiConfig, size: i64) -> Result<KoiFont, String> {
-    // 原版默认值是 `./resources/alibaba-Regular.otf`；resources_dir 本身可能就是
-    // `.../resources`，这里两种形态都试。
     let raw = config.image.font.trim_start_matches("./");
     let candidate = resources_dir.join(raw);
     let path = if candidate.is_file() {
@@ -191,7 +175,7 @@ fn load_font(resources_dir: &Path, config: &KoiConfig, size: i64) -> Result<KoiF
     KoiFont::load(&path, size).map_err(|e| format!("字体加载失败: {e}"))
 }
 
-/// 渲染任务结果图片（原版 `publishing.py::_publish_image` 的渲染段）。
+/// Renders the task result as an image.
 pub fn render_result_image(
     request: &TaskRequest,
     result: &TaskResult,
@@ -301,10 +285,7 @@ fn table_of(data: &Map<String, Value>, key: &str) -> InfoTable {
     }
 }
 
-/// 收尾：编码 PNG，并按 `image.pixelThreshold` 决定投递形态。
-///
-/// 对应原版 `check.py::ImageDeliveryPolicy.requires_document(size)`：
-/// 宽/高达到阈值就按**文档**（原图）发送，否则按照片（TG 会压缩、自动下载）。
+/// Encodes the PNG and requests document delivery if either dimension reaches the pixel threshold.
 fn finish(
     canvas: koipy_core::export::Canvas,
     size: (u32, u32),
@@ -318,11 +299,7 @@ fn finish(
     })
 }
 
-/// 对应 `ResultPublisher.effective_output`：`?output=` 的**实际**形态。
-///
-/// 原版 chat 路径只支持 `image` / `video` / `json`（`text` 会抛
-/// `Unsupported output type`）。`video` 在「含拓扑 / 不含速度项 / 节点数超过实时额度」
-/// 时降级为 `image`。
+/// Resolves the output format for the current request.
 #[must_use]
 pub fn effective_output(request: &TaskRequest) -> String {
     let output = request
@@ -342,7 +319,7 @@ pub fn effective_output(request: &TaskRequest) -> String {
     output.to_string()
 }
 
-/// 结果 JSON 文件名（原版 `_publish_json`：`{本地时间}-{site}-{name}.json`）。
+/// Builds a filename for a JSON report.
 #[must_use]
 pub fn result_json_filename(request: &TaskRequest) -> String {
     let now = chrono::Local::now().format("%Y%m%d%H%M%S");
@@ -351,7 +328,7 @@ pub fn result_json_filename(request: &TaskRequest) -> String {
     format!("{now}-{site}-{name}.json")
 }
 
-/// 结果图片/视频文件名（原版渲染器：`{export_time}-{site.lstrip('*.')}.{ext}`）。
+/// Builds a filename for a media attachment.
 #[must_use]
 pub fn result_media_filename(request: &TaskRequest, ext: &str) -> String {
     let site = request.task.site.trim_start_matches(['*', '.']);
@@ -378,12 +355,7 @@ pub fn result_delivery_caption(
     image_delivery_caption(lang, elapsed, total_elapsed, trace.as_deref())
 }
 
-/// 渲染结果视频（原版 `publishing.py::_publish_video`，`KoiAnimeDraw.draw(frames=60, fps=30)`）。
-///
-/// 需要环境里有 `ffmpeg`；缺失时返回与原版一致的错误文案，由调用方退化。
-///
-/// `KoiDraw` 内部有 `RefCell` / `Box<dyn TextMeter>`，**不是 `Sync`**，
-/// 不能出现在 `tokio::spawn` 的 future 里跨 `await`，因此整体丢给 `spawn_blocking`。
+/// Renders an animated report as a video.
 pub async fn render_result_video(
     request: &TaskRequest,
     result: &TaskResult,
@@ -435,12 +407,11 @@ fn render_result_video_blocking(
     Ok(RenderedImage {
         bytes,
         size,
-        // 原版 `force_document = output_path.endswith(".mp4")`。
         force_document: true,
     })
 }
 
-/// 结果 JSON 文本（原版 `check.check_json` 发送的 `result.data`）。
+/// Serializes the task result as JSON.
 #[must_use]
 pub fn render_result_json(result: &TaskResult) -> String {
     serde_json::to_string_pretty(&result.data).unwrap_or_else(|_| "{}".to_string())
@@ -488,7 +459,7 @@ pub fn has_required_result_columns(request: &TaskRequest, lang: &LanguagePack, r
     }
 }
 
-/// 结果 → 文本（图片渲染不可用时的退化输出，对应原版 text 输出形态）。
+/// Formats a plain-text task report.
 #[must_use]
 pub fn render_result_text(lang: &LanguagePack, result: &TaskResult) -> String {
     if let Some(error) = result_error_text(lang, result) {
@@ -519,7 +490,7 @@ pub fn render_result_fallback_text(lang: &LanguagePack, reason: &str, result: &T
     format!("{header}\n\n{}", render_result_text(lang, result))
 }
 
-/// guest 紧凑文本结果的常量（对应原版 `GuestResultPublisher` 的类属性）。
+/// Maximum number of nodes shown in a compact guest report.
 pub const GUEST_COMPACT_MAX_NODES: usize = 12;
 pub const GUEST_COMPACT_MAX_METRICS: usize = 4;
 pub const GUEST_COMPACT_MAX_TEXT_LENGTH: usize = 3900;
@@ -579,14 +550,10 @@ fn truncate_compact_text(text: String) -> String {
     }
 }
 
-/// guest 内联消息的紧凑文本结果（对应原版 `GuestResultPublisher._compact_text`）。
-///
-/// 与普通聊天路径的退化文本 [`render_result_text`] 不同：guest 只列节点名 +
-/// 前 4 个指标列（按 `result.data` 的列序），上限 12 节点 / 3900 字符。
+/// Summarizes guest results within the node limit.
 #[must_use]
 pub fn guest_compact_text(lang: &LanguagePack, request: &TaskRequest, result: &TaskResult) -> String {
     let (node_count, node_lines) = compact_node_lines(lang, result);
-    // 原版 `request.task.name or lang.test`：空任务名用「连通性测试」兜底。
     let task_name = if request.task.name.is_empty() {
         lang.get_or("test", "连通性测试")
     } else {
@@ -606,8 +573,7 @@ pub fn guest_compact_text(lang: &LanguagePack, request: &TaskRequest, result: &T
     truncate_compact_text(lines.join("\n"))
 }
 
-/// JSON 值 → Python `str()` 形态（compact 文本沿用原版的字面量渲染，
-/// `True`/`False`/`None` 不会变成 JSON 的小写形态）。
+/// Formats a value for text reports.
 fn py_str(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -618,10 +584,7 @@ fn py_str(value: &Value) -> String {
     }
 }
 
-/// 对应原版 `check.py::ImageDeliveryPolicy.caption`（结果图/文件 caption）。
-///
-/// `total_elapsed` 为 0 时不拼（Python 的 truthy 判定）；`additional_caption`
-/// 是 watermark trace 打开时的 `#uid_… #timestamp_…` 行。
+/// Builds the delivery caption with any elapsed time and additional text.
 #[must_use]
 pub fn image_delivery_caption(
     lang: &LanguagePack,
@@ -639,8 +602,7 @@ pub fn image_delivery_caption(
     caption
 }
 
-/// 对应原版 `ResultPublisher.get_caption`：`image.watermark.trace` 打开时
-/// 结果图 caption 追加 `#uid_<creator> #timestamp_<createTime>`。
+/// Adds creator and timestamp tags when watermark tracing is enabled.
 #[must_use]
 pub fn result_trace_caption(config: &KoiConfig, request: &TaskRequest) -> Option<String> {
     if !config.image.watermark.trace {
@@ -842,7 +804,7 @@ mod sort_tests {
         LanguagePack::from_yaml_str(include_str!("../../../resources/localization/zh-CN.yml")).unwrap()
     }
 
-    /// 未指定排序时页脚应是「订阅原序」（原版 `SORT_STR_MAP.get(None, ORIGIN)`）。
+    /// Checks the default label for unsorted results.
     #[test]
     fn sort_defaults_to_origin_label() {
         let request = TaskRequest::default();
@@ -873,7 +835,7 @@ mod sort_tests {
         assert_eq!(cfg.sort, "平均速度升序");
     }
 
-    /// GAP-012：runtime 的 include/exclude 落到绘图配置；后端版本取自 `result.data["version"]`。
+    /// Checks report filters and the backend version from the task result.
     #[test]
     fn filter_and_slave_version_are_wired() {
         let mut request = TaskRequest::default();
@@ -935,7 +897,7 @@ mod sort_tests {
         assert_eq!(effective_output(&request), OUTPUT_IMAGE);
     }
 
-    /// `guest_compact_text`：节点列 + 前 4 个指标列 + 溢出省略行，格式对齐原版。
+    /// Checks that compact reports include nodes and measurements.
     #[test]
     fn guest_compact_text_lists_nodes_and_metrics() {
         let lang = lang();
@@ -969,9 +931,6 @@ mod sort_tests {
 
         let text = guest_compact_text(&lang, &request, &result);
         let lines: Vec<&str> = text.split('\n').collect();
-        // 头四行：任务名/站点/节点数/耗时（超过 12 节点追加省略行）。
-        // 注意：语言包里 `task-name` 的文案自带前导换行（原版同样如此），
-        // 所以站点行前会多出一个空行。
         assert_eq!(lines[0], "测速: 成功");
         assert_eq!(lines[1], "");
         assert_eq!(lines[2], "🎉任务名称: example.com");
@@ -1012,12 +971,11 @@ mod sort_tests {
         assert_eq!(lines[5], format!("1. A | 字段: {}...", "x".repeat(45)));
     }
 
-    /// `image_delivery_caption` / `result_trace_caption`：对齐原版拼接规则。
+    /// Checks guest captions and optional tracing tags.
     #[test]
     fn guest_caption_and_trace() {
         let lang = lang();
         assert_eq!(image_delivery_caption(&lang, 5, 0, None), "⏱️测试耗时= 5s");
-        // `time-used2` 的文案自带前导换行（原版 `lang.time_used2` 同样如此）。
         assert_eq!(
             image_delivery_caption(&lang, 5, 9, None),
             "⏱️测试耗时= 5s\n⏱️总体耗时= 9s"

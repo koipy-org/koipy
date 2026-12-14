@@ -1,9 +1,4 @@
-//! callback 数据 → 处理动作的路由决策（对应原版各 callback handler 的
-//! `if query.data == Api.xxx` 分发链）。
-//!
-//! 这里只做**纯决策**：把 callback 数据解析成 [`CallbackRoute`]，
-//! 再由 telegram 层执行。legacy 兼容的判定顺序与原版一致：
-//! 精确匹配的 Api 常量优先，其次前缀路由（分页/内容/代码参数）。
+//! Routes callback payloads to bot actions.
 
 use super::api::Api;
 use super::callback_uri::{parse_callback, strip_scheme};
@@ -115,8 +110,7 @@ pub enum GuestRoute {
     Ok,
 }
 
-/// 解析 callback 数据为路由。`strip_scheme` 后做前缀/精确匹配，
-/// 匹配顺序对齐原版各 handler 的 if/elif 链。
+/// Resolves a callback to its action and arguments.
 pub fn route(data: &[u8]) -> CallbackRoute {
     let raw = String::from_utf8_lossy(data);
     route_str(&raw)
@@ -125,7 +119,6 @@ pub fn route(data: &[u8]) -> CallbackRoute {
 pub fn route_str(raw: &str) -> CallbackRoute {
     let data = strip_scheme(raw);
 
-    // ---- 精确匹配（顺序对齐原版）----
     match data {
         Api::KEYBOARD_CLOSE => return CallbackRoute::KeyboardClose,
         Api::CANCEL => return CallbackRoute::Cancel,
@@ -237,7 +230,7 @@ pub fn route_str(raw: &str) -> CallbackRoute {
     CallbackRoute::Unknown { data: data.to_string() }
 }
 
-/// guest 动作解析（原版 `GuestInlineSelector.handle` 的 action 分支）。
+/// Parses a guest selection action from callback data.
 fn parse_guest_action(action: &str) -> GuestRoute {
     if action == "x" {
         return GuestRoute::Cancel;

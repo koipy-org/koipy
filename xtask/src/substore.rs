@@ -1,8 +1,4 @@
-//! Sub-Store 部署：安装 bun、下载 sub-store.bundle.js、生成 sub-store.json、启动后端。
-//!
-//! 移植自 `utils/tools/substore_deploy.py`。资源目录里随仓库带的
-//! `resources/sub-store.bundle.js` 就是本工具管理的目标文件（同源同路径），
-//! 默认 `--force=false` 时直接复用现成文件，不会重复下载。
+//! Installs the runtime, configures Sub-Store, and starts its backend.
 
 use std::fs;
 use std::io::Write as IoWrite;
@@ -139,7 +135,7 @@ pub fn run(args: &SubstoreArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 相对路径以 base 为根解析；`~` 展开为用户主目录。对齐原版 resolve_path。
+/// Resolves relative paths against the base directory and expands `~`.
 pub fn resolve_path(path: &Path, base: &Path) -> PathBuf {
     let expanded = expand_tilde(path);
     if expanded.is_absolute() {
@@ -164,7 +160,7 @@ fn expand_tilde(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// 在 resources 目录里找现成的 bun 可执行文件（候选顺序与原版一致）。
+/// Locates a bundled Bun executable in the resources directory.
 pub fn find_existing_bun(resources_dir: &Path) -> Option<PathBuf> {
     let candidates = [
         resources_dir.join("bun.exe"),
@@ -175,7 +171,7 @@ pub fn find_existing_bun(resources_dir: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|c| c.is_file())
 }
 
-/// 平台 -> (bun 压缩包名, 包内 bun 相对路径)。原版只支持 windows/linux x64。
+/// Selects the Bun archive and executable path for the platform.
 pub fn bun_archive_for(platform: &str) -> Option<(&'static str, &'static str)> {
     match platform {
         "windows" => Some(("bun-windows-x64-baseline.zip", "bun-windows-x64-baseline/bun.exe")),
@@ -184,7 +180,7 @@ pub fn bun_archive_for(platform: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// 生成 sub-store.json（结构与字段顺序对齐原版 write_sub_store_json）。
+/// Writes the Sub-Store configuration as JSON.
 pub fn write_sub_store_json(config_path: &Path, proxy: Option<&str>) -> anyhow::Result<()> {
     let mut sub = json!({
         "name": "sub",
@@ -334,8 +330,7 @@ fn ensure_executable(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 端口占用探测：对 host 解析出的每个地址尝试 TCP 连接（1s 超时）。
-/// 解析失败视为未占用（对齐原版 socket.gaierror -> False）。
+/// Checks whether any resolved address accepts a connection within one second.
 pub fn check_port_in_use(host: &str, port: u16) -> bool {
     let addrs = match (host, port).to_socket_addrs() {
         Ok(iter) => iter.collect::<Vec<_>>(),
@@ -349,7 +344,7 @@ pub fn check_port_in_use(host: &str, port: u16) -> bool {
     false
 }
 
-/// 启动 Sub-Store 后端进程；环境变量只在缺失时设置（对齐原版 setdefault）。
+/// Starts the Sub-Store backend with the configured environment.
 pub fn start_sub_store(
     runtime_path: &Path,
     bundle_path: &Path,
@@ -472,7 +467,6 @@ mod tests {
         let path = dir.join("sub-store.json");
         write_sub_store_json(&path, None).unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        // Python json.dump(indent=2) 的形态
         assert!(text.starts_with("{\n  \"subs\": [\n    {\n      \"name\": \"sub\","));
         assert!(!text.ends_with('\n'));
     }

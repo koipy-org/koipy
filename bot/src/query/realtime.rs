@@ -1,11 +1,4 @@
-//! 对应 Python `bot/impl/query/realtime.py`：实时渲染开关的键盘切换决策。
-//!
-//! 原版 `change_realtime` 读 `botmsg.reply_markup.inline_keyboard[0][0].callback_data`：
-//! 当前首个按钮是 `Api.speed_realtime` 就换成 `CONNTESTIKM2`，否则换回 `CONNTESTIKM`。
-//! grammers 0.10 未暴露「读取已有按钮」的接口，但「被点按钮的 callback_data == 当前
-//! 首个按钮的 callback_data」在两种键盘下都成立，故直接以点击数据判定，行为等价。
-//!
-//! 鉴权（`call.from_user.id in CONFIG.user`）与 I/O 留在 telegram 层。
+//! Tracks live rendering preferences for task messages.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -22,9 +15,7 @@ pub enum RealtimeKeyboard {
     Realtime,
 }
 
-/// 对应 `change_realtime` 的判定：当前首个按钮回调是 realtime → 切到 realtime2 键盘。
-///
-/// `first_button_data` 是当前消息首个按钮的 callback_data（此处传入被点按钮的数据）。
+/// Determines the requested live rendering state.
 pub fn realtime_toggle_target(first_button_data: &str) -> RealtimeKeyboard {
     if strip_scheme(first_button_data) == Api::SPEED_REALTIME {
         RealtimeKeyboard::Realtime
@@ -33,12 +24,7 @@ pub fn realtime_toggle_target(first_button_data: &str) -> RealtimeKeyboard {
     }
 }
 
-/// 「实时渲染」开关的进程级状态：`(chat_id, message_id) -> 是否开启`。
-///
-/// 原版每次发进度都去读 `bot_message.reply_markup.inline_keyboard[0][0]` 判断当前
-/// 状态（一次 `get_messages` RPC）；grammers 侧读不到已有按钮，且每次进度都发 RPC
-/// 代价太大，因此改为在点击回调时记下状态。任务结束时由
-/// [`clear_realtime_state`] 清掉，避免残留。
+/// Stores live rendering preferences by chat and message ID.
 fn realtime_states() -> &'static Mutex<HashMap<(i64, i64), bool>> {
     static STATES: OnceLock<Mutex<HashMap<(i64, i64), bool>>> = OnceLock::new();
     STATES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -62,7 +48,7 @@ pub fn clear_realtime_state(chat_id: i64, message_id: i64) {
     guard.remove(&(chat_id, message_id));
 }
 
-/// 按目标键盘构建按钮矩阵（对应原版 `edit_reply_markup(CONNTESTIKM/2)`）。
+/// Builds controls for the active rendering mode.
 pub fn realtime_keyboard(mode: RealtimeKeyboard, lang: &dyn ProgressLang) -> Vec<Vec<InlineButton>> {
     match mode {
         RealtimeKeyboard::Realtime => conntest_ikm2(lang),

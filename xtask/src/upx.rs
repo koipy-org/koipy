@@ -1,4 +1,4 @@
-//! `xtask release-upx`：构建 release 后可选使用 UPX 压缩。
+//! Builds a release binary and optionally compresses a copy with UPX.
 
 use std::fs;
 use std::path::{Path, PathBuf};

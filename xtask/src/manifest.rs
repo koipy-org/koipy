@@ -1,21 +1,4 @@
-//! BASE-01：tracked 源/资源清单 + SHA-256。
-//!
-//! 目标（见 `MIGRATION_PLAN.md` 第 8 节 BASE-01）：给仓库里**所有被跟踪的文件**
-//! 一份可离线重放的指纹清单，用来回答两个问题：
-//!
-//! 1. 我手上的工作副本和「某个提交」的源码/资源是否逐字节一致？
-//! 2. 有没有把不该入库的东西（真实配置、session、私钥、日志）带进来？
-//!
-//! 设计取舍：
-//!
-//! - **清单只由 tracked 文件组成**，由 `git ls-files` 给出（`.gitignore` 已经把
-//!   `target/`、`dist/`、`resources/` 里的运行时下载物挡在外面）。生成需要 git；
-//!   **校验（verify）不需要** —— 它只按清单里列的路径逐个重算哈希，因此可以离线
-//!   重放（拷贝清单 + 目录到任意机器上）。
-//! - 行格式与 `sha256sum` 一致（`<sha256>  <path>`），Linux 上可以直接
-//!   `sha256sum -c manifest.sha256` 交叉验证。
-//! - 路径一律 `/` 分隔、按字节序排序，保证跨平台生成同一份清单。
-//! - 清单文件自身不参与计算（否则自引用）。
+//! Generates and verifies SHA-256 manifests for tracked files.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -90,7 +73,7 @@ impl VerifyReport {
     }
 }
 
-/// 对应 `manifest gen`。
+/// Runs the requested manifest operation.
 pub fn run(action: ManifestAction) -> anyhow::Result<()> {
     match action {
         ManifestAction::Gen { output, root, stdout } => {
@@ -201,10 +184,7 @@ fn tracked_paths(root: &Path) -> anyhow::Result<Vec<String>> {
     Ok(paths)
 }
 
-/// 敏感路径规则：这些文件绝不该进 tracked 集合。
-///
-/// 规则与 `.gitignore` 对齐（那里已经挡住），这里是**第二道闸**：
-/// 防止有人 `git add -f` 把真实配置/session/私钥带进来。
+/// Identifies sensitive paths that must stay out of the tracked file set.
 pub fn secret_paths(paths: &[String]) -> Vec<String> {
     paths.iter().filter(|path| is_secret_path(path)).cloned().collect()
 }

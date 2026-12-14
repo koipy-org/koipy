@@ -1,4 +1,4 @@
-//! 2.1.1 的配置解析错误定位与原子保存回归。
+//! Checks error locations and atomic configuration saves.
 #![allow(clippy::panic, clippy::unwrap_used)]
 
 use koipy_core::config::model::KoiConfig;

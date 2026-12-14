@@ -1,10 +1,4 @@
-//! 对应 Python `bot/miaospeed/service.py`：任务服务编排（回调 → 请求构造 →
-//! 执行 → 结果处理 → 输出）。
-//!
-//! CB-01 回调属独立模块（`crate::callbacks`）；结果清洗与「结果已就绪」通知
-//! 分别以 [`ResultCleanHook`] / [`ResultPublisherHook`] 注入。
-//! **实际的图/文/视频/JSON 投递在 [`crate::miaospeed::job::publish_result`]**，
-//! 不在本模块。
+//! Coordinates backend scheduling, progress updates, and result processing.
 
 use std::sync::Arc;
 
@@ -24,12 +18,12 @@ use super::request::{BuiltRequest, MiaoSpeedRequestFactory, resolve_runtime_opti
 use super::results::ResultKeys;
 use super::task_types::{TaskRequest, TaskResult, now_secs};
 
-/// 结果清洗钩子（对应 `ResultCleaner.start`；SUB-03 未接入前为恒等实现）。
+/// Processes task results before publication.
 pub trait ResultCleanHook: Send + Sync {
     fn clean(&self, data: Map<String, Value>, sort: Option<&str>, ping_url: &str) -> Map<String, Value>;
 }
 
-/// 恒等清洗（仅测试/占位用；线上路径由 [`CoreResultCleaner`] 替换）。
+/// Passes results through unchanged in tests.
 #[derive(Debug)]
 pub struct IdentityCleaner;
 
@@ -39,10 +33,7 @@ impl ResultCleanHook for IdentityCleaner {
     }
 }
 
-/// 真实结果清洗（对应原版 `ResultCleaner(...).start(...)`）。
-///
-/// 原版每个任务就地 `new` 一个 `ResultCleaner`；这里按 `SpeedFormat` 构造一次、全局复用
-/// —— `ResultCleaner` 不持有跨任务状态（`_traffic_used_base` 只在同一次 `padding` 内用到）。
+/// Cleans result columns using the configured display settings.
 pub struct CoreResultCleaner {
     inner: koipy_core::cleaner::ResultCleaner,
 }
@@ -56,7 +47,7 @@ impl std::fmt::Debug for CoreResultCleaner {
 }
 
 impl CoreResultCleaner {
-    /// `speed_format` 取自 `CONFIG.image.speedFormat`（原版 `SpeedFormat.from_str(...)`）。
+    /// Initializes the result cleaner.
     pub fn new(lang: Arc<LanguagePack>, speed_format: &str) -> Self {
         Self {
             inner: koipy_core::cleaner::ResultCleaner::new(lang, speed_format),
@@ -66,16 +57,11 @@ impl CoreResultCleaner {
 
 impl ResultCleanHook for CoreResultCleaner {
     fn clean(&self, data: Map<String, Value>, sort: Option<&str>, _ping_url: &str) -> Map<String, Value> {
-        // 原版 `start(task_request.runtime.sort)`：None / 未知排序串都回落到「订阅原序」。
         self.inner.start(data, sort.unwrap_or(""))
     }
 }
 
-/// 结果发布钩子（对应 `ResultPublisher.publish`）。
-///
-/// 注意：**真正的图文/视频/JSON 投递不在这里**。任务结果的渲染与发送由
-/// [`crate::miaospeed::job::publish_result`] 完成（渲染 → `results/` →
-/// `image_queue` → cron 发送），本钩子只是 service 层的「结果已就绪」记录点。
+/// Receives completed results for publication.
 pub trait ResultPublisherHook: Send + Sync {
     fn publish<'a>(
         &'a self,
@@ -85,12 +71,7 @@ pub trait ResultPublisherHook: Send + Sync {
     ) -> futures_util::future::BoxFuture<'a, Result<(), BackendError>>;
 }
 
-/// service 层的「结果已就绪」记录器（默认实现）。
-///
-/// 历史背景：DRAW-01 未接入时这里是个空操作，日志固定写
-/// 「结果待发布（DRAW-01 未接入，图片输出为空操作）」。DRAW-01 早已接入
-/// （`job::publish_result` 负责渲染与投递），但这条日志没跟着改，
-/// 于是每次任务都会误导性地显示「未接入」。现在按 `?output=` 如实描述。
+/// Logs when a result is ready for delivery.
 #[derive(Debug)]
 pub struct TextResultPublisher;
 
@@ -119,7 +100,7 @@ impl ResultPublisherHook for TextResultPublisher {
     }
 }
 
-/// 客户端文案适配（语言包 + 原版固定错误文案）。
+/// Provides localized text from the active language pack.
 #[derive(Debug)]
 pub struct PackLangTexts {
     pub pack: Arc<LanguagePack>,
@@ -143,7 +124,7 @@ impl super::client::LangTexts for PackLangTexts {
     }
 }
 
-/// 任务服务（对应 `MiaoSpeedTaskService`）。
+/// Runs tasks on one or more Miaospeed backends.
 pub struct MiaoSpeedTaskService {
     pub request_factory: MiaoSpeedRequestFactory,
     pub keys: ResultKeys,
@@ -151,9 +132,9 @@ pub struct MiaoSpeedTaskService {
     pub cleaner: Arc<dyn ResultCleanHook>,
     pub publisher: Arc<dyn ResultPublisherHook>,
     pub lang: Arc<LanguagePack>,
-    /// 对应 `CONFIG.slaveConfig.speedScheduling`（构造时注入以保持可测）。
+    /// Scheduling mode for speed tests.
     pub speed_scheduling: Option<String>,
-    /// 对应 `CONFIG.image` 之外的 runtime 默认（`CONFIG.runtime`）。
+    /// Default options applied to each task run.
     pub runtime_defaults: Option<RuntimeCfg>,
     /// 进度文本出口（`CronHub::edit_queue`）。为 `None` 时进度不发布（离线/单测）。
     pub progress_hub: Option<Arc<crate::cron::CronHub>>,
@@ -187,13 +168,13 @@ impl MiaoSpeedTaskService {
         }
     }
 
-    /// 接上进度文本出口（对应原版 `ws_message_queue` 的进程级单例）。
+    /// Attaches the shared progress hub.
     pub fn with_progress_hub(mut self, hub: Arc<crate::cron::CronHub>) -> Self {
         self.progress_hub = Some(hub);
         self
     }
 
-    /// 接上实时渲染器工厂（对应原版 `SingleBackendProgressObserver(realtime_renderer=...)`）。
+    /// Configures the factory for live report rendering.
     pub fn with_realtime_factory(mut self, factory: Arc<dyn crate::miaospeed::realtime::RealtimeFactory>) -> Self {
         self.realtime_factory = Some(factory);
         self
@@ -209,10 +190,7 @@ impl MiaoSpeedTaskService {
         )))
     }
 
-    /// 构造单后端进度观察者（对应原版 `SingleBackendProgressObserver(...)`）。
-    ///
-    /// 原版在 `on_progress` 里从 `request` 现算 `task_core_label`、`contain_speed()`
-    /// 与实时渲染的前置条件；Rust 侧观察者不持有 request，故在此注入。
+    /// Creates the progress observer for a single backend.
     fn build_single_observer(
         &self,
         request: &TaskRequest,
@@ -230,9 +208,6 @@ impl MiaoSpeedTaskService {
             .realtime_factory
             .as_ref()
             .and_then(|factory| factory.create(request, observer.chat_id, observer.message_id as i32));
-        // 实时渲染的静态条件，对应原版 `RealtimeRenderer.render` 开头的早退判断：
-        // `metadata.total > 1` / `output ∉ {image, video}` / `not contain_speed()` → 直接返回。
-        // 单后端与节点数额度在发进度时按 `client` 现算（见 `progress_keyboard`）。
         let output = request
             .runtime
             .output
@@ -274,7 +249,7 @@ impl MiaoSpeedTaskService {
         }
     }
 
-    /// 对应 `execute`。
+    /// Executes the prepared task.
     pub async fn execute(
         &self,
         task_request: &mut TaskRequest,
@@ -283,9 +258,6 @@ impl MiaoSpeedTaskService {
         observer: Option<SharedObserver>,
     ) -> Result<TaskResult, BackendError> {
         if task_request.slaves.len() > 1 {
-            // 多后端的 `observer` 参数在原版里就不会被使用（多后端观察者在
-            // `execute_multi` 内部构造），这里保持一致；需要自定义进度出口时
-            // 走 [`Self::execute_with_sink`]。
             self.execute_multi(task_request, app_version, default_invoker, None)
                 .await
         } else {
@@ -297,11 +269,7 @@ impl MiaoSpeedTaskService {
         }
     }
 
-    /// guest 内联路径：进度出口由调用方提供（编辑内联消息），单/多后端一致。
-    ///
-    /// 对应原版把 `context.progress_sink`（`InlineProgressSink`）传进
-    /// `submissions.execute`：单后端 → `SingleBackendProgressObserver(sink=...)`，
-    /// 多后端 → `MultiBackendProgressObserver(responder=...)`。
+    /// Executes a task with a specified progress destination.
     pub async fn execute_with_sink(
         &self,
         task_request: &mut TaskRequest,
@@ -316,8 +284,6 @@ impl MiaoSpeedTaskService {
             if task_request.slave.is_none() {
                 task_request.slave = task_request.slaves.first().cloned();
             }
-            // guest 没有任务消息坐标（botMsgID 为空），实时渲染分支整体关闭：
-            // 原版 sink 路径只有「🛑中止测试」，没有实时渲染按钮。
             let mut observer = self.build_single_observer(task_request, sink);
             observer.realtime_possible = false;
             observer.inline_guest = true;
@@ -326,7 +292,7 @@ impl MiaoSpeedTaskService {
         }
     }
 
-    /// 对应 `execute_single`。
+    /// Runs a task on one backend.
     pub async fn execute_single(
         &self,
         task_request: &mut TaskRequest,
@@ -341,7 +307,6 @@ impl MiaoSpeedTaskService {
         };
         task_request.runtime = resolve_runtime_options(&task_request.runtime, self.runtime_defaults.as_ref());
         let built = self.build_request(task_request, &slave, 0, 1, app_version, default_invoker)?;
-        // 回填实际 wire 配置，供渲染层取 `DownloadThreading`（对应原版 `publish(..., source_config)`）。
         task_request.configs = Some(built.config.clone());
         let mut client = MiaoSpeedClient::new(
             built.spec.slave.clone(),
@@ -380,10 +345,7 @@ impl MiaoSpeedTaskService {
         Ok(result)
     }
 
-    /// 对应 `execute_multi`：并发执行全部后端，最后合并。
-    ///
-    /// `sink` 为 guest 内联路径提供的进度出口（`None` 时走「编辑队列」）；
-    /// 单后端的自定义观察者走 `execute_single` 的 `observer` 参数。
+    /// Schedules the task across multiple backends.
     pub async fn execute_multi(
         &self,
         task_request: &mut TaskRequest,
@@ -396,8 +358,6 @@ impl MiaoSpeedTaskService {
         }
         if task_request.slaves.len() == 1 {
             task_request.slave = task_request.slaves.first().cloned();
-            // 防御分支：只有 guest 内联路径会带 `sink`；聊天路径（None）保持
-            // 「execute_single 自建编辑队列观察者」的原有语义。
             let observer: Option<SharedObserver> = sink.map(|sink| {
                 let mut single = self.build_single_observer(task_request, Some(sink));
                 single.inline_guest = true;
@@ -415,7 +375,6 @@ impl MiaoSpeedTaskService {
             let built = self.build_request(task_request, slave, index, slaves.len(), app_version, default_invoker)?;
             built_requests.push(built);
         }
-        // 多后端取第一个后端的 wire 配置（原版 `publish(..., built_requests[0].config)`）。
         if let Some(first) = built_requests.first() {
             task_request.configs = Some(first.config.clone());
         }
@@ -431,8 +390,7 @@ impl MiaoSpeedTaskService {
             .iter()
             .map(|s| (s.id.clone().unwrap_or_default(), s.comment.clone()))
             .collect();
-        // 原版 `MultiBackendProgressObserver(..., STOP_IKM if is_speed else None, ...)`：
-        // 多后端测速同样要在进度消息上保留「🛑中止测试」。
+        // Keep the stop button available while multiple backends measure speed.
         let multi_keyboard = is_speed.then(|| super::ui::stop_ikm(self.lang.as_ref()));
         let multi_observer = Arc::new(tokio::sync::Mutex::new(MultiBackendProgressObserver::new(
             task_request.task.botMsgChatID.unwrap_or(0),
@@ -451,7 +409,6 @@ impl MiaoSpeedTaskService {
         });
         let lang_texts = Arc::new(self.lang_texts());
 
-        // 并发执行（对应 asyncio.gather）；每个后端先等 gate 放行。
         let mut handles = Vec::with_capacity(built_requests.len());
         for built in &built_requests {
             let spec = built.spec.clone();
@@ -502,7 +459,6 @@ impl MiaoSpeedTaskService {
                 }
             }
         }
-        // 收尾：未失败的后端标记完成并强推一次进度（原版 mark_finished）。
         {
             let mut observer = multi_observer.lock().await;
             for execution in &executions {
@@ -520,7 +476,7 @@ impl MiaoSpeedTaskService {
         Ok(final_result)
     }
 
-    /// 对应 `_process_multi_results`。
+    /// Combines and cleans the results from multiple backends.
     fn process_multi_results(&self, task_request: &TaskRequest, executions: &[BackendExecution]) -> TaskResult {
         let results: Vec<TaskResult> = executions.iter().map(|e| e.result.clone()).collect();
         let names: Vec<String> = executions.iter().map(|e| e.slave.comment.clone()).collect();
@@ -537,7 +493,6 @@ impl MiaoSpeedTaskService {
             let has_error = result.data.get("error").is_some_and(|v| !v.is_null());
             if !has_error {
                 let ping_url = SlaveRequestConfigs::from_obj(&execution.request_config).PingAddress;
-                // 原版多后端逐个后端清洗时**固定**用「订阅原序」（不是 task 的 sort）。
                 result.data = self
                     .cleaner
                     .clean(result.data, Some(koipy_core::config::model::SORT_ORIGIN), &ping_url);
@@ -573,7 +528,7 @@ impl MiaoSpeedTaskService {
     }
 }
 
-/// 执行单个后端（对应 `MiaoSpeedTaskService._run_backend` 的任务体）。
+/// Runs one backend with its progress observer.
 async fn run_backend(
     task_request: &TaskRequest,
     spec: super::domain::BackendRunSpec,
@@ -740,14 +695,13 @@ mod tests {
             vec![crate::query::Api::SPEED_STOP]
         );
 
-        // 多后端 → 不出现（原版 `metadata.total > 1` 直接返回）。
         assert_eq!(
             callbacks(&observer.progress_keyboard(&client_with(3, 2))),
             vec![crate::query::Api::SPEED_STOP]
         );
     }
 
-    /// 用户点过「实时渲染」后，后续进度编辑要沿用开启态（CONNTESTIKM2）。
+    /// Checks that progress controls reflect the live rendering state.
     #[test]
     fn progress_keyboard_follows_realtime_toggle_state() {
         let observer = service().build_single_observer(&request_with(&["SPEED_AVERAGE"], None), None);

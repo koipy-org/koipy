@@ -1,8 +1,4 @@
-//! 对应 Python `bot/miaospeed/connections.py`：活跃连接生命周期管理。
-//!
-//! Python 版持有 aiohttp ws 句柄并直接 `ws.close()`；Rust 侧传输连接由
-//! 各自的接收任务独占，registry 改为持有「取消令牌」：`stop` 触发令牌，
-//! 接收任务收到后以 GOING_AWAY 语义关闭连接并退出 —— 用户可见行为一致。
+//! Tracks active backend connections by task message.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -19,8 +15,7 @@ pub struct ConnectionRegistry {
 }
 
 impl ConnectionRegistry {
-    /// 进程级共享注册表，对应 Python `bot/miaospeed/connections.py` 的模块级
-    /// `connection_registry = ConnectionRegistry()`（`MS_CONN` 即它的连接表）。
+    /// Returns the process-wide connection registry.
     pub fn global() -> &'static ConnectionRegistry {
         static GLOBAL: OnceLock<ConnectionRegistry> = OnceLock::new();
         GLOBAL.get_or_init(|| ConnectionRegistry {
@@ -28,33 +23,27 @@ impl ConnectionRegistry {
         })
     }
 
-    /// 新建注册表句柄。
-    ///
-    /// **与原版的有意差异**：原版 `ConnectionRegistry()` 构造一张独立的表，只有模块级
-    /// `connection_registry` 才是单例；Rust 侧「连接注册点」（`telegram::run` 里的
-    /// `install_task_executor`）与「停止点」（callback）不在同一模块、且注册点不可改，
-    /// 因此这里让 `new()` 直接返回**共享单例**的句柄，保证「注册时的表 == 停止时的表」。
-    /// 需要隔离表的场景（测试）用 [`Self::isolated`]。
+    /// Opens a handle to the shared connection registry.
     pub fn new() -> Self {
         Self {
             inner: Arc::clone(&Self::global().inner),
         }
     }
 
-    /// 独立注册表，对应原版 `ConnectionRegistry()` 的隔离语义（仅测试使用）。
+    /// Creates a private connection registry.
     pub fn isolated() -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// 对应 `register`：登记一个连接的取消令牌。
+    /// Associates a backend connection with a task message.
     pub fn register(&self, key: &str, cancel: CancelSender) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.entry(key.to_string()).or_default().push(cancel);
     }
 
-    /// 对应 `unregister_connection`：按令牌移除，不依赖 key。
+    /// Removes a backend connection from the registry.
     fn unregister_connection(&self, cancel: &CancelSender) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut empty_keys = Vec::new();
@@ -69,7 +58,7 @@ impl ConnectionRegistry {
         }
     }
 
-    /// 对应 `transfer`：Telegram 替换了任务消息时整体搬移连接键。
+    /// Moves active connections to the replacement Telegram message.
     pub fn transfer(&self, source_key: &str, target_key: &str) {
         if source_key == target_key {
             return;
@@ -80,9 +69,7 @@ impl ConnectionRegistry {
         }
     }
 
-    /// 对应 `stop`：关闭 key 下全部连接（尽力而为），返回错误文案。
-    ///
-    /// `delay > 0` 时不立即关闭，只返回「正在取消」文案（原版起后台任务）。
+    /// Requests cancellation of the task's active connections.
     pub fn stop(&self, key: &str, delay: u64) -> String {
         if delay > 0 {
             let registry = self.clone();
@@ -133,7 +120,7 @@ impl Default for ConnectionRegistry {
     }
 }
 
-/// 对应 `track` 的 asynccontextmanager：Drop 时自动按令牌注销。
+/// Unregisters a connection when dropped.
 pub struct ConnectionGuard {
     registry: Arc<ConnectionRegistry>,
     cancel: CancelSender,
@@ -193,8 +180,7 @@ mod tests {
         assert!(cancel.try_recv().is_ok());
     }
 
-    /// `new()` 返回共享单例句柄：不同 `new()` 实例看到同一张表（对应原版模块级
-    /// `connection_registry` 被注册点与停止点共用）。
+    /// Checks that default registry handles share connections.
     #[test]
     fn new_shares_process_global_table() {
         let registry = Arc::new(ConnectionRegistry::new());

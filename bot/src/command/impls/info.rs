@@ -1,6 +1,4 @@
-//! 信息类指令：`/system` `/about` `/license` `/log` `/panel` `/demo`。
-//!
-//! 对应 Python `info.py` / `about.py` / `license.py` / `logs.py` / `demo.py`。
+//! Provides bot status, licensing, logs, and diagnostic commands.
 
 use std::path::{Path, PathBuf};
 
@@ -8,10 +6,10 @@ use super::{getargs, lang_text, lang_text_or};
 use crate::command::{Action, Format, MessageContext};
 use crate::state::AppState;
 
-/// 随发布包附带的第三方许可证清单（沿用原版路径，内容已换成 Rust 依赖）。
+/// File containing the bundled third-party license notices.
 const LICENSE_FILE: &str = "THIRD-PARTY-LICENSES.md";
 
-/// 上游 koipy（Python 原版）仓库。koipy-rust 目前**闭源**，这不是 Rust 版源码地址。
+/// Repository used for project links.
 const UPSTREAM_REPO: &str = "https://github.com/koipy-org/koipy";
 
 /// 项目文档站。
@@ -38,27 +36,12 @@ const RUST_CREDITS_MD: &str = "\
 - miaospeed 测速后端；订阅转换逻辑移植自原版（原版对接 [Sub-Store](https://github.com/sub-store-org/Sub-Store) / [subconverter](https://github.com/tindy2013/subconverter)）
 - [阿里巴巴普惠体](https://www.alibabafonts.com/)（字体）、[Twemoji](https://github.com/twitter/twemoji)（emoji）、节点协议图标";
 
-/// `/system` —— 原版 `show_info`：该指令已弃用，提示改用 `/panel`。
+/// Directs users of the deprecated system command to `/panel`.
 pub fn system(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     vec![Action::plain(lang_text(state, "deprecated1"))]
 }
 
-/// `/about` —— Rust 版的「关于此 bot」页，以 Telegram rich message 发送。
-///
-/// 与原版 **有意不同**（见 `docs/compat/known-issues.md` AD-006）：原版把
-/// `about_title + about_copyright + THIRD-PARTY-LICENSES.md` 拼成一条 3900 字符内的
-/// MARKDOWN 文本，而那份清单列的是 Python 依赖（aiohttp / Pillow / kurigram / Nuitka…），
-/// 对 Rust 版是错的。这里只发**一条** rich message：项目简介 + 版本/构建表格 +
-/// Rust 依赖许可摘要 + 致谢 + English 折叠块，并把 `THIRD-PARTY-LICENSES.md`
-/// 的**内容**内嵌进第二个 `<details>` 折叠块（速查文档 §2：折叠块内可再放块级内容）。
-///
-/// 注：这里内嵌的是文件**内容**，不是文件对象。TL 层 `inputRichMessageMarkdown` 虽然还有
-/// `files: Vector<InputRichFile>`，但需要先 `messages.uploadMedia` 拿到 `InputDocument`、
-/// 再用 `tg://document?id=` 引用，且本仓库 layer 227 的 `PageBlock` 没有文档块类型
-/// （Bot API 10.3 才有 `RichBlockDocument`），引用语法也未经实机验证，故不接该通道。
-///
-/// 项目当前闭源，页面与清单只说明第三方依赖许可，不代表本项目开源。
-/// rich message 发送失败时由 telegram 层用 `about_fallback` 回退普通文本。
+/// Shows project information and links.
 pub fn about(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let license = embedded_license(state);
     vec![Action::rich(
@@ -87,8 +70,7 @@ fn embedded_license(state: &AppState) -> Option<String> {
     ))
 }
 
-/// 定位随包附带的许可证清单。`resources_dir()` 在生产路径未注入，
-/// 因此回退到 `data_dir()/resources`（与原版 `HOME_DIR/resources` 一致）。
+/// Locates the bundled third-party license notices.
 fn license_file(state: &AppState) -> Option<PathBuf> {
     let base = state
         .resources_dir()
@@ -193,10 +175,7 @@ fn about_fallback(state: &AppState, has_license_file: bool) -> String {
     )
 }
 
-/// rich message 底部的普通 inline 键盘（速查文档 §1：效果与 BlockButtons 等价）。
-///
-/// Rust 版闭源，所以第一个按钮指向文档站而不是源码；「问题反馈」仍指向上游
-/// koipy（Python 原版）仓库的 issues，目前没有 Rust 版独立的 issue 跟踪。
+/// Builds the project information buttons.
 fn about_buttons() -> Vec<Vec<crate::query::InlineButton>> {
     use crate::query::InlineButton;
     vec![vec![
@@ -213,9 +192,7 @@ fn about_buttons() -> Vec<Vec<crate::query::InlineButton>> {
     ]]
 }
 
-/// `/panel` —— 控制面板：`panel` 文案 + 系统与版本信息。
-///
-/// 按钮对照原版 `panel.py`：第一行 license 说明，第二行配置浏览页。
+/// Shows the control panel with system and version information.
 pub fn panel(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     use crate::query::{Api, InlineButton, build_from_api};
     let text = format!("{}\n\n{}", lang_text(state, "panel"), info_text(state));
@@ -223,12 +200,11 @@ pub fn panel(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         &lang_text(state, "license_about"),
         build_from_api(Api::LICENSE_ABOUT, &[]),
     );
-    // 原版是 Api.cfg_page + "1"（传统拼接），行为一致
     let cfg_btn = InlineButton::localized(&lang_text(state, "panel_section1"), format!("{}1", Api::CFG_PAGE));
     vec![Action::keyboard(text, vec![vec![license_btn], vec![cfg_btn]])]
 }
 
-/// `info.py::info()`：sysinfo + botinfo。
+/// Formats bot information for display.
 fn info_text(state: &AppState) -> String {
     let usage = crate::ops::ProcessUsage::sample();
     let format_memory = |value: Option<u64>| {
@@ -265,11 +241,7 @@ fn info_text(state: &AppState) -> String {
     )
 }
 
-/// `info.py::botinfo()`：版本、提交哈希、编译时间。
-///
-/// `KOIPY_COMMIT` / `KOIPY_BUILD_TIME` 由 `bot/build.rs` 用 `cargo:rustc-env` 在编译期注入：
-/// CI / xtask / Docker 已注入时原样沿用，否则本地读 `git rev-parse HEAD` + 当前 UTC 时间；
-/// git 不可用才回退 `unknown`（对齐原版 `get_git_commit()`）。
+/// Shows information about the running bot.
 pub(crate) fn botinfo(state: &AppState) -> String {
     let commit = option_env!("KOIPY_COMMIT").unwrap_or("unknown");
     let build_time = option_env!("KOIPY_BUILD_TIME").unwrap_or("unknown");
@@ -282,10 +254,7 @@ pub(crate) fn botinfo(state: &AppState) -> String {
     )
 }
 
-/// `info.py::sysinfo()`：系统名称/版本/时间/运行时/内存。
-///
-/// 与原版差异：原版读 Python 版本并用 ctypes/procfs 取内存；Rust 侧报告
-/// 平台与架构，内存仅在 Linux（/proc/meminfo）可读，其余平台为 `N/A`。
+/// Reports host system information.
 fn sysinfo(state: &AppState) -> String {
     let system_name = system_name();
     let system_version = std::env::consts::ARCH.to_string();
@@ -309,7 +278,7 @@ fn sysinfo(state: &AppState) -> String {
     )
 }
 
-/// 平台名，对齐 `platform.system()` 的大小写风格。
+/// Identifies the operating system for display.
 fn system_name() -> &'static str {
     match std::env::consts::OS {
         "windows" => "Windows",
@@ -344,30 +313,24 @@ fn memory_info_mb() -> (Option<u64>, Option<u64>) {
     (used, total)
 }
 
-/// `/license` —— 解析并展示许可证信息。
-///
-/// SEC-02（license 校验本体）尚未移植，无法解析许可证码；这里保留输入判定，
-/// 对「像许可证码」的输入按原版失败路径回复 `license_parse_invalid`，
-/// 其余情况明确提示未接入。
+/// Reports that license parsing is unavailable for the supplied input.
 pub fn license(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let args = getargs(&ctx.text, ' ');
     if args.len() > 1 {
         let code = ctx.text.trim_start().strip_prefix(args[0].as_str()).unwrap_or("");
         if is_license_code(code.trim()) {
-            // TODO(SEC-02): 移植 load_license 后按原版 format_license_info 展示。
             let invalid = lang_text(state, "license_parse_invalid");
             return vec![Action::plain(format!(
                 "{invalid}\n\nError: license parsing is not integrated yet (SEC-02)"
             ))];
         }
     }
-    // 无码输入时原版会展示本 bot 自身的 LICENSE —— 依赖未移植的 license 全局对象。
     vec![Action::plain(
         "⚠️ license 解析尚未接入（SEC-02），暂时无法展示许可证信息".to_string(),
     )]
 }
 
-/// `license.py::is_license_code`：形如 `base64.base64` 的许可证码。
+/// Checks for two base64 components separated by a dot.
 pub(crate) fn is_license_code(text: &str) -> bool {
     let text = text.trim();
     if text.is_empty() {
@@ -378,17 +341,12 @@ pub(crate) fn is_license_code(text: &str) -> bool {
     pattern.as_ref().is_some_and(|re| re.is_match(text))
 }
 
-/// `/log` `/logs` —— 输出最新日志文件的最后 n 行。
-///
-/// 对照原版 `logs.py::export_logs`：以 document（文件）发送；
-/// 带 n 参数时取最后 n 行并附 caption，10 秒后自动删除
-/// （原版 info.py 对 /log 的 document 也是 10 秒删除，复刻）。
+/// Replies with the requested portion of the latest log.
 pub fn log(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let Some(dir) = state.data_dir().map(|d| d.join("logs")) else {
         return vec![];
     };
     let Some(latest) = get_latest_log(&dir) else {
-        // 原版：异常只记日志，不回复。
         return vec![];
     };
 
@@ -415,7 +373,7 @@ pub fn log(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     }
 }
 
-/// `logs.py::get_latest_log`：按修改时间取最新的日志文件。
+/// Finds the most recent log file.
 fn get_latest_log(dir: &Path) -> Option<std::path::PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
@@ -430,7 +388,7 @@ fn get_latest_log(dir: &Path) -> Option<std::path::PathBuf> {
     files.into_iter().next().map(|(_, path)| path)
 }
 
-/// `logs.py::get_last_line`：取文件最后 n 行（保留换行）。
+/// Extracts the requested number of trailing log lines.
 fn last_lines(path: &Path, n: usize) -> String {
     let Ok(content) = std::fs::read_to_string(path) else {
         return String::new();
@@ -440,10 +398,7 @@ fn last_lines(path: &Path, n: usize) -> String {
     lines[start..].join("\n")
 }
 
-/// `/demo` —— 展示样例。
-///
-/// 对应原版 `demo.py::demo`：回 `demo1` 文案 + 两行按钮
-/// （「生成示例图」→ `/api/demo/image`，「配色站」→ 外部链接）。
+/// Generates a sample report.
 pub fn demo(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     use crate::query::{Api, InlineButton};
     let image_btn = InlineButton::localized(&lang_text(state, "demo2"), Api::DEMO_IMAGE);
@@ -525,7 +480,6 @@ mod tests {
         assert!(markdown.contains("## 许可说明"));
         assert!(markdown.contains("闭源"), "闭源状态下不能声称开源或免费使用");
         assert!(markdown.contains("未找到许可文件"), "无 data_dir 时页面应提示清单缺失");
-        // Python 版清单与「已开源/免费使用」这类错误措辞都不该留下。
         for stale in [
             "aiohttp",
             "Pillow",
@@ -676,7 +630,6 @@ mod tests {
 
     #[test]
     fn license_ignores_plain_text() {
-        // 不像许可证码的参数：原版静默忽略，但当前必须提示未接入
         let body = only_text(license(&ctx("/license hello world"), &state()));
         assert!(body.contains("SEC-02"), "实际: {body}");
     }
@@ -706,7 +659,6 @@ mod tests {
 
         let st = state();
         st.set_data_dir(dir.clone());
-        // TG-04/05：`/log N` 以文档形式发送（内存字节 + caption + 10 秒自删）
         let (name, data, caption) = match log(&ctx("/log 2"), &st).into_iter().next() {
             Some(Action::SendDocument {
                 source: crate::command::DocumentSource::Bytes { data, name },
@@ -732,7 +684,7 @@ mod tests {
             other => panic!("应产出 Path 文档，实际 {other:?}"),
         }
 
-        // 非数字参数：原版回退到整个文件
+        // A nonnumeric line count returns the full log.
         match log(&ctx("/log abc"), &st).into_iter().next() {
             Some(Action::SendDocument {
                 source: crate::command::DocumentSource::Path(_),

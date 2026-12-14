@@ -1,12 +1,4 @@
-//! 任务类指令：`/test` `/analyze` `/topo` `/speed` `/uspeed` `/invite` `/re`。
-//!
-//! 对应 Python `test.py` / `repeat.py` / `invite.py`。
-//!
-//! 依赖缺口：任务执行需要订阅拉取（SUB-01）、Clash 清洗（SUB-03）、
-//! miaospeed 调度（MS-01~04）、队列与实时进度（TG-05）、选择器按钮（TG-04）。
-//! 参数与选项解析直接复用 `koipy_core::cleaner::parse_command_option`
-//! （已通过 Python oracle 差分，见 `utils/tests/cleaner_differential.rs`），
-//! 执行体回明确的未接入应答；任务提交接口以 [`TaskExecutor`] 预留。
+//! Plans task submissions, invitations, and repeat requests.
 
 use super::getargs;
 use crate::command::{Action, MessageContext};
@@ -18,27 +10,21 @@ use crate::query::{
 };
 use crate::state::AppState;
 
-/// 任务执行链路未接入时的统一应答。
+/// Reply used when no task executor is registered.
 pub const TASK_NOT_INTEGRATED: &str = "❌任务执行链路尚未接入，请稍后再试";
 
 /// 邀请命令的占位订阅地址：真正的地址由被邀请方在 `invite_pass` 里提供，
 /// 这里只是让任务构造器通过「必须有订阅源」的校验。
 const INVITE_PLACEHOLDER_URL: &str = "https://invite.invalid/pending";
 
-/// 一次任务的执行计划：请求骨架 + 回执文案。
-///
-/// 真正的 I/O（订阅拉取、miaospeed 执行、出图、发送）在 telegram 层完成——
-/// 只有它持有 client，也只有它能编辑「bot 自己那条消息」（原版同样如此）。
+/// A prepared request and the actions needed to execute it.
 #[derive(Debug, Clone)]
 pub struct TaskPlan {
     pub request: crate::miaospeed::task_types::TaskRequest,
     pub reply_text: String,
 }
 
-/// 任务执行接口（MS-03/04 的真实实现）。
-///
-/// - [`TaskExecutor::plan`]：把指令解析成任务请求（纯计算，同步）；
-/// - [`TaskExecutor::execute`]：跑一次任务（异步）。
+/// Runs a prepared task on the selected backends.
 pub trait TaskExecutor: Send + Sync {
     fn plan(
         &self,
@@ -85,16 +71,7 @@ pub trait TaskExecutor: Send + Sync {
     }
 }
 
-/// `/test` `/analyze` `/topo` `/speed` `/uspeed` 的框架 handler。
-///
-/// 对应原版 `task.py::process()` 的四步交互：
-/// 1. `build(enforce_rule_owner=False, materialize=False)` 构造请求骨架；
-/// 2. 把请求与选择状态写入 `ACCEPT_CACHE`（键 `chat:msg`）；
-/// 3. 按优先级产出选择器页面：无后端 → 选后端；无排序 → 选排序；无脚本 → 选脚本；
-/// 4. 三者齐备 → 直接提交（[`Action::SubmitTask`]）。
-///
-/// 选择器的后续回调（翻页/勾选/确认）在 telegram 层的 callback 处理里完成，
-/// 最终经 [`crate::telegram::run_selected_task_job`] 执行。
+/// Resolves task options and prompts for any missing selections.
 pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let args = getargs(&ctx.text, ' ');
     let command = crate::command::parse_invocation(&ctx.text)
@@ -103,9 +80,7 @@ pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let command_token = args.first().cloned().unwrap_or_else(|| format!("/{command}"));
     let options = koipy_core::cleaner::parse_command_option(&command_token);
 
-    // 邀请命令的订阅地址要等**被邀请方**在 `invite_pass` 里提供（原版
-    // `task.py::process_invite` 只做 `process_cmd`，完全不碰 URL）。这里先塞一个
-    // 占位地址让 builder 通过，真正执行前 `invite_pass` 会覆盖 `task.url`/`task.site`。
+    // Invitations receive their subscription from the invitee.
     let is_invite = command.starts_with("invite");
     let mut args = args;
     if is_invite {
@@ -129,8 +104,6 @@ pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         arguments: args.iter().skip(1).cloned().collect(),
         options: options.clone(),
         text: ctx.text.clone(),
-        // 被回复消息的文本由 telegram 层按需取回（原版 `guess_text`），
-        // 缺位置参数时用作订阅地址兜底。
         reply_text: ctx.reply_text.clone(),
         document: reply_document.map(|id| TaskDocument {
             file_id: Some(id.to_string()),
@@ -187,11 +160,7 @@ pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         entry.sort = Some(sort);
     }
 
-    // 4) 邀请分支（原版 `test.py::task_handler` 的 `startswith("invite")`
-    //    → `task.py::process_invite`）：与普通任务只差最后一步 —— 不直接提交，
-    //    而是回深链键盘 + 建邀请会话。
     if is_invite {
-        // 同一目标已在邀请队列中 → 回 `invite_18`（原版 `if msg_key in ACCEPT_CACHE`）。
         if state.selection_cache(&msg_key).is_some_and(|cached| cached.invite) {
             return vec![Action::plain(super::lang_text(state, "invite_18"))];
         }
@@ -203,7 +172,6 @@ pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
                 .addons
                 .insert("is_invite".to_string(), serde_json::Value::Bool(true));
         }
-        // 非 user：邀请屏蔽测速时长/实时，隐藏节点不给邀请测（原版 `process_invite`）。
         if !crate::filters::is_user_actor(&config.user, actor, ctx.sender_username.as_deref()) {
             if let Some(request) = entry.request.as_mut() {
                 request.runtime.duration = None;
@@ -217,10 +185,7 @@ pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         }
     }
 
-    // 5) 按优先级决定下一步。
-    //
-    // 邀请是特例：原版 `process_invite` 只有 **slave → sort → `Invite().invite`** 两步，
-    // 测项由 `invite_pass` 里的 `get_invite_item(type)` 决定，**从不进脚本页**。
+    // Invitations defer item selection until the invitee chooses a task type.
     let stage = if is_invite {
         if entry.slave.is_none() {
             TaskFlowStage::Slave
@@ -244,7 +209,6 @@ pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
                 owner_name: ctx.sender_username.clone().unwrap_or_else(|| actor.to_string()),
             }];
         }
-        // 三者齐备：原版 `ScriptSelector.ok` 直接提交（无选择器消息可删）。
         return vec![Action::SubmitTask { command, args, options }];
     }
     let actions = match stage {
@@ -262,12 +226,11 @@ pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         }
         TaskFlowStage::Submit => unreachable!("Submit 已在上面提前返回"),
     };
-    // 原版在进入选择页之前就把请求写回 ACCEPT_CACHE。
     state.set_selection_cache(&msg_key, entry);
     actions
 }
 
-/// 配置里该后端是否标记 `hidden`（原版 `s.hidden`；邀请时隐藏节点不参与）。
+/// Checks whether a backend is hidden from invitation selections.
 fn hidden_slave(config: &koipy_core::config::KoiConfig, id: &str) -> bool {
     config.slaveConfig.slaves.as_ref().is_some_and(|slaves| {
         slaves.iter().any(|slave| {
@@ -280,8 +243,7 @@ fn hidden_slave(config: &koipy_core::config::KoiConfig, id: &str) -> bool {
     })
 }
 
-/// 对应原版 `task.py::need_slave`：没有可用后端时回 `slave_not_found`；
-/// `task.creator` 属于 `CONFIG.user` 时用多选后端，否则用单选后端。
+/// Prompts for one or more backends according to the creator's access.
 fn need_slave(
     state: &AppState,
     config: &koipy_core::config::KoiConfig,
@@ -312,13 +274,7 @@ fn need_slave(
     }
 }
 
-/// `/re` —— 快速重测（原版 `repeat.py::repeat_task`）。
-///
-/// 从 `SLAVE_REQ_CACHE[creator]` 取出**上一次**的任务请求，`clone_new_task()`
-/// （换新任务 ID）后按指令选项覆盖 runtime，再重新解析订阅地址，最后原样提交
-/// （[`Action::SubmitPreparedTask`]）。
-///
-/// 缓存里没有记录时回 `error_7`（原版同）。
+/// Restarts a task from the sender's cached request.
 pub fn repeat_task(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let actor = ctx.sender_id.unwrap_or(-1);
     let Some(cached) = crate::cache::load_slave_request(actor) else {
@@ -336,7 +292,6 @@ pub fn repeat_task(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
             .to_string()
     };
 
-    // 原版 `slavereq.clone()`：独立执行副本，换新任务 ID。
     let mut request = cached.clone_new_task();
 
     // include/exclude 的三个来源：位置参数 > 命令选项；被回复消息只在前面为空时补位。
@@ -466,8 +421,7 @@ mod tests {
         }
     }
 
-    /// 邀请是特例：只有 **后端 + 排序** 两步，齐了就直接出深链键盘，
-    /// **不进脚本页**（原版 `process_invite` 的 slave → sort → `Invite().invite`）。
+    /// Checks that invitations skip test item selection.
     #[test]
     fn invite_skips_script_stage_and_starts_invite() {
         let st = state_with_slaves(0);
@@ -595,7 +549,7 @@ mod tests {
         }
     }
 
-    /// 选项解析复用 core 的 oracle 差分实现；这里做冒烟确认字段可达。
+    /// Checks that parsed command options reach the task request.
     #[test]
     fn options_flow_through_core_parser() {
         let opt = koipy_core::cleaner::parse_command_option("/test?output=json&include=US&thread=8&sort=as");
@@ -640,7 +594,7 @@ mod tests {
         );
     }
 
-    /// 未登记执行器时回「未接入」。
+    /// Checks the fallback response when no executor is installed.
     #[test]
     fn task_stub_returns_not_integrated_without_executor() {
         let st = AppState::new(KoiConfig::default(), builtin_language());
@@ -737,7 +691,6 @@ mod tests {
     #[test]
     fn task_stub_shows_sort_selector() {
         let st = state_with_slaves(2);
-        // 选项挂在命令令牌上（对应原版 `parse_command_option(tgargs[0])`）。
         let actions = task_stub(&ctx_at("/test?slave=local https://a.b/sub", 12, 1), &st);
         let (text, _) = first_keyboard(&actions);
         assert_eq!(text, st.language().get("sort_select").unwrap());
@@ -769,8 +722,7 @@ mod tests {
         );
     }
 
-    /// `/topo` 有内置预设（GEOIP 测项 + 订阅原序）→ 指定后端后**直接提交**，
-    /// 不弹测试项（脚本）选择器。原版 `BUILTIN_TASK_PROFILES["topo"]` 即如此。
+    /// Verifies that topology tasks use preset items.
     #[test]
     fn topo_submits_without_item_selector() {
         let st = state_with_slaves(5);
@@ -792,8 +744,7 @@ mod tests {
         assert!(entry.selected.is_empty(), "/test 不应有预设测项");
     }
 
-    /// 规则的 `script` 能覆盖预设 → 指定规则时**不弹测试项选择器**（原版
-    /// `_resolve_items_and_slaves` 里 `if rule.script: selected_items = rule.script`）。
+    /// Checks that a rule's script takes precedence over interactive selection.
     #[test]
     fn rule_script_overrides_item_selector() {
         let config = KoiConfig::from_yaml_str(

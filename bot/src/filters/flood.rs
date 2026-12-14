@@ -1,23 +1,11 @@
-//! 私聊限流，对应 Python `bot/myfilters/filters.py::flood_filter`。
-//!
-//! 原版语义（`LAST_MSG_TIME` 全局字典，按 chat_id 记录上次消息时间）：
-//! - `limit <= 0`：不限流，也**不记录**时间；
-//! - 非 PRIVATE 会话（且未开 `include_guest`）：不限流，也不记录；
-//! - 会话首条消息：只记录，不拦截；
-//! - 之后每条：`delta = now - last`，**先更新 last 再判断**；
-//!   `0 < delta < limit` 视为刷屏（True = 拦截）。
-//!
-//! 原版有两个实现细节被如实复刻：
-//! 1. 字典永不清除（每个私聊留一个时间戳，轻微内存泄漏，原版如此）；
-//! 2. 用墙钟，时钟回拨时 delta 为负 → 放行；Rust 用单调时钟天然 delta >= 0，
-//!    行为等价（回拨不可能发生）。
+//! Limits the rate of incoming private messages.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
 use crate::command::ChatKind;
 
-/// flood 是否对该会话生效（原版在过滤器内部判 `chat.type != PRIVATE`）。
+/// Determines whether the message is subject to rate limiting.
 pub fn flood_applies(chat_kind: ChatKind, include_guest: bool, is_guest: bool) -> bool {
     chat_kind == ChatKind::Private || (include_guest && is_guest)
 }
@@ -32,7 +20,7 @@ impl FloodLimiter {
         Self::default()
     }
 
-    /// 返回 `true` 表示应拦截（原版过滤器返回 True → stop_propagation）。
+    /// Checks the sender's current message rate.
     pub fn check(&mut self, chat_id: i64, limit_secs: f64) -> bool {
         self.check_at(chat_id, limit_secs, Instant::now())
     }
@@ -82,7 +70,6 @@ mod tests {
         let mut limiter = FloodLimiter::new();
         assert!(!limiter.check_at(1, 0.8, at(0)));
         assert!(limiter.check_at(1, 0.8, at(0) + Duration::from_millis(300)));
-        // 拦截的消息同样会刷新时间戳（原版先更新再判断）
         assert!(limiter.check_at(1, 0.8, at(0) + Duration::from_millis(500)));
         // 超过间隔后放行
         assert!(!limiter.check_at(1, 0.8, at(0) + Duration::from_secs(2)));

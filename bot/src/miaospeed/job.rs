@@ -1,7 +1,4 @@
-//! 任务执行 job（GAP-011 完整链路）。
-//!
-//! 由 telegram 层在发出回执后调用（**只有它能编辑 bot 自己那条消息**）：
-//! 拉订阅 → Clash 清洗 → miaospeed 执行 → 出图 → 发送（失败退化为文本）。
+//! Prepares queued tasks and delivers their results.
 
 use std::sync::Arc;
 
@@ -13,10 +10,7 @@ use crate::queue::ws_message::{ImageData, ImageSendPriority};
 use crate::state::AppState;
 use crate::telegram::ops::TelegramOps;
 
-/// 执行一次任务并把进度/结果回传到 `bot_msg_id`。
-///
-/// `plan` 由调用方（telegram 层）在**发回执之前**构造好：原版
-/// `submit.py::submit_chat` 也是先有 `slavereq` 才能拼出带键盘的提交文案。
+/// Runs a queued task through preparation, execution, and delivery.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_task_job(
     client: grammers_client::Client,
@@ -35,8 +29,6 @@ pub async fn run_task_job(
     let _active = crate::ops::ActiveWork::Chat.track();
     let mut plan = plan;
 
-    // 任务会话登记（对应原版 `submit.py::_create_chat_context` + `track`）：
-    // 回执消息坐标 → task_id，供「停止测速」回调反查连接键。守卫析构即注销。
     plan.request.task.botMsgID = Some(bot_msg_id as i64);
     plan.request.task.botMsgChatID = Some(chat_id);
     let _session_guard = crate::cache::register_task_session(&plan.request.task.taskID, chat_id, bot_msg_id as i64);
@@ -44,7 +36,6 @@ pub async fn run_task_job(
     let config = state.config();
     let lang = state.language();
 
-    // 1) 订阅拉取 + Clash 清洗 + 节点过滤（对应原版 `submit.prepare`）。
     let mut cleaner = match load_task_cleaner(&config, &lang, &plan.request).await {
         Ok(cleaner) => cleaner,
         Err(err) => {
@@ -52,13 +43,12 @@ pub async fn run_task_job(
             return;
         }
     };
-    // include/exclude 过滤 + 节点数上限 + DNS + 任务名兜底（GAP-012）。
+    // Apply node filters and limits before resolving DNS and the task name.
     let submission = crate::miaospeed::submit::TaskSubmissionService::new(&config, &lang);
     if let Some(err) = submission.prepare_for_execution(&mut plan.request, &mut cleaner, false) {
         edit(&mut ops, chat_id, bot_msg_id, &err).await;
         return;
     }
-    // CB-01：`callbacks.onMessage` / `onPreSend` 两个 HTTP 钩子（未配置时 `hooks` 为 None）。
     let hooks = crate::callbacks::HookRunner::new(&config, &lang);
     if let Some(hooks) = &hooks {
         if !hooks
@@ -75,9 +65,7 @@ pub async fn run_task_job(
         }
     }
 
-    // 2) 执行（MS-03 单后端 / MS-04 多后端）。
     let invoker = plan.request.task.creator.map(|id| id.to_string()).unwrap_or_default();
-    // 对应 `submit.py:184`：准备就绪后按 creator 缓存，供 `/re` 复用。
     if let Some(creator) = plan.request.task.creator {
         crate::cache::store_slave_request(creator, &plan.request);
     }
@@ -91,7 +79,6 @@ pub async fn run_task_job(
             return;
         }
     };
-    // CB-01：`callbacks.onResult`（JSON 响应会合并进 `result.data`）。
     if let Some(hooks) = &hooks {
         hooks
             .on_result(&mut ops, &state, &ctx, &plan.request, &mut result, chat_id, bot_msg_id)
@@ -101,8 +88,7 @@ pub async fn run_task_job(
     // 3) 按 `?output=` 的实际形态发布；渲染不可用时退化为文本。
     let outcome = publish_result(&mut ops, &state, &plan.request, &result, chat_id, bot_msg_id).await;
     if outcome.should_delete_task_messages() {
-        // 原版 `send_photo_queued`：产物入队后**立即删除回执**，
-        // 群组里连用户那条指令消息一起删（私聊保留）。
+        // Remove the receipt as soon as delivery is queued.
         crate::telegram::delete_task_messages(&mut ops, chat_id, bot_msg_id, plan.request.task.messageID).await;
     } else {
         crate::query::clear_realtime_state(chat_id, i64::from(bot_msg_id));
@@ -122,10 +108,7 @@ impl PublishOutcome {
     }
 }
 
-/// 按 `?output=` 的实际形态发布结果（原版 `ResultPublisher.publish` 的分派）。
-///
-/// `image`（默认）→ 结果图；`video` → mp4；`json` → JSON 文档。渲染失败一律退化为文本。
-/// 图片/视频/JSON 都经图片队列发送（`force_document` 区分照片与文档）。
+/// Renders and sends a completed task in the selected format.
 pub(crate) async fn publish_result(
     ops: &mut TelegramOps,
     state: &Arc<AppState>,
@@ -190,14 +173,8 @@ pub(crate) async fn publish_result(
 
     match rendered {
         Ok((bytes, name, force_document, caption)) => {
-            // 对应原版 `if CONFIG.image.save: print(f"Image output: {path}")`：
-            // 开关打开时把渲染结果额外落一份到 `<data_dir>/results/`。
             maybe_save_output(state, &name, &bytes);
-            // 原版 `check.py:318` 的 `reply_to_msg_id=msg.id`：图片回复的是**用户那条指令消息**。
-            //
-            // 不能拿回执（`bot_msg_id`）当回复目标：入队后 `delete_task_messages`
-            // 会立刻删掉回执，而图片队列是 cron 异步消费的，等真正发送时目标已不存在，
-            // Telegram 会回 `MESSAGE_ID_INVALID`。
+            // Reply to the command because the receipt is deleted before queued delivery.
             let reply_to = request.task.messageID.map(|id| id as i32).unwrap_or(bot_msg_id);
             let message_thread_id = request
                 .task
@@ -267,10 +244,7 @@ pub(crate) async fn submit_fallback(ops: &mut TelegramOps, state: &AppState, cha
     }
 }
 
-/// 对应原版 `if CONFIG.image.save: print(f"Image output: {path}") else: unlink()`。
-///
-/// 原版先把渲染结果落成临时文件、发送完再按开关决定保留还是删除；
-/// Rust 侧渲染结果本来就在内存里，所以这里只在开关打开时**额外**写一份到 `results/`。
+/// Saves a local copy when output storage is enabled.
 fn maybe_save_output(state: &AppState, name: &str, bytes: &[u8]) {
     if !state.config().image.save {
         return;
@@ -317,12 +291,7 @@ pub async fn load_cleaner(
     }
 
     let raw: String = if url.starts_with("http://") || url.starts_with("https://") {
-        // 对应原版 `submit.py::_resolve_clash_cleaner` + `check.py::is_reload`：
-        // `bot.cacheTime` 秒内重复使用同一订阅地址时不再拉取（省流量、也避免触发限流）。
-        //
-        // ⚠️ 语义坑：`cacheTime: 0` **不是**「无限缓存」，而是「每次都重新拉」
-        // （原版 `if cache_time == 0: pass` → `need_reload = True`）。
-        // 想启用缓存请设为正数，官方示例是 60。
+        // Reuse the subscription only while its positive cache lifetime is valid.
         let now = super::task_types::now_secs();
         match crate::cache::cached_sub_raw(url, config.bot.cacheTime, now) {
             Some(cached) => {
@@ -366,10 +335,7 @@ pub async fn load_task_cleaner(
         })
 }
 
-/// 订阅原文 → 清洗器（[`load_cleaner`] 的后半段）。
-///
-/// guest 的 `tg://` 回复文档订阅拿到内存文本后也走这里（对应原版
-/// `load_sub` 返回订阅正文、`prepare` 统一清洗的分工）。
+/// Parses raw subscription text into a node cleaner.
 pub fn cleaner_from_raw(raw: &str) -> koipy_core::cleaner::clash::ClashCleaner {
     use koipy_core::cleaner::clash::ClashCleaner;
 
@@ -547,7 +513,7 @@ mod tests {
         assert_eq!(cleaner.get_proxies().len(), 1);
     }
 
-    /// 回归：结果文件名保留原版格式，并对规则名里的非法字符做清洗。
+    /// Checks the naming convention for result attachments.
     #[test]
     fn result_media_filename_matches_original() {
         let mut request = crate::miaospeed::task_types::TaskRequest::default();

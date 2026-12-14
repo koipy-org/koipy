@@ -1,7 +1,4 @@
-//! DRAW-03 的渲染支撑：`NetworkMetricsDraw`，对应 `utils/export.py::NetworkMetricsDraw`。
-//!
-//! 原版是 `KoiDraw` 的薄适配层：把 `NetworkMetrics` 列表按语言包字段名摊成表格，
-//! 主键取「第一个未被弹出的字段」（即 `name`），交给 `KoiDraw` 渲染。
+//! Renders backend health and latency measurements as a table.
 
 use crate::export::config::{DrawConfig, ExportLang};
 use crate::export::data::{CellValue, InfoTable};
@@ -10,7 +7,7 @@ use crate::export::koi_draw::{KoiDraw, KoiVariant};
 use crate::localization::pack::LanguagePack;
 use crate::types::ipcheck::{NetworkMetricResult, NetworkMetrics};
 
-/// `NetworkMetrics` 的字段顺序（与 Python dataclass 一致）。
+/// Metric fields available for display.
 const METRIC_FIELDS: &[&str] = &[
     "id",
     "name",
@@ -29,16 +26,15 @@ const METRIC_FIELDS: &[&str] = &[
     "percentile_95_rtt",
 ];
 
-/// 原版 `NetworkMetricsDraw.__init__` 里被弹出的两列。
+/// Fields omitted from the report.
 const DROPPED_FIELDS: &[&str] = &["id", "percentile_95_rtt"];
 
-/// 数值列加 `ms` 后缀的字段判定（原版 `add_suffix`）。
+/// Checks whether a measurement needs a millisecond suffix.
 fn wants_ms_suffix(field: &str) -> bool {
     field.contains("rtt") || field == "jitter" || field == "url_test"
 }
 
-/// 语言包标签：资源文件里是 `NetworkMetrics-<field>`，加载后键用下划线
-/// （`NetworkMetrics_avg_rtt`）；缺失时退回字段名（原版 `getattr` 回退）。
+/// Resolves the display label for a metric.
 fn field_label(pack: &LanguagePack, field: &str) -> String {
     let key = format!("NetworkMetrics_{field}");
     pack.get(&key).map_or_else(|| field.to_string(), str::to_string)
@@ -53,7 +49,6 @@ fn field_value(metric: &NetworkMetrics, field: &str) -> Option<String> {
         "timestamp" => metric.timestamp.clone(),
         "version" => metric.version.clone(),
         "min_rtt" | "avg_rtt" | "max_rtt" | "packet_loss" | "jitter" | "std_dev_rtt" => {
-            // 反向端量不到的字段整体标「不支持」（原版把这些字段改写成文案）。
             if let Some(mark) = unsupported() {
                 return Some(mark);
             }
@@ -74,7 +69,6 @@ fn field_value(metric: &NetworkMetrics, field: &str) -> Option<String> {
         _ => return None,
     };
     if wants_ms_suffix(field) {
-        // 原版 `int(x)`：Rust 侧同样截断取整。
         let trimmed = text.parse::<f64>().map_or(text.clone(), |v| format!("{}", v as i64));
         Some(format!("{trimmed}ms"))
     } else {
@@ -82,7 +76,7 @@ fn field_value(metric: &NetworkMetrics, field: &str) -> Option<String> {
     }
 }
 
-/// 表格列（`(字段, 标签)`），顺序与 Python 一致。
+/// Selects columns for the metrics report.
 #[must_use]
 pub fn metric_columns(pack: &LanguagePack) -> Vec<(String, String)> {
     METRIC_FIELDS
@@ -111,14 +105,14 @@ pub fn metric_table(result: &NetworkMetricResult, pack: &LanguagePack) -> (Strin
     (primary_key, table)
 }
 
-/// 对应 `NetworkMetricsDraw`。
+/// Renderer for backend health reports.
 #[derive(Debug)]
 pub struct NetworkMetricsDraw {
     koidraw: KoiDraw,
 }
 
 impl NetworkMetricsDraw {
-    /// 原版 `__init__`：排序固定为「默认」，并把表格交给 `KoiDraw`。
+    /// Initializes a renderer for network measurements.
     pub fn new(
         result: &NetworkMetricResult,
         mut cfg: DrawConfig,
@@ -135,7 +129,7 @@ impl NetworkMetricsDraw {
         Ok(Self { koidraw })
     }
 
-    /// 原版 `draw`：产出 PNG 字节。
+    /// Draws the network metrics table.
     pub fn draw(&mut self) -> crate::Result<Vec<u8>> {
         self.koidraw.render()?.to_png()
     }

@@ -1,6 +1,4 @@
-//! `/rule` `/new` `/remove` —— 订阅规则管理。对应 Python `rule.py` 的消息指令部分。
-//!
-//! callback（翻页 / 编辑 / 删除按钮）与输入监听属 TG-04，本轮只移植消息指令。
+//! Manages task rules and their ownership.
 
 use koipy_core::config::Rule;
 
@@ -8,12 +6,12 @@ use super::{getargs, lang_text, parse_url_simple};
 use crate::command::{Action, ChatKind, MessageContext};
 use crate::state::AppState;
 
-/// 原版 `ADMIN_CODE`：管理员查看规则时使用的「公共所有者」。
+/// Special owner code for administrator rules.
 const ADMIN_CODE: i64 = 0;
-/// 原版 `BUILDIN_RULES`：不允许被自定义规则占用的内置名。
+/// Reserved names for built-in rules.
 const BUILDIN_RULES: &[&str] = &["analyze", "full", "test", "speed", "ping", "re"];
 
-/// `/rule` 与别名 `/new` —— 查看 / 新建 / 覆盖规则（原版 `new_show_sub`）。
+/// Creates a task rule from the supplied options.
 pub fn rule_new(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let args = getargs(&ctx.text, ' ');
     let sender_id = ctx.sender_id.unwrap_or(-1);
@@ -26,7 +24,6 @@ pub fn rule_new(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         }
         let names = crate::query::visible_rule_names(&state.config().rules, owner);
         let board = if names.is_empty() {
-            // 原版列表为空时会 `None.append` 崩溃，这里退化为只有「新建规则」。
             vec![vec![crate::query::InlineButton::localized(
                 &lang_text(state, "rule16"),
                 crate::query::Api::RULE_NEW,
@@ -43,7 +40,6 @@ pub fn rule_new(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
             // 不是 URL：当作规则名展示。
             let ruleinfo = print_rule(state, maybe_url, owner, ctx.chat_kind);
             if ruleinfo.is_empty() {
-                // 原版提示 10 秒后自动删除（TG-05）。
                 return vec![Action::plain(lang_text(state, "rule8"))];
             }
             vec![Action::plain(ruleinfo)]
@@ -65,7 +61,7 @@ pub fn rule_new(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
                 .position(|r| r.name.as_deref() == Some(rulename.as_str()))
             {
                 Some(index) => {
-                    // 覆盖只允许规则本人（原版比较的是发起者 ID，不是 owner 视角）。
+                    // Only the rule creator may overwrite an existing rule.
                     if config.rules[index].owner == Some(sender_id) {
                         config.rules[index].url = Some(url);
                         text = format!("{}{}", lang_text(state, "rule5"), rulename);
@@ -94,7 +90,7 @@ pub fn rule_new(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     }
 }
 
-/// `/remove <规则名...>` —— 删除规则（原版 `del_sub`）。
+/// Removes a task rule after checking ownership.
 pub fn rule_remove(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let args = getargs(&ctx.text, ' ');
     if args.len() < 2 {
@@ -126,7 +122,6 @@ pub fn rule_remove(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     }
     let saved = state.commit_config(config).is_ok();
 
-    // 原版文本：`` `ok1` `ok2` ``（反引号包名单，` ` 分隔）
     let text1 = if saved {
         format!("{}{}", lang_text(state, "rule10"), backtick_list(&ok_list))
     } else {
@@ -134,11 +129,10 @@ pub fn rule_remove(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     };
     let fail_source = if saved { fail_list.as_slice() } else { await_remove };
     let text2 = format!("{}{}", lang_text(state, "rule11"), backtick_list(fail_source));
-    // 原版提示 20 秒后自动删除（TG-05）。
     vec![Action::plain(format!("{text1}\n\n{text2}"))]
 }
 
-/// `rule.py::print_rule`：规则详情；群聊里隐藏 URL（换成 `rule13`）。
+/// Lists the configured task rules.
 pub(crate) fn print_rule(state: &AppState, rulename: &str, owner: i64, chat_kind: ChatKind) -> String {
     let config = state.config();
     let Some(rule) = config.rules.iter().find(|r| r.name.as_deref() == Some(rulename)) else {
@@ -156,7 +150,7 @@ pub(crate) fn print_rule(state: &AppState, rulename: &str, owner: i64, chat_kind
     text
 }
 
-/// `Rule.__str__` 的等价实现。
+/// Formats one task rule for display.
 fn format_rule(rule: &Rule) -> String {
     format!(
         "Rule.name: `{}`\nRule.url: `{}`\nRule.script: `{:?}`\nRule.slaveid: `{:?}`\nRule.runtime: `{:?}`\nRule.owner: `{:?}`",
@@ -169,7 +163,7 @@ fn format_rule(rule: &Rule) -> String {
     )
 }
 
-/// 管理员视角的 owner（原版 `owner = ID if ID not in admin else ADMIN_CODE`）。
+/// Resolves the owner of a task rule.
 pub(crate) fn owner_of(state: &AppState, sender_id: i64) -> i64 {
     if is_admin(state, sender_id) {
         ADMIN_CODE

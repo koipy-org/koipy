@@ -9,34 +9,27 @@ use koipy_core::localization::LanguagePack;
 use crate::cron::CronHub;
 use crate::query::SelectionCache;
 
-/// 进程级共享状态。
-///
-/// 设计取舍：配置以「不可变快照」形式共享（`Arc<KoiConfig>`），
-/// 命令处理期间拿到的是一个不会中途变化的副本 —— 避免原版那种
-/// 「handler 读配置时另一处正在原地改写」的竞态。
+/// Shares runtime configuration and bot services across handlers.
 pub struct AppState {
     config: RwLock<Arc<KoiConfig>>,
     language: RwLock<Arc<LanguagePack>>,
     reload_hooks: ReloadHooks,
-    /// 配置文件路径（对应原版 `CONFIG_PATH`），`/set` `/grant` `/rule` 等落盘指令依赖它。
+    /// Path used to save and reload configuration.
     config_path: RwLock<Option<PathBuf>>,
-    /// 数据目录（`logs/`、`results/` 的查找起点，对应原版 `HOME_DIR`）。
+    /// Base directory for runtime data.
     data_dir: RwLock<Option<PathBuf>>,
-    /// 资源目录（语言包查找起点，对应原版 `RES_DIR`）。
+    /// Directory containing bundled resources.
     resources_dir: RwLock<Option<PathBuf>>,
-    /// bot 自己的用户名（对应原版 `app.me.username`）。邀请深链
-    /// `https://t.me/<username>?start=...` 需要它；登录成功后由 telegram 层写入。
+    /// Bot username used when matching command mentions.
     bot_username: RwLock<String>,
     bot_usernames: RwLock<Arc<[String]>>,
     /// bot 自己的 user id（判断「群组里回复 bot 的消息」）。
     bot_id: RwLock<Option<i64>>,
-    /// cron 队列与计数器（TG-05 消息生命周期）。
+    /// Shared queues for scheduled message operations.
     cron_hub: Arc<CronHub>,
-    /// 任务执行器（MS-03/04 接入后的 `/test` 系指令委托目标）。
+    /// Executor for submitted test tasks.
     task_executor: RwLock<Option<Arc<dyn crate::command::impls::task::TaskExecutor>>>,
-    /// 「等待用户下一条消息」的通道（对应原版 `bot/utils/utils.py::receiver`）。
-    ///
-    /// 配置浏览的「修改配置」页（`curd.set_cfg_page`）用它拿到用户输入的新值。
+    /// Pending text input requests from interactive handlers.
     pending_input: Mutex<HashMap<i64, tokio::sync::oneshot::Sender<String>>>,
     started_at: Instant,
     started_wall: std::time::SystemTime,
@@ -71,7 +64,7 @@ impl AppState {
         }
     }
 
-    /// 登记一个「等待下一条消息」的通道（对应原版 `receiver[chat_id] = asyncio.Queue()`）。
+    /// Registers a handler waiting for user input.
     pub fn register_pending_input(&self, chat_id: i64) -> tokio::sync::oneshot::Receiver<String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.pending_input
@@ -81,7 +74,7 @@ impl AppState {
         rx
     }
 
-    /// 注销等待通道（对应原版 `del receiver[chat_id]`）。
+    /// Removes a pending input request.
     pub fn clear_pending_input(&self, chat_id: i64) {
         self.pending_input
             .lock()
@@ -89,9 +82,7 @@ impl AppState {
             .remove(&chat_id);
     }
 
-    /// 把一条消息投递给等待中的接收者（对应原版 `q.put(value)`）。
-    ///
-    /// 返回 `true` 表示该消息被「等待输入」消费，调用方不应再按指令处理。
+    /// Forwards an incoming message to a waiting handler.
     pub fn deliver_pending_input(&self, chat_id: i64, text: String) -> bool {
         let sender = self
             .pending_input
@@ -104,7 +95,7 @@ impl AppState {
         }
     }
 
-    /// 记录资源目录（对应原版 `RES_DIR`）。启动时由入口调用。
+    /// Sets the directory used to locate bundled resources.
     pub fn set_resources_dir(&self, dir: PathBuf) {
         *self
             .resources_dir
@@ -156,7 +147,7 @@ impl AppState {
         Arc::clone(&self.cron_hub)
     }
 
-    /// 登记任务执行器（MS-03/04 启动时调用一次）。
+    /// Installs the executor for task submissions.
     pub fn set_task_executor(&self, executor: Arc<dyn crate::command::impls::task::TaskExecutor>) {
         *self
             .task_executor
@@ -171,10 +162,7 @@ impl AppState {
             .clone()
     }
 
-    /// 按钮选择状态（原版 `ACCEPT_CACHE[msg_key]`）。
-    ///
-    /// 与原版一致：这是**进程级全局**缓存（[`crate::cache::PROCESS_CACHES::accept`]），
-    /// 不随 `AppState` 实例隔离 —— 同一 `chat:msg` 键在不同实例间共享。
+    /// Accesses cached keyboard selections.
     pub fn selection_cache(&self, key: &str) -> Option<SelectionCache> {
         let caches = crate::cache::PROCESS_CACHES
             .accept
@@ -199,7 +187,7 @@ impl AppState {
         caches.remove(&key.to_string());
     }
 
-    /// 记录配置文件路径（对应原版 `CONFIG_PATH`）。启动时由入口调用。
+    /// Sets the configuration file path.
     pub fn set_config_path(&self, path: PathBuf) {
         *self
             .config_path
@@ -214,7 +202,7 @@ impl AppState {
             .clone()
     }
 
-    /// 记录数据目录（对应原版 `HOME_DIR`）。启动时由入口调用。
+    /// Sets the runtime data directory.
     pub fn set_data_dir(&self, dir: PathBuf) {
         *self.data_dir.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(dir);
     }
@@ -226,11 +214,7 @@ impl AppState {
             .clone()
     }
 
-    /// 把「已修改的配置」落盘并重载，对应原版 `CONFIG.apply_patch(...)` 之后
-    /// 的 `CONFIG.reload(CONFIG_PATH)`（issave=True：先保存、再从文件读回、再通知钩子）。
-    ///
-    /// 没有 `config_path`（例如测试或环境变量启动）时退化为纯内存替换。
-    /// 落盘或读回失败时返回 `Err`，当前内存配置保持不变（对齐原版 reload 失败返回 False）。
+    /// Saves and reloads configuration when a file is available and notifies listeners.
     pub fn commit_config(&self, next: KoiConfig) -> koipy_core::Result<()> {
         match self.config_path() {
             Some(path) => {
@@ -258,9 +242,7 @@ impl AppState {
             .clone()
     }
 
-    /// 注册一个「配置已重载」钩子，对应原版 `ConfigManager.add_reload_hook`。
-    ///
-    /// 长生命周期资源（监听器、连接池……）用它在配置被替换后跟上新配置。
+    /// Registers a configuration reload listener.
     pub fn on_reload(&self, hook: ReloadHook) {
         self.reload_hooks.add(hook);
     }
@@ -269,9 +251,7 @@ impl AppState {
         self.reload_hooks.len()
     }
 
-    /// 整体替换配置快照，对应原版 `reload` 的可观测效果。
-    ///
-    /// 替换完成后依次运行重载钩子；钩子失败只记日志，不影响调用方。
+    /// Replaces the active configuration snapshot.
     pub fn replace_config(&self, config: KoiConfig) {
         {
             let mut guard = self.config.write().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -300,9 +280,7 @@ impl AppState {
     }
 }
 
-/// 加载语言包：以内置的 zh-CN 为基底，再把配置选中的语言覆盖上去。
-///
-/// 对应原版 `SystemCFG.load_tr_config` + `refresh_lang` 的「逐字段覆盖」语义。
+/// Loads the requested language pack.
 pub fn load_language(config: &KoiConfig, base_dir: &Path) -> LanguagePack {
     let mut pack = builtin_language();
 

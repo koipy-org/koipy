@@ -1,14 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! DRAW-04 差分测试：emoji 源定位 / 源选择 / 彩虹帧色 / logo 缓存名 /
-//! ssh SVG 多边形解析，逐值比对 Python oracle 基线。
-//!
-//! 重新生成基线：
-//! ```bash
-//! cd $KOIPY_PY
-//! ./.venv/Scripts/python.exe $KOIPY_RUST\tests\oracle\emoji_logo_oracle.py \
-//!     > $KOIPY_RUST\tests\fixtures\emoji_logo_baseline.json
-//! ```
+//! Checks emoji lookup, text segmentation, and protocol logos.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,7 +21,7 @@ fn baseline() -> Value {
     serde_json::from_str(BASELINE).unwrap()
 }
 
-/// 与 oracle 的 rel_or_none 对齐：相对 resources 的 posix 路径，None 表示空。
+/// Returns a relative asset path when available.
 fn rel_or_none(resources: &Path, path: Option<PathBuf>) -> Option<String> {
     let path = path?;
     Some(
@@ -74,7 +66,7 @@ const CORPUS: [&str; 30] = [
     "🅰",
 ];
 
-/// 分词语料（对应 `RainbowDraw.split_nodes`）。
+/// Sample strings for testing emoji segmentation.
 const TOKENIZE_CORPUS: [&str; 7] = [
     "版本=2.0 🧬测试",
     "4⃣ 4️⃣ 6⃣",
@@ -131,7 +123,6 @@ fn tokenize_matches_python() {
 
 #[test]
 fn openmoji_path_computation_matches_python() {
-    // Python 版不检查文件存在性，语料里 openmoji 目录实际不存在也照样给路径
     let base = baseline();
     let table = base["openmoji_paths"].as_object().unwrap();
     let src = OpenmojiLocalSource::new(resources_dir());
@@ -144,7 +135,7 @@ fn openmoji_path_computation_matches_python() {
 
 #[test]
 fn source_selection_matches_python() {
-    // __all__ 里的源名（RainbowDraw 刻意排除）+ 非法名
+    // Exercise supported emoji providers and an invalid provider name.
     let names = [
         "ApplePediaSource",
         "GooglePediaSource",
@@ -167,7 +158,7 @@ fn source_selection_matches_python() {
     for name in names {
         let expected = table[name].as_str().unwrap();
         let src = EmojiSource::from_config_name(name, resources_dir());
-        // 网络源（*PediaSource）为已批准差异：离线渲染回退 Twemoji
+        // Offline rendering uses Twemoji for remote providers.
         let actual = src.kind_name();
         if expected.ends_with("PediaSource") {
             assert_eq!(actual, "TwemojiLocalSource", "Pedia 源应回退 Twemoji: {name}");

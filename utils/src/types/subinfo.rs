@@ -1,11 +1,8 @@
-//! 订阅流量信息，对应 Python `utils/types/subinfo.py` 的 `SubInfo`。
-//!
-//! 未移植：`pretty_str` / `get_fields_with_lang`（依赖 `Translation` 语言包，
-//! 属于展示层，待本地化与命令输出接线时补）。
+//! Calculates subscription traffic usage and expiration details.
 
 use serde::{Deserialize, Serialize};
 
-/// 对应 `SubInfo`。
+/// Traffic counters and expiration settings for a subscription.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SubInfo {
@@ -20,8 +17,7 @@ pub struct SubInfo {
 }
 
 impl SubInfo {
-    /// 对应 `SubInfo.from_obj`：先逐字段填充（DictCFG 语义：只有出现的键才覆盖，
-    /// 未知键忽略），再做 used / remain 推导。
+    /// Parses subscription details from an object.
     pub fn from_obj(obj: &serde_json::Value) -> Self {
         let mut info = Self::default();
         if let Some(map) = obj.as_object() {
@@ -66,7 +62,7 @@ impl SubInfo {
         info
     }
 
-    /// 对应 `expired`；`now` 为当前 Unix 时间戳（秒）。
+    /// Checks whether the subscription has expired at the given time.
     pub fn expired_at(&self, now: f64) -> bool {
         if self.expire <= 0.0 {
             return false;
@@ -78,7 +74,7 @@ impl SubInfo {
         self.expired_at(unix_now())
     }
 
-    /// 对应 `diff`；返回 `(days, hours, minutes)`，均为「差的绝对值」。
+    /// Calculates the time remaining before expiration.
     pub fn diff_at(&self, now: f64) -> (f64, f64, f64) {
         let delta = self.expire - now;
         let abs_delta = delta.abs();
@@ -90,7 +86,7 @@ impl SubInfo {
         (days, hours, minutes)
     }
 
-    /// 对应 `day_diff`：`None` 表示原版的 `"∞"`（expire <= 0）。
+    /// Returns the day difference or `None` for subscriptions without expiry.
     pub fn day_diff(&self) -> Option<i64> {
         if self.expire <= 0.0 {
             return None;
@@ -98,7 +94,7 @@ impl SubInfo {
         Some(self.diff_at(unix_now()).0 as i64)
     }
 
-    /// 对应 `hour_diff`：`None` 表示原版的 `""`。
+    /// Returns the hour difference or `None` when expiry is unset.
     pub fn hour_diff(&self) -> Option<i64> {
         if self.expire <= 0.0 {
             return None;
@@ -106,7 +102,7 @@ impl SubInfo {
         Some(self.diff_at(unix_now()).1 as i64)
     }
 
-    /// 对应 `minute_diff`：`None` 表示原版的 `""`。
+    /// Returns the minute difference or `None` when expiry is unset.
     pub fn minute_diff(&self) -> Option<i64> {
         if self.expire <= 0.0 {
             return None;
@@ -126,7 +122,7 @@ impl SubInfo {
         py_round(Self::get_uint(self.total).1)
     }
 
-    /// 对应 `format_used`，保留 1 位小数。
+    /// Formats the amount of traffic used.
     pub fn format_used(&self) -> f64 {
         py_round1(Self::get_uint(self.used).1)
     }
@@ -135,8 +131,7 @@ impl SubInfo {
         py_round(Self::get_uint(self.total - self.used).1)
     }
 
-    /// 对应 `SubInfo.get_uint(value)`（默认从 "B" 起步）。
-    /// 返回 `(单位, 数值)`。
+    /// Scales a byte count and returns the unit and value.
     pub fn get_uint(value: f64) -> (String, f64) {
         const UNITS: [&str; 9] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB", "ZiB", "YiB"];
         let mut value = value;
@@ -152,7 +147,7 @@ impl SubInfo {
         (cur_unit.to_string(), value)
     }
 
-    /// 对应 `expstr` 的分类；本地化时间串由调用方用 `expire` 自行格式化。
+    /// Determines the subscription's expiry status.
     pub fn expire_state(&self) -> ExpireState {
         if self.expire <= 0.0 {
             ExpireState::Permanent
@@ -163,7 +158,7 @@ impl SubInfo {
         }
     }
 
-    /// 对应 `expstr()`：`长期有效` / `已过期` / 本地时间 `%Y-%m-%d %H:%M:%S`。
+    /// Formats the subscription expiry for display.
     pub fn expstr(&self) -> String {
         if self.expire <= 0.0 {
             return "长期有效".to_string();
@@ -179,9 +174,7 @@ impl SubInfo {
             .unwrap_or_default()
     }
 
-    /// 对应 `pretty_str(lang)`：把流量信息渲染成多行文案。
-    ///
-    /// 字段标签取自语言包 `SubInfo_<field>`（加载后是下划线形态）。
+    /// Formats a readable summary of usage and expiry.
     pub fn pretty_str(&self, lang: &crate::localization::LanguagePack) -> String {
         let t = |key: &str, fallback: &str| lang.get_or(key, fallback).to_string();
         let mut s = String::new();
@@ -266,7 +259,7 @@ pub enum ExpireState {
     Permanent,
     /// 「已过期」
     Expired,
-    /// 未过期，附带到期时间的 Unix 秒（原版用 `time.localtime` 格式化）。
+    /// Carries the Unix expiry time for an active subscription.
     Until(f64),
 }
 
@@ -293,7 +286,7 @@ fn unix_now() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Python `round(x)`：五成双（half-to-even）。
+/// Rounds ties to the nearest even integer.
 pub fn py_round(value: f64) -> f64 {
     let floored = value.floor();
     let diff = value - floored;
@@ -305,7 +298,7 @@ pub fn py_round(value: f64) -> f64 {
     }
 }
 
-/// Python `round(x, 1)` 的近似：放大 10 倍后五成双。
+/// Rounds to one decimal place using ties to even.
 pub fn py_round1(value: f64) -> f64 {
     py_round(value * 10.0) / 10.0
 }
@@ -379,7 +372,6 @@ mod tests {
 
     #[test]
     fn day_diff_series() {
-        // expire <= 0 → None（原版 "∞" / ""）
         assert_eq!(SubInfo::default().day_diff(), None);
         assert_eq!(SubInfo::default().hour_diff(), None);
         assert_eq!(SubInfo::default().minute_diff(), None);

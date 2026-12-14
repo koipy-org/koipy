@@ -1,16 +1,4 @@
-//! TG-04 选择器状态机 / 分页 / 按钮 / callback URI。
-//!
-//! 模块划分与 Python 来源的对应关系：
-//! - [`api`]      ← `bot/api.py`（Api 常量与 64 字节硬限制）
-//! - [`callback_uri`] ← `bot/utils/callback_uri.py`（koipy: URI 构建/解析/legacy 兼容）
-//! - [`keyboard`] ← `selector.py` 的 `page_frame` / `_build_content_keyboard` /
-//!   `_build_callback_data` 与 `ConfigButtonLabel`（纯函数，已做 Python 差分）
-//! - [`selector`] ← 选择器状态机（selection cache、排序目录、guest 阶段机、
-//!   多选策略、邀请选项构建）
-//! - [`router`]   ← callback 数据到处理动作的路由决策（对应原版各 callback
-//!   handler 的分发 if 链）
-//! - [`realtime`] ← `bot/impl/query/realtime.py`（实时渲染键盘切换决策）
-//! - [`stopspeed`] ← `bot/impl/query/stopspeed.py`（停止测速的连接键推导）
+//! Parses button actions and builds interactive Telegram views.
 
 pub mod api;
 pub mod callback_uri;

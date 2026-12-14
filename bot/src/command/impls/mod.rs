@@ -1,23 +1,4 @@
-//! TG-03 指令集（对应 Python `bot/impl/command/*`）。
-//!
-//! 组织方式与原版的对应关系：
-//! - [`info`]   ← `info.py` / `about.py` / `license.py` / `logs.py` / `demo.py`
-//! - [`power`]  ← `power.py` / `nightshift.py` / `leave.py` / `reload.py`
-//! - [`grant`]  ← `grant.py`
-//! - [`langcmd`]← `lang.py`
-//! - [`crud`]   ← `curd.py` 的消息指令部分（callback 部分属 TG-04）
-//! - [`rule`]   ← `rule.py` 的消息指令部分
-//! - [`sub`]    ← `subinfo.py` / `checkslaves.py`
-//! - [`task`]   ← `test.py` / `repeat.py` / `invite.py` 的框架部分
-//! - [`schemes`]← `bot/impl/schemes/*`（`miaospeed://` 深链的纯计算部分）
-//! - [`born`]   ← `born.py`（首条私聊消息成为管理员的判定逻辑）
-//!
-//! 依赖缺口（本轮做「框架 + 明确的未接入应答」）：
-//! - 订阅拉取（SUB-01）、miaospeed 后端（MS-01~04）、队列与定时器（TG-05）、
-//!   按钮/callback（TG-04）、license 校验（SEC-02）。
-//!
-//! 注意：`schemes` / `born` 都不是 `/指令`，而是按消息前缀 / 私聊首条消息触发，
-//! 因此**不注册进 [`Registry`]**；它们的纯逻辑在此暴露，接线留待 telegram 层。
+//! Registers command handlers and provides shared formatting helpers.
 
 pub mod born;
 pub mod crud;
@@ -38,28 +19,13 @@ use serde_yaml::Value;
 
 use crate::command::{Access, Registry};
 
-/// 任务类指令清单（原版 `TASK_HANDLER_BUILD_IN_LIST`），
-/// 对应 loader 里 `command(TASK_HANDLER_LIST, ...) & license_filter(...) & KoipyFilter.user()`。
-///
-/// 注意：这只是**内置**的起点清单；实际生效的是
-/// [`task_handler_list`]（按配置动态增删后的结果）。
+/// Built-in task command names.
 pub const TASK_HANDLERS: &[&str] = &["test", "analyze", "topo", "speed", "invite", "uspeed"];
 
-/// 原版 `TASK_HANDLER_ALIAS_GROUPS`（`bot/config.py`）：同组指令共享启用/禁用状态。
+/// Command aliases that share an enabled state.
 pub const TASK_HANDLER_ALIAS_GROUPS: &[&[&str]] = &[&["analyze", "topo"]];
 
-/// 对应原版 `build_task_handler_list`（`bot/utils/registry.py`）：
-/// 以内置清单为起点，按配置里的指令启用/禁用与规则动态增删。
-///
-/// 逐条对齐原版语义：
-/// - 空 `name` 跳过；
-/// - `name` 去掉一个前导 `/`；
-/// - 命中别名组且被禁用 → 整组移除；否则只移除该名字；
-/// - 启用且 `rule` 非空 → 加入。
-///
-/// 放在这里（而不是 `guest`）是因为**普通消息分发同样要用它**：
-/// 原版 `loader.py` 的 `TASK_HANDLER_LIST = build_task_handler_list()` 就是
-/// 交给任务 handler 的指令清单，guest 只额外做了 `discard("invite")`。
+/// Collects the available task command names.
 pub fn task_handler_list(config: &koipy_core::config::KoiConfig) -> BTreeSet<String> {
     let mut handlers: BTreeSet<String> = TASK_HANDLERS.iter().map(|s| (*s).to_string()).collect();
 
@@ -89,9 +55,7 @@ pub fn task_handler_list(config: &koipy_core::config::KoiConfig) -> BTreeSet<Str
     handlers
 }
 
-/// 把 TG-03 全部指令注册进注册表（权限逐条对照原版 loader）。
-///
-/// 例外：**任务类指令不在此注册** —— 它们由配置动态决定（见函数末尾注释）。
+/// Registers the bot's command handlers.
 pub fn register_all(registry: &mut Registry) {
     // Admin
     registry.register("killme", power::killme, Access::admin());
@@ -129,22 +93,14 @@ pub fn register_all(registry: &mut Registry) {
     registry.register("流量查询", sub::subinfo, Access::tourist());
     registry.register("about", info::about, Access::tourist());
 
-    // 任务类（`test`/`analyze`/`topo`/`speed`/`invite`/`uspeed`）**故意不注册**。
-    //
-    // 原版它们只由 `command(TASK_HANDLER_LIST, ...)` 注册，而清单来自配置
-    // （`build_task_handler_list()`）：配置禁用 `/topo` 会连坐 `/analyze`，
-    // 禁用 `/test` 会让 `/test` 从过滤器里彻底消失。写死注册就无法表达这一点。
-    //
-    // 现在由 `command::decide()` 按 [`task_handler_list`] 动态放行，
-    // handler 一律是 [`task::task_stub`]，权限与 license gate 与原版一致
-    // （`Access::user().licensed()`）。
+    // Task commands are resolved from configuration during dispatch.
 }
 
 // ---------------------------------------------------------------------------
 // 共享助手
 // ---------------------------------------------------------------------------
 
-/// 取一条文案，缺失时返回空串（对应原版 dataclass 字段默认值 `''`）。
+/// Looks up a localized message with a fallback.
 pub(crate) fn lang_text(state: &crate::state::AppState, key: &str) -> String {
     state.language().get(key).map(str::to_string).unwrap_or_default()
 }
@@ -158,7 +114,7 @@ pub(crate) fn lang_text_or(state: &crate::state::AppState, key: &str, fallback: 
         .unwrap_or_else(|| fallback.to_string())
 }
 
-/// `ArgCleaner.getarg`：`text.strip().split(sep)` 后丢弃空段。
+/// Splits trimmed command text and skips empty arguments.
 pub(crate) fn getargs(text: &str, sep: char) -> Vec<String> {
     text.trim()
         .split(sep)
@@ -167,10 +123,7 @@ pub(crate) fn getargs(text: &str, sep: char) -> Vec<String> {
         .collect()
 }
 
-/// 当前消息命中的指令名（不含 `/` 与 `@target`）。
-///
-/// 原版 handler 靠 `message.text.startswith("/leave")` 区分别名，
-/// 这里从消息文本还原等价信息。
+/// Extracts the command name used by the sender.
 pub(crate) fn invoked_name(ctx: &crate::command::MessageContext) -> &str {
     let rest = ctx.text.trim_start().strip_prefix('/').unwrap_or("");
     let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
@@ -181,7 +134,7 @@ pub(crate) fn invoked_name(ctx: &crate::command::MessageContext) -> &str {
     }
 }
 
-/// 把配置里的 ID/字符串值解析成 i64（对应原版把 user 列表当 int 集合用）。
+/// Converts a configuration value to a signed integer when possible.
 pub(crate) fn value_as_i64(value: &Value) -> Option<i64> {
     match value {
         Value::Number(n) => n.as_i64(),
@@ -195,7 +148,7 @@ pub(crate) fn parse_url_simple(string: &str) -> Option<String> {
     koipy_core::cleaner::parse_url(string, None)
 }
 
-/// `json.dumps(value, indent=4, ensure_ascii=False)` 的等价实现。
+/// Formats JSON with four-space indentation and readable Unicode.
 pub(crate) fn pretty_json(value: &Value) -> String {
     let json_value = match serde_json::to_value(value) {
         Ok(v) => v,
@@ -210,7 +163,7 @@ pub(crate) fn pretty_json(value: &Value) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// 把执行耗时格式化成原版的样子：`<1ms` 或 `x.xxms`。
+/// Formats elapsed time in milliseconds with a submillisecond label.
 pub(crate) fn format_time_cost(started: &Instant) -> String {
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     if ms < 1.0 {

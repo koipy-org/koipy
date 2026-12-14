@@ -1,20 +1,11 @@
-//! callback_data 的构建与解析（对应 Python `bot/utils/callback_uri.py`）。
-//!
-//! 采用 `koipy:` URI 形式：`koipy:/api/rule?name=foo` 或 `koipy:/api/script/page/2`，
-//! 同时兼容旧式拼接回调（`/api/rule?name=edit:foo`、`action:value`、裸串）。
-//!
-//! 已通过 Python oracle 差分（`tests/fixtures/callback_baseline.json`），
-//! `urlencode` / `parse_qs` / `urlparse` 的窄化语义必须与原版逐字节一致。
+//! Encodes and parses Telegram callback URIs.
 
 use std::collections::BTreeMap;
 
 /// URI scheme 前缀。
 pub const KOIPY_SCHEME: &str = "koipy";
 
-/// 解析结果：`path` 为 `/api/...` 或 `None`，`params` 为展平后的查询参数。
-///
-/// 用 `BTreeMap` 保证遍历顺序稳定（Python 侧为插入序，仅对构建路径有意义；
-/// 解析结果的语义是无序映射）。
+/// Callback path and decoded query parameters.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedCallback {
     pub path: Option<String>,
@@ -27,8 +18,7 @@ pub fn strip_scheme(cb: &str) -> &str {
     cb.strip_prefix(prefix.as_str()).unwrap_or(cb)
 }
 
-/// 拆分 path 与 query（对应窄化场景下的 `urlparse`：`koipy:/api/x?a=b` →
-/// path=`/api/x`，query=`a=b`；query 只到第一个 `#` 为止——原版同样会丢 fragment）。
+/// Separates a callback path from its query string.
 pub(crate) fn split_path_query(rest: &str) -> (String, String) {
     let without_fragment = match rest.find('#') {
         Some(idx) => &rest[..idx],
@@ -43,8 +33,7 @@ pub(crate) fn split_path_query(rest: &str) -> (String, String) {
     }
 }
 
-/// Python `urllib.parse.quote_plus` 的等价实现：
-/// 空格 → `+`，非安全字符逐字节 `%XX`（大写十六进制），UTF-8 编码。
+/// URL-encodes a query component using plus signs for spaces.
 pub fn quote_plus(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for byte in s.bytes() {
@@ -57,9 +46,7 @@ pub fn quote_plus(s: &str) -> String {
     out
 }
 
-/// Python `urllib.parse.unquote_plus` 的等价实现：`+` → 空格，
-/// `%XX` 序列按 UTF-8 解码（与 Python 的 errors='replace' 不同——这里按原版
-/// parse_qs 的默认行为，非法序列在窄化输入中不会出现，出现时用 U+FFFD）。
+/// Decodes percent escapes and plus signs in a query component.
 pub fn unquote_plus(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -94,9 +81,7 @@ pub fn unquote_plus(s: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-/// Python `parse_qs` 的窄化等价实现。
-///
-/// `keep_blank_values=False` 时丢弃空值字段与没有 `=` 的字段（与原版一致）。
+/// Parses query parameters and skips blank values.
 pub(crate) fn parse_qs(query: &str, keep_blank_values: bool) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     for field in query.split('&') {
@@ -121,10 +106,7 @@ pub(crate) fn parse_qs(query: &str, keep_blank_values: bool) -> Vec<(String, Str
     pairs
 }
 
-/// 直接用 path 与 params 构建 callback_data（返回带 scheme 的字符串）。
-///
-/// params 为有序键值对（对应 Python kwargs 的插入序）；`None` 值等价 Python 侧 None，
-/// 会被过滤，但只要 params 非空就保留 `?`（Python `urlencode` 后 q 为空仍拼接 `?`）。
+/// Builds a callback URI from a path and ordered parameters.
 pub fn build(path: &str, params: &[(&str, Option<&str>)]) -> String {
     if params.is_empty() {
         return format!("{KOIPY_SCHEME}:{path}");
@@ -195,14 +177,7 @@ pub fn build_from_api(api_value: &str, params: &[(&str, &str)]) -> String {
     }
 }
 
-/// 解析 callback_data，兼容 legacy 拼接格式。
-///
-/// 路由顺序（对应原版）：
-/// 1. `koipy:` 前缀 → 规范解析（空白 query 值被丢弃）；
-/// 2. 以 `/` 开头 → 解析 path+query，且参数值形如 `action:NAME` 时拆分出
-///    `params["action"]`（legacy 拼接回调）；
-/// 3. 含 `:` → `params["action"]`/`params["value"]`；
-/// 4. 其余 → `params["raw"]`。
+/// Parses callback data into a route and its parameters.
 pub fn parse_callback(cb: &str) -> ParsedCallback {
     let mut res = ParsedCallback::default();
     if cb.is_empty() {

@@ -1,8 +1,4 @@
-//! collector 差分测试：比对 Rust `koipy_core::collector` / `koipy_core::types::subinfo`
-//! 与 Python 基线（`tests/oracle/collector_oracle.py` 生成）。
-//!
-//! 只差分离线可复现的部分：SubCollector 构造（headers / cvt_url）、
-//! SubInfo.from_obj、SubInfo.get_uint。网络行为不写真实联网测试。
+//! Checks collector output against saved responses.
 
 #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
@@ -19,8 +15,7 @@ fn load_json(path: &str) -> Value {
     serde_json::from_str(&text).expect("fixture 必须是合法 JSON")
 }
 
-/// Python 的 int/float 在 JSON 里分别是 `0` / `0.0`，Rust 侧统一是 f64。
-/// 比较前把所有数字规范成 f64，避免假阳性。
+/// Normalizes integer and floating-point values before comparison.
 fn normalize_numbers(value: &Value) -> Value {
     match value {
         Value::Number(n) => json!(n.as_f64().unwrap_or(f64::NAN)),
