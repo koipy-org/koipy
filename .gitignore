@@ -26,6 +26,7 @@ config.yaml.tmp
 /tests/
 /docs/
 /HANDOFF.md
+/MIGRATION_PLAN.md
 # 依赖本地差分基线的测试不入库
 /utils/tests/miaospeed_extra_differential.rs
 
@@ -34,10 +35,7 @@ config.yaml.tmp
 .vscode/
 *.iml
 
-# ==== resources/ 白名单 ====
-# 只跟踪原版 koipy 仓库 git 跟踪的 30 个文件。
-# 其余一律不入库：运行时下载/生成物（twemoji 资源包、bun、sub-store）、
-# 证书私钥、logo 缓存图、gojajs 脚本树等。
+# Track bundled resources and exclude generated assets.
 /resources/*
 !/resources/THIRD-PARTY-LICENSES.md
 !/resources/alibaba-Regular.otf

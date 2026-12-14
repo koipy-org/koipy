@@ -32,8 +32,8 @@ const RUST_LICENSE_SUMMARY_MD: &str = "\
 - `x25519-dalek` / `chacha20poly1305` · BSD-3-Clause / Apache-2.0 — 协议加密";
 
 const RUST_CREDITS_MD: &str = "\
-- 上游 [koipy](https://github.com/koipy-org/koipy)（Python 原版）与 [fulltclash](https://github.com/airportr/fulltclash)
-- miaospeed 测速后端；订阅转换逻辑移植自原版（原版对接 [Sub-Store](https://github.com/sub-store-org/Sub-Store) / [subconverter](https://github.com/tindy2013/subconverter)）
+- 上游 [koipy](https://github.com/koipy-org/koipy) 与 [fulltclash](https://github.com/airportr/fulltclash)
+- miaospeed 测速后端，订阅转换工具 [Sub-Store](https://github.com/sub-store-org/Sub-Store) / [subconverter](https://github.com/tindy2013/subconverter)
 - [阿里巴巴普惠体](https://www.alibabafonts.com/)（字体）、[Twemoji](https://github.com/twitter/twemoji)（emoji）、节点协议图标";
 
 /// Directs users of the deprecated system command to `/panel`.

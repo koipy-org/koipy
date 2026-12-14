@@ -15,7 +15,7 @@ use crate::util;
 pub const MANIFEST_FILE: &str = "manifest.sha256";
 
 const HEADER: &str = "\
-# koipy-rust tracked manifest (BASE-01)
+# koipy-rust tracked manifest
 # format: <sha256>  <path>   path 相对仓库根、'/' 分隔、按字节序升序
 # 生成: cargo run -p xtask -- manifest gen
 # 校验: cargo run -p xtask -- manifest verify     （离线可用，不需要 git）
