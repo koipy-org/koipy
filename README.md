@@ -24,13 +24,9 @@
 
 ![延迟测试报告，展示本地 SOCKS5 节点的 MAX RTT、TLS RTT、HTTPS 延迟和 RTT 标准差](.github/assets/latency.png)
 
-这次测试中，节点的 **TLS RTT 为 116 ms**，**HTTPS 延迟为 326 ms**。比较多个节点时，可以结合 RTT 标准差判断延迟的波动程度。
-
 ### 节点拓扑
 
 ![节点拓扑报告，展示一个香港入口与 12 个出口的地区、网络运营商、AS 编号和 IP 协议栈](.github/assets/topology.png)
-
-上半部分显示 **1 个香港入口**，下半部分列出它关联的 **12 个出口**。沿着「入口」列可以找到共用入口的节点，再看「栈」列中的 `4` 和 `6`，就能区分 IPv4、IPv6 和双栈出口。
 
 | 想了解什么 | 在 koipy 中怎么做 |
 | --- | --- |
@@ -190,4 +186,3 @@ docker run -d --name koipy --restart unless-stopped -v "$PWD/data:/app/data" "$I
 默认从当前工作目录加载 `config.yaml` 和 `resources/`，并在该目录创建 `logs/` 与 `results/`。可通过 `--data-dir` 更换工作数据目录，或用 `--config`、`--resources-dir` 分别指定配置文件和资源目录。
 
 [配置示例](resources/config.example.yaml) · [发布工作流](.github/workflows/release.yml) · [第三方依赖与致谢](resources/THIRD-PARTY-LICENSES.md)
-
