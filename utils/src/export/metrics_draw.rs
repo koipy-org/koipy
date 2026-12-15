@@ -80,7 +80,8 @@ fn field_value(pack: &LanguagePack, metric: &NetworkMetrics, field: &str) -> Opt
             if metric.retries == 0 {
                 "-".into()
             } else {
-                format!("{} {}", metric.retries, if metric.available() { "✓" } else { "✗" })
+                let outcome = if metric.available() { "✅" } else { "❌" };
+                format!("{} {outcome}", metric.retries)
             }
         }
         "successful_samples" => metric.successful_samples.to_string(),
@@ -253,6 +254,50 @@ mod tests {
         assert!(!text.contains(", "), "紧凑分隔符");
         assert!(text.contains("\"metrics\""));
         assert!(text.contains("\"slaves\""));
+    }
+
+    #[test]
+    fn retry_outcomes_use_localized_text() {
+        let mut result = sample();
+        result.metrics[0].retries = 1;
+        result.metrics[1].retries = 2;
+        result.metrics[1].error = "response_timeout".into();
+        let (_, table) = metric_table(&result, &pack());
+        let retries = table.get("复测结果").unwrap();
+        assert_eq!(
+            retries.as_slice(),
+            &[CellValue::scalar("1 ✅"), CellValue::scalar("2 ❌")]
+        );
+        assert!(
+            crate::export::emoji::to_nodes(&retries[0].display())
+                .iter()
+                .flatten()
+                .any(|node| node.is_emoji && node.content == "✅")
+        );
+        assert!(
+            crate::export::emoji::to_nodes(&retries[1].display())
+                .iter()
+                .flatten()
+                .any(|node| node.is_emoji && node.content == "❌")
+        );
+    }
+
+    #[test]
+    fn warning_icon_is_centered_as_one_bitmap() {
+        let mut result = sample();
+        result.metrics[0].retries = 1;
+        result.metrics[1].status = "⚠️".into();
+        result.metrics[1].retries = 1;
+        result.metrics[1].error = "response_timeout".into();
+        let cfg = DrawConfig {
+            resources_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../resources"),
+            ..Default::default()
+        };
+        let font = KoiFont::load(cfg.resources_dir.join("alibaba-Regular.otf"), cfg.frontsize).unwrap();
+        let mut draw = NetworkMetricsDraw::new(&result, cfg, &pack(), font).unwrap();
+        std::fs::write("../target/checkslave-preview.png", draw.draw().unwrap()).unwrap();
+        let renderer = &draw.koidraw;
+        assert_eq!(renderer.get_mid(0, 140, "⚠️"), (140 - renderer.font.size()) / 2);
     }
 
     #[test]

@@ -511,7 +511,15 @@ impl KoiDraw {
 
     pub fn get_mid(&self, start_x: i64, end_x: i64, text: &str) -> i64 {
         let mid = (end_x + start_x) as f64 / 2.0;
-        let w = self.text_width(text) as f64;
+        // A standalone emoji bitmap occupies one font size, including variation sequences.
+        let w = if !text.is_ascii()
+            && crate::export::emoji::is_emoji(text)
+            && self.emoji_source.get_file_path(text).is_some()
+        {
+            self.font.size() as f64
+        } else {
+            self.text_width(text) as f64
+        };
         (mid - w / 2.0) as i64
     }
 
