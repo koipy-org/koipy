@@ -1,9 +1,9 @@
 name: release
 
-# 任意分支推送即触发构建，也支持手动触发。
-# Read the release version from the workspace package manifest.
 on:
   push:
+    branches: ['**']
+    tags: ['**']
   workflow_dispatch:
 
 permissions:
@@ -14,17 +14,30 @@ env:
 
 jobs:
   version:
+    if: github.event.deleted != true
     runs-on: ubuntu-24.04
     outputs:
-      tag: ${{ steps.v.outputs.tag }}
+      tag: ${{ steps.release.outputs.tag }}
+      upload_url: ${{ steps.release.outputs.upload_url }}
+      release_id: ${{ steps.release.outputs.release_id }}
     steps:
-      - uses: actions/checkout@v4
-      - id: v
+      - name: Prepare draft release
+        id: release
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          VER=$(grep -m1 '^version = ' Cargo.toml | sed 's/^version = "\(.*\)"$/\1/')
-          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
-          echo "KOIPY_TAG=v${VER}"
+          prerelease=true
+          tag="preview-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA:0:8}"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
+            prerelease=false
+            tag="$GITHUB_REF_NAME"
+          fi
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases" \
+            -f tag_name="$tag" -f name="$tag" -f target_commitish="$GITHUB_SHA" \
+            -F draft=true -F prerelease="$prerelease" -F generate_release_notes=true)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          jq -r '"release_id=\(.id)", "upload_url=\(.upload_url | split("{")[0])"' <<< "$release" >> "$GITHUB_OUTPUT"
 
   build:
     needs: [version]
@@ -142,69 +155,38 @@ jobs:
           rm -rf "dist/${NAME}/resources/emoji"
           ls -lh "dist/${NAME}"
 
-      - name: Archive (tar.gz)
-        if: matrix.archive == 'tar.gz'
+      - name: Archive and upload release assets
         shell: bash
         working-directory: dist
+        env:
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          UPLOAD_URL: ${{ needs.version.outputs.upload_url }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          NAME="koipy-${{ matrix.platform }}-${{ matrix.arch }}"
-          tar -czf "${NAME}-${{ needs.version.outputs.tag }}.tar.gz" "${NAME}"
+          name="koipy-${{ matrix.platform }}-${{ matrix.arch }}"
+          label=$(printf '%s' "$RELEASE_TAG" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-')
+          archive="${name}-${label}.${{ matrix.archive }}"
+          if [[ "${{ matrix.archive }}" == zip ]]; then
+            7z a -tzip "$archive" "$name"
+          else
+            tar -czf "$archive" "$name"
+          fi
+          sha256sum "$archive" > "$archive.sha256"
+          for file in "$archive" "$archive.sha256"; do
+            curl --fail-with-body --silent --show-error \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
+              --data-binary "@$file" "$UPLOAD_URL?name=$file"
+          done
 
-      - name: Archive (zip)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: |
-          $NAME = "koipy-${{ matrix.platform }}-${{ matrix.arch }}"
-          Compress-Archive -Path "dist/${NAME}" `
-            -DestinationPath "dist/${NAME}-${{ needs.version.outputs.tag }}.zip" -Force
-
-      - name: Checksum
-        shell: bash
-        working-directory: dist
-        run: |
-          ARCHIVE="koipy-${{ matrix.platform }}-${{ matrix.arch }}-${{ needs.version.outputs.tag }}.${{ matrix.archive }}"
-          sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
-          cat "${ARCHIVE}.sha256"
-
-      # 工件保留期取 GitHub 允许的最短值（1 天），避免长期占用 artifact 配额。
-      # 三个平台并行上传，最后由 publish job 统一下载后发 release。
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: koipy-${{ matrix.platform }}-${{ matrix.arch }}-${{ needs.version.outputs.tag }}
-          path: |
-            dist/*.tar.gz
-            dist/*.zip
-            dist/*.sha256
-          retention-days: 1
-          if-no-files-found: error
-
-  # 三个平台各自上传资产会互相撞 422，所以统一在这里收口：
-  # 先取回全部工件，再一次性建 release。build 全绿才会执行。
   publish:
     needs: [version, build]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: List assets
-        shell: bash
-        run: ls -lh dist
-
-      - uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ needs.version.outputs.tag }}
-          name: ${{ needs.version.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: |
-            dist/*.tar.gz
-            dist/*.zip
-            dist/*.sha256
+      - name: Publish completed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.version.outputs.release_id }}
+        run: gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false
 
   # docker:
   #   needs: version
