@@ -6,8 +6,8 @@ use crate::export::color::getrgb;
 use crate::export::config::{DrawConfig, ExportLang};
 use crate::export::data::{CellValue, InfoTable};
 use crate::export::font::{KoiFont, TextMeter};
-use crate::export::helper::{atof, count_continuous_elements};
-use crate::export::koi_draw::{KoiDraw, KoiVariant, bisect_right, style_map_of};
+use crate::export::helper::count_continuous_elements;
+use crate::export::koi_draw::{KoiDraw, KoiVariant, pro_speed_samples, style_map_of};
 use crate::export::{Canvas, ColorResolver, TextOpts};
 use crate::{Error, Result};
 
@@ -17,16 +17,6 @@ fn pick_representative(value: &CellValue, default: &str) -> String {
 
 fn pick_compare(value: &CellValue) -> String {
     value.pick_compare()
-}
-
-/// Parses a displayed speed measurement.
-fn parse_speed(s: &str) -> Option<f64> {
-    let v = atof(s);
-    if v == 0.0 && !s.chars().any(|c| c.is_ascii_digit()) {
-        None
-    } else {
-        Some(v)
-    }
 }
 
 /// Pro 变体。
@@ -88,21 +78,16 @@ impl ProDraw {
         meter: Option<Box<dyn TextMeter>>,
     ) -> Result<Self> {
         let slave_count = if slave_names.is_empty() { 1 } else { slave_names.len() };
-        let mut inner = match meter {
-            Some(m) => KoiDraw::new_with_meter(
-                pro_koi_variant(variant),
-                primarykey,
-                allinfo,
-                cfg,
-                lang,
-                font,
-                m,
-                Some(slave_count),
-            )?,
-            None => KoiDraw::new(pro_koi_variant(variant), primarykey, allinfo, cfg, lang, font)?,
-        };
-        inner.is_pro = true;
-        inner.pro_slave_count = slave_count;
+        let mut inner = KoiDraw::new_impl(
+            pro_koi_variant(variant),
+            primarykey,
+            allinfo,
+            cfg,
+            lang,
+            font,
+            meter,
+            Some(slave_count),
+        )?;
         inner.slave_names = slave_names.clone();
 
         // 注入后端名列
@@ -309,46 +294,6 @@ impl ProDraw {
         Ok(())
     }
 
-    fn draw_speed_block_pro(&self, img: &mut Canvas, start_x: i64, start_y: i64, speed_v_list: &[f64]) -> Result<()> {
-        let inner = &self.inner;
-        let mut resize = 1.0f64;
-        if matches!(
-            crate::config::model::speed_format_from_str(&inner.cfg.image.speedFormat),
-            crate::config::model::SPEED_FORMAT_BIT_DECIMAL | crate::config::model::SPEED_FORMAT_BIT_BINARY
-        ) {
-            resize = 8.0;
-        }
-        let max_speed = speed_v_list.iter().cloned().fold(0.0f64, f64::max);
-        let plain_speed = 50.0 * resize;
-        let speed_interval: Vec<f64> = inner.color.speed.iter().map(|c| c.label).collect();
-        let mut speedblock_x = start_x;
-        for speed_v in speed_v_list {
-            let mut ratio_height = if max_speed < plain_speed {
-                (inner.cfg.linespace as f64 * speed_v / plain_speed) as i64
-            } else {
-                (inner.cfg.linespace as f64 * speed_v / max_speed) as i64
-            };
-            if ratio_height > inner.cfg.linespace {
-                ratio_height = inner.cfg.linespace;
-            }
-            let speedblock_y = start_y + (inner.cfg.linespace - ratio_height);
-            let j = bisect_right(&speed_interval, *speed_v).saturating_sub(1);
-            let c = &inner.color.speed[j];
-            img.draw_block(
-                speedblock_x,
-                speedblock_y,
-                inner.cfg.speed_block_width,
-                ratio_height,
-                getrgb(&c.value)?,
-                getrgb(&c.end_color)?,
-                c.alpha.clamp(0, 255) as u8,
-                inner.end_color_flag,
-            );
-            speedblock_x += inner.cfg.speed_block_width;
-        }
-        Ok(())
-    }
-
     /// Draws a block of measurements in the Pro report.
     fn draw_block_koi_pro(&self, img: &mut Canvas, t: usize, key_list: &[String], width_list: &[i64]) -> Result<()> {
         let inner = &self.inner;
@@ -369,8 +314,8 @@ impl ProDraw {
             for (s_idx, content) in list.iter().enumerate() {
                 let current_y = base_y + s_idx as i64 * ls;
                 if key == &lang.Export_SpeedPerSecond || key == &lang.Export_UpSpeedPerSecond {
-                    let speeds: Vec<f64> = parse_speed(content).into_iter().collect();
-                    self.draw_speed_block_pro(img, width, current_y, &speeds)?;
+                    let speeds: Vec<f64> = pro_speed_samples(content).collect();
+                    inner.draw_speed_block(img, width, current_y, &speeds)?;
                 } else {
                     let c = inner.hit_color(key, content);
                     let c = ColorResolver::resolve_background_color(&style_map, key, t, &c, Some(s_idx));

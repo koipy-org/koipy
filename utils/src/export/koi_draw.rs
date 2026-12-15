@@ -166,7 +166,7 @@ impl KoiDraw {
         )
     }
 
-    fn new_impl(
+    pub(super) fn new_impl(
         variant: KoiVariant,
         primarykey: &str,
         mut allinfo: InfoTable,
@@ -341,8 +341,12 @@ impl KoiDraw {
         self.info.keys().cloned().collect()
     }
 
-    fn speed_block_count(cell: &CellValue) -> usize {
+    fn speed_block_count(&self, cell: &CellValue) -> usize {
         match cell {
+            CellValue::Nested(list) if self.is_pro => {
+                list.iter().map(|s| pro_speed_samples(s).count()).max().unwrap_or(0)
+            }
+            CellValue::Scalar(s) if self.is_pro => pro_speed_samples(s).count(),
             CellValue::Nested(list) => list.len(),
             CellValue::Scalar(_) => 0,
         }
@@ -358,7 +362,7 @@ impl KoiDraw {
         let speedblock_num = self
             .info
             .get(key)
-            .map(|col| col.iter().map(Self::speed_block_count).max().unwrap_or(0))
+            .map(|col| col.iter().map(|cell| self.speed_block_count(cell)).max().unwrap_or(0))
             .unwrap_or(0);
         if speedblock_num > 0 {
             let speedblock_total_width = speedblock_num as i64 * self.cfg.speed_block_width;
@@ -842,7 +846,13 @@ impl KoiDraw {
     }
 
     /// Draws a speed measurement block.
-    fn draw_speed_block(&self, img: &mut Canvas, t: i64, start_x: i64, speed_v_list: &[f64]) -> Result<()> {
+    pub(super) fn draw_speed_block(
+        &self,
+        img: &mut Canvas,
+        start_x: i64,
+        start_y: i64,
+        speed_v_list: &[f64],
+    ) -> Result<()> {
         let mut resize = 1.0f64;
         if matches!(
             crate::config::model::speed_format_from_str(&self.cfg.image.speedFormat),
@@ -863,7 +873,7 @@ impl KoiDraw {
             if ratio_height > self.cfg.linespace {
                 ratio_height = self.cfg.linespace;
             }
-            let speedblock_y = self.cfg.linespace * (t + 2) + (self.cfg.linespace - ratio_height);
+            let speedblock_y = start_y + (self.cfg.linespace - ratio_height);
             let j = bisect_right(&speed_interval, *speed_v).saturating_sub(1);
             let c = &self.color.speed[j];
             img.draw_block(
@@ -906,7 +916,7 @@ impl KoiDraw {
             if *key == self.lang.Export_SpeedPerSecond || *key == self.lang.Export_UpSpeedPerSecond {
                 if let Some(list) = content.as_nested() {
                     let speeds: Vec<f64> = list.iter().filter_map(|s| safe_atof(s)).collect();
-                    self.draw_speed_block(img, t, width, &speeds)?;
+                    self.draw_speed_block(img, width, ls * (t + 2), &speeds)?;
                 }
             } else {
                 let color_obj = self.hit_color(key, &content_str);
@@ -1498,6 +1508,15 @@ fn safe_atof(s: &str) -> Option<f64> {
     } else {
         Some(v)
     }
+}
+
+/// Reads a backend's stringified sample list or a single speed value.
+pub(super) fn pro_speed_samples(s: &str) -> impl Iterator<Item = f64> + '_ {
+    let s = s.trim();
+    let samples = s.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(s);
+    samples
+        .split(',')
+        .filter_map(|v| safe_atof(v.trim().trim_matches(['\'', '"'])))
 }
 
 fn count_continuous(display: &[String], idx: usize) -> (usize, usize) {

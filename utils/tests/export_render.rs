@@ -416,6 +416,45 @@ fn compress_tail_quantizes() {
 }
 
 #[test]
+fn koi_pro_renders_each_backend_speed_series() {
+    for key in ["每秒速度", "每秒上行速度"] {
+        let mut table = InfoTable::new();
+        table.insert("序号", vec![CellValue::scalar("1")]);
+        table.insert("节点名称", vec![CellValue::scalar("node")]);
+        table.insert(
+            key,
+            vec![CellValue::nested([
+                "['500.1', '0', '500.1', '0']",
+                "['0', '500.1', '0', '500.1']",
+                "['500.1', '0']",
+            ])],
+        );
+        let pro = ProDraw::new(
+            ProVariant::KoiPro,
+            "节点名称",
+            table,
+            test_cfg(),
+            ExportLang::default(),
+            KoiFont::from_bytes(FONT.to_vec(), 38).unwrap(),
+            vec!["A".into(), "B".into(), "C".into()],
+        )
+        .unwrap();
+        let img = pro.render().unwrap();
+        let col = pro.get_key_list().iter().position(|k| k == key).unwrap();
+        let left: i64 = pro.width_list[..col].iter().sum();
+        let step = pro.cfg.speed_block_width;
+        for row in 0..3 {
+            let y = (row + 2) * pro.cfg.linespace + pro.cfg.linespace / 2;
+            let pixel = |i: i64| img.get_pixel((left + i * step + step / 2) as u32, y as u32);
+            assert_ne!(pixel(0), pixel(1), "{key} row {row}");
+            assert!(pro.width_list[col] >= 4 * step);
+            assert_eq!(pixel(2), if row == 2 { pixel(1) } else { pixel(0) });
+            assert_eq!(pixel(3), pixel(1));
+        }
+    }
+}
+
+#[test]
 fn koi_pro_render_structure() {
     let font = KoiFont::from_bytes(FONT.to_vec(), 38).unwrap();
     let names = vec!["节点A-1".to_string(), "节点A-2".to_string()];
