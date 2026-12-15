@@ -270,10 +270,18 @@ impl MessageEditQueue {
         })
     }
 
-    pub(crate) async fn finish_message(&self, chat_id: i64, msg_id: i32) {
+    pub(crate) fn in_flight_count(&self) -> usize {
+        self.lock().in_flight.len()
+    }
+
+    /// Only the first caller may publish a final response.
+    pub(crate) async fn finish_message(&self, chat_id: i64, msg_id: i32) -> bool {
         let key = (chat_id, msg_id);
         let active = {
             let mut state = self.lock();
+            if state.finished.contains_key(&key) {
+                return false;
+            }
             state.finished.insert(key, ());
             state.pending.entries.retain(|(id, edit)| *id != key || edit.terminal);
             state.in_flight.get(&key).cloned()
@@ -281,6 +289,7 @@ impl MessageEditQueue {
         if let Some(mut active) = active {
             let _ = active.changed().await;
         }
+        true
     }
 
     pub(crate) fn take_batch(&self) -> Vec<EditRequest> {
@@ -349,7 +358,8 @@ mod tests {
         assert!(queue.is_empty());
 
         drop(active);
-        finish.await;
+        assert!(finish.await);
+        assert!(!queue.finish_message(1, 7).await);
         queue.put(2, 7, "different chat", 0, None);
         assert_eq!(queue.len(), 1);
     }

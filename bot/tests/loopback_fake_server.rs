@@ -376,3 +376,25 @@ async fn ping_fails_fast_on_error_frame() {
     assert_eq!(latency, 0);
     assert_eq!(version, "N/A");
 }
+
+#[tokio::test]
+async fn ping_rejects_empty_results_and_separates_deadlines() {
+    use std::time::Duration;
+    for (step, expected) in [
+        (Step::Frame(r#"{"Result":{}}"#.into()), "invalid_response"),
+        (Step::Frame(r#"{"Error":"denied"}"#.into()), "remote_error"),
+        (Step::Hold, "response_timeout"),
+    ] {
+        let port = spawn_fake_server(vec![step]).await;
+        let result = make_client(port)
+            .ping_result(Duration::from_secs(2), Duration::from_millis(250))
+            .await;
+        assert_eq!(result.error, expected);
+        assert_eq!(result.latency, 0.0);
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let result = make_client(listener.local_addr().unwrap().port())
+        .ping_result(Duration::from_millis(100), Duration::from_secs(2))
+        .await;
+    assert_eq!(result.error, "connect_timeout");
+}

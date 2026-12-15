@@ -139,6 +139,9 @@ pub fn realtime_limit(backend_count: usize, base_limit: usize) -> usize {
 
 /// Receives progress messages for delivery.
 pub trait ProgressSink: Send + Sync {
+    fn publish_error<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<(), BackendError>> {
+        self.publish(text, None)
+    }
     fn publish<'a>(
         &'a self,
         text: &'a str,
@@ -176,6 +179,10 @@ impl EditQueueProgressSink {
 }
 
 impl ProgressSink for EditQueueProgressSink {
+    // The job publishes the final error directly after draining progress.
+    fn publish_error<'a>(&'a self, _text: &'a str) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async { Ok(()) })
+    }
     fn publish<'a>(
         &'a self,
         text: &'a str,
@@ -354,7 +361,7 @@ impl SingleBackendProgressObserver {
 
     pub async fn on_error(&self, error: &str, sink: Option<&Arc<dyn ProgressSink>>) -> Result<(), BackendError> {
         if let Some(sink) = sink {
-            sink.publish(error, None).await?;
+            sink.publish_error(error).await?;
         }
         Ok(())
     }
@@ -398,7 +405,7 @@ impl ProgressObserver for SingleBackendProgressObserver {
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         Box::pin(async move {
             if let Some(sink) = &self.sink {
-                sink.publish(error, None).await?;
+                sink.publish_error(error).await?;
             }
             Ok(())
         })

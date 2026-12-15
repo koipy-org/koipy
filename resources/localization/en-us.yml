@@ -60,6 +60,26 @@ KoiConfig-bot-bleft: '[`'
 KoiConfig-bot-bright: '`]'
 KoiConfig-bot-bspace: ' '
 KoiError-1: FFmpeg process failed to start
+rule-busy: Finish the pending input or send /cancel.
+rule-dm-failed: Send /start in a private chat with the bot and try again.
+rule-dm-sent: Continue in your private chat with the bot.
+rule-cancelled: Rule operation cancelled.
+health-connect-timeout: Connect timeout
+health-response-timeout: Response timeout
+health-disconnected: Disconnected
+health-unreachable: Unreachable
+health-handshake: Handshake failed
+health-remote-error: Backend error
+health-invalid-response: Invalid response
+health-configuration: Invalid configuration
+health-busy: Busy
+health-retried: Retried
+health-recovered: Recovered
+health-options: Invalid filter expression.
+health-no-match: No matching backends.
+NetworkMetrics-median-rtt: Median RTT
+NetworkMetrics-error: Failure
+NetworkMetrics-retries: Retries
 NetworkMetrics-avg-rtt: Avg RTT
 NetworkMetrics-failed-samples: Failed Samples
 NetworkMetrics-jitter: Jitter

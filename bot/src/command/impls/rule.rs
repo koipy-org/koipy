@@ -11,26 +11,28 @@ const ADMIN_CODE: i64 = 0;
 /// Reserved names for built-in rules.
 const BUILDIN_RULES: &[&str] = &["analyze", "full", "test", "speed", "ping", "re"];
 
+pub(crate) fn menu_text(state: &AppState, empty: bool) -> String {
+    if empty {
+        format!("{}\n{}", lang_text(state, "rule8"), lang_text(state, "help_rule"))
+    } else {
+        lang_text(state, "rule7")
+    }
+}
+
 /// Creates a task rule from the supplied options.
 pub fn rule_new(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let args = getargs(&ctx.text, ' ');
     let sender_id = ctx.sender_id.unwrap_or(-1);
-    let owner = owner_of(state, sender_id);
+    let owner = if crate::filters::is_admin_actor(&state.config().admin, sender_id, ctx.sender_username.as_deref()) {
+        ADMIN_CODE
+    } else {
+        sender_id
+    };
 
     if args.len() < 2 {
-        let mut text = lang_text(state, "rule7");
-        if text == lang_text(state, "rule8") {
-            text.push_str(&format!("\n{}", lang_text(state, "help_rule")));
-        }
         let names = crate::query::visible_rule_names(&state.config().rules, owner);
-        let board = if names.is_empty() {
-            vec![vec![crate::query::InlineButton::localized(
-                &lang_text(state, "rule16"),
-                crate::query::Api::RULE_NEW,
-            )]]
-        } else {
-            crate::query::rule_command_board(&state.language(), &names)
-        };
+        let text = menu_text(state, names.is_empty());
+        let board = crate::query::rule_command_board(&state.language(), &names);
         return vec![Action::keyboard(text, board)];
     }
 
@@ -97,7 +99,11 @@ pub fn rule_remove(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         return vec![Action::plain(lang_text(state, "rule12"))];
     }
     let sender_id = ctx.sender_id.unwrap_or(-1);
-    let owner = owner_of(state, sender_id);
+    let owner = if crate::filters::is_admin_actor(&state.config().admin, sender_id, ctx.sender_username.as_deref()) {
+        ADMIN_CODE
+    } else {
+        sender_id
+    };
     let await_remove = &args[1..];
 
     let mut config = (*state.config()).clone();
@@ -161,19 +167,6 @@ fn format_rule(rule: &Rule) -> String {
         rule.runtime,
         rule.owner,
     )
-}
-
-/// Resolves the owner of a task rule.
-pub(crate) fn owner_of(state: &AppState, sender_id: i64) -> i64 {
-    if is_admin(state, sender_id) {
-        ADMIN_CODE
-    } else {
-        sender_id
-    }
-}
-
-fn is_admin(state: &AppState, sender_id: i64) -> bool {
-    crate::filters::is_admin_actor(&state.config().admin, sender_id, None)
 }
 
 /// `"` + "` `".join(names) + `"`：反引号名单。

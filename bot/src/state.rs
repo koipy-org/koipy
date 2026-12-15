@@ -65,21 +65,22 @@ impl AppState {
     }
 
     /// Registers a handler waiting for user input.
-    pub fn register_pending_input(&self, chat_id: i64) -> tokio::sync::oneshot::Receiver<String> {
+    pub fn register_pending_input(&self, chat_id: i64) -> Option<tokio::sync::oneshot::Receiver<String>> {
+        let mut inputs = self.pending_input.lock().unwrap_or_else(|e| e.into_inner());
+        if inputs.get(&chat_id).is_some_and(|tx| !tx.is_closed()) {
+            return None;
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.pending_input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(chat_id, tx);
-        rx
+        inputs.insert(chat_id, tx);
+        Some(rx)
     }
 
-    /// Removes a pending input request.
+    /// Remove only abandoned receivers so a new prompt cannot be cancelled.
     pub fn clear_pending_input(&self, chat_id: i64) {
-        self.pending_input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&chat_id);
+        let mut inputs = self.pending_input.lock().unwrap_or_else(|e| e.into_inner());
+        if inputs.get(&chat_id).is_some_and(|tx| tx.is_closed()) {
+            inputs.remove(&chat_id);
+        }
     }
 
     /// Forwards an incoming message to a waiting handler.
@@ -324,6 +325,20 @@ mod tests {
 
     fn state() -> AppState {
         AppState::new(KoiConfig::default(), builtin_language())
+    }
+
+    #[test]
+    fn pending_input_is_exclusive_and_isolated() {
+        let app = state();
+        let Some(mut rx) = app.register_pending_input(7) else {
+            panic!("missing receiver")
+        };
+        assert!(app.register_pending_input(7).is_none());
+        app.clear_pending_input(7);
+        assert!(!app.deliver_pending_input(8, "other".into()));
+        assert!(app.deliver_pending_input(7, "private".into()));
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("private"));
+        assert!(app.register_pending_input(7).is_some());
     }
 
     #[test]

@@ -764,17 +764,23 @@ impl MiaoSpeedTransport {
 
     /// Opens a connection to the configured endpoint.
     pub async fn open(&self, headers: &[(String, String)]) -> Result<TaskSocket> {
+        self.open_with_timeout(headers, std::time::Duration::from_secs(15))
+            .await
+    }
+
+    pub async fn open_with_timeout(
+        &self,
+        headers: &[(String, String)],
+        timeout: std::time::Duration,
+    ) -> Result<TaskSocket> {
         match self {
             MiaoSpeedTransport::Ws(t) => {
                 // 从配置获取 HTTP 代理
                 let proxy = std::env::var("KOIPY_HTTP_PROXY").ok();
                 let url = t.url();
-                let socket = tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    dial_ws(&url, &t.ssl_param, headers, proxy.as_deref()),
-                )
-                .await
-                .map_err(|_| Error::Transport("WebSocket connection timed out after 30 seconds".into()))??;
+                let socket = tokio::time::timeout(timeout, dial_ws(&url, &t.ssl_param, headers, proxy.as_deref()))
+                    .await
+                    .map_err(|_| Error::Transport(format!("WebSocket connection timed out after {timeout:?}")))??;
                 Ok(TaskSocket::Dialed(Box::new(socket)))
             }
             MiaoSpeedTransport::Reverse(t) => {

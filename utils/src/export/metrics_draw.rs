@@ -16,8 +16,11 @@ const METRIC_FIELDS: &[&str] = &[
     "version",
     "min_rtt",
     "avg_rtt",
+    "median_rtt",
     "max_rtt",
     "url_test",
+    "error",
+    "retries",
     "packet_loss",
     "jitter",
     "successful_samples",
@@ -40,7 +43,14 @@ fn field_label(pack: &LanguagePack, field: &str) -> String {
     pack.get(&key).map_or_else(|| field.to_string(), str::to_string)
 }
 
-fn field_value(metric: &NetworkMetrics, field: &str) -> Option<String> {
+pub fn failure_label(pack: &LanguagePack, reason: &str) -> String {
+    if reason.is_empty() {
+        return "-".into();
+    }
+    pack.get(&format!("health_{reason}")).unwrap_or(reason).to_owned()
+}
+
+fn field_value(pack: &LanguagePack, metric: &NetworkMetrics, field: &str) -> Option<String> {
     let unsupported = || metric.unsupported.clone();
     let text = match field {
         "id" => metric.id.clone(),
@@ -48,13 +58,14 @@ fn field_value(metric: &NetworkMetrics, field: &str) -> Option<String> {
         "status" => metric.status.clone(),
         "timestamp" => metric.timestamp.clone(),
         "version" => metric.version.clone(),
-        "min_rtt" | "avg_rtt" | "max_rtt" | "packet_loss" | "jitter" | "std_dev_rtt" => {
+        "min_rtt" | "median_rtt" | "avg_rtt" | "max_rtt" | "packet_loss" | "jitter" | "std_dev_rtt" => {
             if let Some(mark) = unsupported() {
                 return Some(mark);
             }
             let value = match field {
                 "min_rtt" => metric.min_rtt,
                 "avg_rtt" => metric.avg_rtt,
+                "median_rtt" => metric.median_rtt,
                 "max_rtt" => metric.max_rtt,
                 "packet_loss" => metric.packet_loss,
                 "jitter" => metric.jitter,
@@ -62,15 +73,23 @@ fn field_value(metric: &NetworkMetrics, field: &str) -> Option<String> {
             };
             value.to_string()
         }
+        "url_test" if !metric.available() => return Some("—".into()),
         "url_test" => metric.url_test.to_string(),
+        "error" => failure_label(pack, &metric.error),
+        "retries" => {
+            if metric.retries == 0 {
+                "-".into()
+            } else {
+                format!("{} {}", metric.retries, if metric.available() { "✓" } else { "✗" })
+            }
+        }
         "successful_samples" => metric.successful_samples.to_string(),
         "failed_samples" => metric.failed_samples.to_string(),
         "percentile_95_rtt" => metric.percentile_95_rtt.to_string(),
         _ => return None,
     };
     if wants_ms_suffix(field) {
-        let trimmed = text.parse::<f64>().map_or(text.clone(), |v| format!("{}", v as i64));
-        Some(format!("{trimmed}ms"))
+        Some(NetworkMetrics::format_ms(text.parse().ok()?))
     } else {
         Some(text)
     }
@@ -98,7 +117,7 @@ pub fn metric_table(result: &NetworkMetricResult, pack: &LanguagePack) -> (Strin
         let column: Vec<CellValue> = result
             .metrics
             .iter()
-            .map(|m| CellValue::scalar(field_value(m, field).unwrap_or_default()))
+            .map(|m| CellValue::scalar(field_value(pack, m, field).unwrap_or_default()))
             .collect();
         table.insert(label.clone(), column);
     }
@@ -131,7 +150,7 @@ impl NetworkMetricsDraw {
 
     /// Draws the network metrics table.
     pub fn draw(&mut self) -> crate::Result<Vec<u8>> {
-        self.koidraw.render()?.to_png()
+        self.draw_with_size().map(|(png, _)| png)
     }
 
     /// 同 [`Self::draw`]，但同时给出画布尺寸 —— 调用方需要它按
@@ -139,7 +158,7 @@ impl NetworkMetricsDraw {
     pub fn draw_with_size(&mut self) -> crate::Result<(Vec<u8>, (u32, u32))> {
         let canvas = self.koidraw.render()?;
         let size = canvas.size();
-        Ok((canvas.to_png()?, size))
+        Ok((canvas.report_png(self.koidraw.cfg.image.cornerRadius)?, size))
     }
 }
 
@@ -173,7 +192,7 @@ mod tests {
             failed_samples: 0,
             std_dev_rtt: 2.0,
             percentile_95_rtt: 15.0,
-            unsupported: None,
+            ..NetworkMetrics::na()
         };
         let mut unprobed = NetworkMetrics {
             id: "s2".into(),
@@ -203,13 +222,13 @@ mod tests {
     }
 
     #[test]
-    fn rtt_columns_get_ms_suffix_and_truncate() {
+    fn rtt_columns_keep_fractional_milliseconds() {
         let result = sample();
         let (_, table) = metric_table(&result, &pack());
         let avg = table.get("平均延迟").unwrap();
-        assert_eq!(avg[0], CellValue::scalar("12ms"), "int() 截断 + ms 后缀");
+        assert_eq!(avg[0], CellValue::scalar("12.6ms"));
         let url = table.get("真延迟").unwrap();
-        assert_eq!(url[0], CellValue::scalar("33ms"));
+        assert_eq!(url[0], CellValue::scalar("33.7ms"));
         let loss = table.get("丢包率").unwrap();
         assert_eq!(loss[0], CellValue::scalar("0"), "非 rtt/jitter/url_test 不加后缀");
     }

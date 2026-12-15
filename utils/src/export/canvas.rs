@@ -543,6 +543,31 @@ impl Canvas {
         self.img = out;
     }
 
+    /// Apply an antialiased mask without changing the original RGB channels.
+    pub fn round_corners(&mut self, radius: u32) {
+        let (w, h) = self.size();
+        let r = radius.min(w / 2).min(h / 2);
+        for y in 0..r {
+            let dy = f64::from(r - y) - 0.5;
+            for x in 0..r {
+                let dx = f64::from(r - x) - 0.5;
+                let coverage = (f64::from(r) + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                if coverage >= 1.0 {
+                    break;
+                }
+                for (px, py) in [(x, y), (w - 1 - x, y), (x, h - 1 - y), (w - 1 - x, h - 1 - y)] {
+                    let alpha = &mut self.img.get_pixel_mut(px, py).0[3];
+                    *alpha = (f64::from(*alpha) * coverage).round() as u8;
+                }
+            }
+        }
+    }
+
+    pub fn report_png(mut self, radius: u32) -> Result<Vec<u8>> {
+        self.round_corners(radius);
+        self.to_png()
+    }
+
     /// 编码为 PNG 字节流。
     pub fn to_png(&self) -> Result<Vec<u8>> {
         let mut buf = std::io::Cursor::new(Vec::new());
@@ -679,4 +704,28 @@ mod tests {
         assert_eq!(c.get_pixel(0, 0)[0], 0);
         assert_eq!(c.get_pixel(1, 0)[0], 255);
     }
+}
+
+#[test]
+fn rounded_report_preserves_alpha_and_clamps_radius() {
+    let mut image = Canvas::new(48, 60, [1, 2, 3, 180]);
+    image.round_corners(0);
+    assert_eq!(image.get_pixel(0, 0)[3], 180);
+    image.round_corners(u32::MAX);
+    for (x, y) in [(0, 0), (47, 0), (0, 59), (47, 59)] {
+        assert_eq!(image.get_pixel(x, y)[3], 0);
+    }
+    assert_eq!(image.get_pixel(24, 30)[3], 180);
+    assert!((0..24).any(|x| (1..180).contains(&image.get_pixel(x, 0)[3])));
+}
+
+#[test]
+fn report_png_encodes_the_configured_corner_alpha() -> crate::Result<()> {
+    for (radius, alpha) in [(0, 255), (24, 0)] {
+        let bytes = Canvas::new(100, 60, [10, 20, 30, 255]).report_png(radius)?;
+        let image = image::load_from_memory(&bytes).expect("valid report PNG").into_rgba8();
+        assert_eq!(image.get_pixel(0, 0)[3], alpha);
+        assert_eq!(image.get_pixel(24, 0)[3], 255);
+    }
+    Ok(())
 }

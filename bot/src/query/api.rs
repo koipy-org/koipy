@@ -62,6 +62,7 @@ impl Api {
     pub const DEMO_IMAGE: &str = "/api/demo/image";
     pub const RULE_SETTING: &str = "/api/rule?name=";
     pub const RULE_SETTING_PAGE: &str = "/api/rule?page=";
+    pub const RULE_CLOSE: &str = "/api/rule/close";
     pub const RULE_NEW: &str = "/api/rule/new";
     pub const LANG_SELECT: &str = "/api/lang?code=";
     pub const LICENSE_ABOUT: &str = "/api/license/about";
@@ -124,6 +125,7 @@ pub fn check() -> Result<(), String> {
         ("demo_image", Api::DEMO_IMAGE),
         ("rule_setting", Api::RULE_SETTING),
         ("rule_setting_page", Api::RULE_SETTING_PAGE),
+        ("rule_close", Api::RULE_CLOSE),
         ("rule_new", Api::RULE_NEW),
         ("lang_select", Api::LANG_SELECT),
         ("license_about", Api::LICENSE_ABOUT),

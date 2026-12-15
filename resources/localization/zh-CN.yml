@@ -61,6 +61,26 @@ KoiConfig-bot-bleft: '[`'
 KoiConfig-bot-bright: '`]'
 KoiConfig-bot-bspace: ' '
 KoiError-1: FFmpeg 进程未正确启动
+rule-busy: 已有输入请求，请先完成或发送 /cancel。
+rule-dm-failed: 请先私聊机器人发送 /start，再重试。
+rule-dm-sent: 请在机器人私聊中继续操作。
+rule-cancelled: 已取消规则操作。
+health-connect-timeout: 连接超时
+health-response-timeout: 响应超时
+health-disconnected: 连接中断
+health-unreachable: 无法连接
+health-handshake: 握手失败
+health-remote-error: 后端报错
+health-invalid-response: 无效响应
+health-configuration: 配置异常
+health-busy: 后端忙
+health-retried: 重试
+health-recovered: 恢复
+health-options: ❌筛选表达式无效
+health-no-match: ❌没有匹配的后端
+NetworkMetrics-median-rtt: 中位延迟
+NetworkMetrics-error: 失败原因
+NetworkMetrics-retries: 复测结果
 NetworkMetrics-avg-rtt: 平均延迟
 NetworkMetrics-failed-samples: 失败次数
 NetworkMetrics-jitter: 平均抖动

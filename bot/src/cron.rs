@@ -20,15 +20,16 @@ pub async fn cron_edit_message(
         if edit.chat_id == 0 || edit.msg_id == 0 {
             continue;
         }
-        let Some(date) = ops.message_date(edit.chat_id, edit.msg_id).await else {
-            continue;
-        };
-        if queue.must_wait(edit.chat_id, edit.msg_id) {
-            queue.defer(edit);
-            continue;
+        if !edit.terminal {
+            let Some(date) = ops.message_date(edit.chat_id, edit.msg_id).await else {
+                continue;
+            };
+            if date + edit.seconds as i64 >= now {
+                queue.defer(edit);
+                continue;
+            }
         }
-        // 消息未到处理时间（delay 机制）：放回
-        if date + edit.seconds as i64 >= now {
+        if queue.must_wait(edit.chat_id, edit.msg_id) {
             queue.defer(edit);
             continue;
         }
@@ -39,7 +40,7 @@ pub async fn cron_edit_message(
             .unwrap_or_else(|e| e.into_inner())
             .get(&cooldown_key)
             .is_some_and(|last| now - *last < MIN_EDIT_INTERVAL);
-        if on_cooldown || !group_rate_limit_ok(counters, edit.chat_id, now) {
+        if (!edit.terminal && on_cooldown) || !group_rate_limit_ok(counters, edit.chat_id, now) {
             queue.defer(edit);
             continue;
         }

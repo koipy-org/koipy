@@ -29,6 +29,13 @@ pub struct NetworkMetrics {
     pub avg_rtt: f64,
     pub max_rtt: f64,
     pub url_test: f64,
+    pub median_rtt: f64,
+    pub error: String,
+    pub first_error: String,
+    pub retries: u32,
+    pub consecutive_failures: u32,
+    pub connect_ms: f64,
+    pub total_ms: f64,
     pub packet_loss: f64,
     pub jitter: f64,
     pub successful_samples: i64,
@@ -45,6 +52,25 @@ impl Default for NetworkMetrics {
 }
 
 impl NetworkMetrics {
+    pub fn available(&self) -> bool {
+        self.error.is_empty() && self.url_test.is_finite() && self.url_test > 0.0
+    }
+
+    pub fn counts_as_failure(&self) -> bool {
+        !self.available() && !matches!(self.error.as_str(), "configuration" | "internal" | "busy")
+    }
+
+    pub fn format_ms(ms: f64) -> String {
+        if ms < 0.0 || !ms.is_finite() {
+            return "N/A".into();
+        }
+        if ms > 0.0 && ms < 0.01 {
+            return "<0.01ms".into();
+        }
+        let text = format!("{ms:.2}");
+        format!("{}ms", text.trim_end_matches('0').trim_end_matches('.'))
+    }
+
     /// Creates a placeholder for unavailable measurements.
     pub fn na() -> Self {
         Self {
@@ -57,6 +83,13 @@ impl NetworkMetrics {
             avg_rtt: -1.0,
             max_rtt: -1.0,
             url_test: -1.0,
+            median_rtt: -1.0,
+            error: String::new(),
+            first_error: String::new(),
+            retries: 0,
+            consecutive_failures: 0,
+            connect_ms: 0.0,
+            total_ms: 0.0,
             packet_loss: -1.0,
             jitter: -1.0,
             successful_samples: 0,

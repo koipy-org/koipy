@@ -57,6 +57,7 @@ bot:
       enable: true
       pin: false # 不固定指令时，相当于隐藏指令，只有你自己知道
 image:
+  cornerRadius: 24 # Set to zero for square corners.
   speedFormat: "byte/decimal" # 速度结果绘图格式，共有以下可用值： ["byte/binary", "byte/decimal", "bit/binary", "bit/decimal"] 具体解释请查看文档
   color: # 颜色配置
     background: # 背景颜色
@@ -347,7 +348,15 @@ scriptConfig:
 #      content: "YOUR_GEOIP_SCRIPT" # 默认的GEOIP脚本参见 https://github.com/AirportR/miaospeed/blob/master/engine/embeded/default_geoip.js
 slaveConfig: # 后端配置
   healthCheck: # checkslave 后端健康检查配置
-    numSamples: 10 # 健康检查样本数量，单位整数次数，默认采样10次PING测试数据
+    numSamples: 10 # TCP samples per backend.
+    concurrency: 16 # Maximum number of concurrent checks.
+    sampleInterval: 100 # Time between TCP samples in milliseconds.
+    connectTimeout: 3000 # TCP and WebSocket connection timeout in milliseconds.
+    pingTimeout: 10000 # Ping response timeout in milliseconds.
+    pingRetries: 1 # Retry transient failures with reduced concurrency.
+    maxConsecutiveFailures: 3 # Stop TCP sampling after this many consecutive failures.
+    cacheTime: 60 # Cache lifetime in seconds, or zero to disable caching and hiding.
+    failureThreshold: 2 # Consecutive failed rounds before hiding a backend.
     showStatusStyle: "default" # 在后端选择页面展示状态的样式，共有以下可用值： ["emoji", "number", "default"]，分别代表：展示emoji、展示延迟、不展示，默认default不展示
     autoHideOnFailure: false # 健康检查失败时是否自动隐藏后端，默认false。
   showID: true # 是否在选择后端页面展示slaveid

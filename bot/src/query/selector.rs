@@ -594,7 +594,8 @@ pub fn script_names(config: &KoiConfig) -> Vec<String> {
 
 /// Lists the backends visible to the current user.
 pub fn visible_slaves(config: &KoiConfig) -> Vec<VisibleSlave> {
-    visible_slaves_with(config, crate::cache::latest_check_slave().as_ref())
+    let report = crate::cache::health_cache().snapshot(config.slaveConfig.healthCheck.cacheTime);
+    visible_slaves_with(config, Some(&report))
 }
 
 /// Applies the supplied visibility rules to backend choices.
@@ -620,11 +621,20 @@ pub fn visible_slaves_with(
         }
         let mut comment = comment;
         if let Some(current) = metric.and_then(|report| report.metrics.iter().find(|m| m.id == id)) {
-            if health.autoHideOnFailure && !(current.url_test.is_finite() && current.url_test > 0.0) {
+            if health.autoHideOnFailure
+                && current.counts_as_failure()
+                && current.consecutive_failures >= health.failureThreshold.clamp(1, 1000) as u32
+            {
                 continue;
             }
             match health.showStatusStyle.as_str() {
-                "number" => comment = format!("({}ms){comment}", current.url_test as i64),
+                "number" if current.available() => {
+                    comment = format!(
+                        "({}){comment}",
+                        koipy_core::types::ipcheck::NetworkMetrics::format_ms(current.url_test)
+                    )
+                }
+                "number" => comment = format!("{}{comment}", current.status),
                 "emoji" => comment = format!("{}{comment}", current.status),
                 _ => {}
             }
@@ -1074,6 +1084,10 @@ mod tests {
         config.slaveConfig.healthCheck.autoHideOnFailure = true;
         let mut metric = metric;
         assert_eq!(visible_slaves_with(&config, Some(&metric)).len(), 2);
+        metric.metrics[1].url_test = 0.0;
+        metric.metrics[1].consecutive_failures = 1;
+        assert_eq!(visible_slaves_with(&config, Some(&metric)).len(), 2);
+        metric.metrics[1].consecutive_failures = 2;
         for latency in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             metric.metrics[1].url_test = latency;
             let visible = visible_slaves_with(&config, Some(&metric));

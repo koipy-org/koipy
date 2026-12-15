@@ -17,8 +17,16 @@ use super::request::DEFAULT_BUILD_TOKEN;
 use super::results::ResultAccumulator;
 use super::task_types::{SlaveRuntimeOption, TaskResult};
 
+#[derive(Debug, Default)]
+pub struct PingResult {
+    pub latency: f64,
+    pub connect_ms: f64,
+    pub error: &'static str,
+    pub version: String,
+}
+
 /// Maximum wait for a ping response.
-pub const PING_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub const PING_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Minimum time allowed between node results.
 pub const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -362,54 +370,89 @@ impl MiaoSpeedClient {
         }
     }
 
-    /// Measures round-trip latency and reads the backend version.
     pub async fn ping(&self) -> (i64, String) {
-        let mut version = "N/A".to_string();
-        let headers = vec![("User-Agent".to_string(), koipy_core::miaospeed::default_user_agent())];
-        let started = Instant::now();
-        let mut socket = match self.transport.open(&headers).await {
+        let r = self.ping_result(Duration::from_secs(3), PING_READ_TIMEOUT).await;
+        if r.error.is_empty() {
+            ((r.latency.round() as i64).max(1), r.version)
+        } else {
+            (0, "N/A".into())
+        }
+    }
+
+    pub async fn ping_result(&self, connect: Duration, response: Duration) -> PingResult {
+        let headers = [("User-Agent".to_owned(), koipy_core::miaospeed::default_user_agent())];
+        let start = Instant::now();
+        let opened = self.transport.open_with_timeout(&headers, connect).await;
+        let connect_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let mut result = PingResult {
+            connect_ms,
+            ..Default::default()
+        };
+        let mut socket = match opened {
             Ok(socket) => socket,
-            Err(_) => return (0, version),
+            Err(err) => {
+                let reason = err.to_string();
+                result.error = if reason.contains("timed out") {
+                    "connect_timeout"
+                } else if self.transport.is_reverse() {
+                    let pool = koipy_core::miaospeed::reverse_pool::global_pool();
+                    let id = self.slave.id.as_deref().unwrap_or_default();
+                    if !pool.registered(id) {
+                        "configuration"
+                    } else if pool.connected_count(id) > 0 {
+                        "busy"
+                    } else {
+                        "unreachable"
+                    }
+                } else if reason.contains("HTTP error") {
+                    "handshake"
+                } else {
+                    "unreachable"
+                };
+                return result;
+            }
         };
-        let signed = self.request.signed(&self.token, &self.buildtoken);
-        if socket.send_text(signed.to_json()).await.is_err() {
-            return (0, version);
-        }
-        // Read through progress frames so the next pooled task cannot receive this result.
-        let deadline = Instant::now() + PING_READ_TIMEOUT;
-        let mut data: Option<serde_json::Value> = None;
-        while Instant::now() < deadline {
-            let remaining = deadline - Instant::now();
-            let SocketFrame::Text(text) = socket.recv(Some(remaining), None).await else {
-                return (0, version);
-            };
-            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) else {
-                return (0, version);
-            };
-            let Some(obj) = parsed.as_object() else {
-                continue;
-            };
-            if obj.is_empty() {
-                continue;
+        let request = self.request.signed(&self.token, &self.buildtoken).to_json();
+        let start = Instant::now();
+        let reply = tokio::time::timeout(response, async {
+            socket.send_text(request).await.map_err(|_| "disconnected")?;
+            loop {
+                let text = match socket.recv(None, None).await {
+                    SocketFrame::Text(text) => text,
+                    SocketFrame::Timeout => return Err("response_timeout"),
+                    _ => return Err("disconnected"),
+                };
+                let data: serde_json::Value = serde_json::from_str(&text).map_err(|_| "invalid_response")?;
+                if !data.is_object() {
+                    return Err("invalid_response");
+                }
+                if data.get("Error").is_some_and(|e| !e.is_null() && e != "") {
+                    return Err("remote_error");
+                }
+                if let Some(r) = data.get("Result").filter(|r| !r.is_null()) {
+                    if !r.as_object().is_some_and(|v| !v.is_empty()) {
+                        return Err("invalid_response");
+                    }
+                    return Ok(SlaveResponse::from_obj(&data).MiaoSpeedVersion);
+                }
             }
-            if obj.contains_key("Result") {
-                data = Some(parsed);
-                break;
+        })
+        .await;
+        match reply {
+            Ok(Ok(version)) => {
+                result.latency = (start.elapsed().as_secs_f64() * 1000.0).max(f64::EPSILON);
+                result.version = version;
+                socket.finish_clean().await;
             }
-            if obj.contains_key("Error") {
-                return (0, version);
+            failed => {
+                result.error = match failed {
+                    Ok(Err(reason)) => reason,
+                    _ => "response_timeout",
+                };
+                socket.abort().await;
             }
         }
-        let Some(data) = data else {
-            return (0, version);
-        };
-        let response = SlaveResponse::from_obj(&data);
-        if !response.MiaoSpeedVersion.is_empty() {
-            version = response.MiaoSpeedVersion;
-        }
-        // 干净跑完的 ping 没理由让后端重拨一次
-        socket.finish_clean().await;
-        (started.elapsed().as_millis() as i64, version)
+        result
     }
 
     /// Checks whether the backend connection is alive.
@@ -431,8 +474,11 @@ impl MiaoSpeedClient {
         let Ok(client) = MiaoSpeedClient::new(slave.clone(), request, Vec::new(), Default::default()) else {
             return false;
         };
-        let (latency, _) = client.ping().await;
-        latency > 0
+        client
+            .ping_result(Duration::from_secs(3), PING_READ_TIMEOUT)
+            .await
+            .latency
+            > 0.0
     }
 }
 

@@ -21,7 +21,7 @@ fn t(lang: &LanguagePack, key: &str, fallback: &str) -> String {
 }
 
 fn close_button(lang: &LanguagePack) -> InlineButton {
-    InlineButton::localized(&t(lang, "b_close", "❌关闭页面"), Api::KEYBOARD_CLOSE)
+    InlineButton::localized(&t(lang, "b_close", "❌关闭页面"), Api::RULE_CLOSE)
 }
 
 /// `show_rule_keybord`：按 owner 过滤后的规则名（管理员见全部）。
@@ -46,18 +46,18 @@ pub fn rule_list_board(lang: &LanguagePack, names: &[String], page: i64) -> Vec<
         1,
         Some(names),
     );
-    board.push(vec![close_button(lang)]);
+    if names.is_empty() {
+        board.clear();
+    }
+    board.push(vec![
+        InlineButton::localized(&t(lang, "rule16", "➕新建规则"), Api::RULE_NEW),
+        close_button(lang),
+    ]);
     board
 }
 
-/// `/rule` 无参数时的键盘：规则列表 + 「新建规则」。
 pub fn rule_command_board(lang: &LanguagePack, names: &[String]) -> Vec<Vec<InlineButton>> {
-    let mut board = rule_list_board(lang, names, 1);
-    board.push(vec![InlineButton::localized(
-        &t(lang, "rule16", "➕新建规则"),
-        Api::RULE_NEW,
-    )]);
-    board
+    rule_list_board(lang, names, 1)
 }
 
 /// `rule_callback` 纯查看分支：返回 / 编辑 / 删除 + 关闭。
@@ -101,7 +101,18 @@ mod tests {
         let flat: Vec<&InlineButton> = board.iter().flatten().collect();
         assert!(flat.iter().any(|b| b.callback_data.contains("name=r1")), "{flat:?}");
         assert!(flat.iter().any(|b| b.callback_data.contains("page=")), "{flat:?}");
-        assert_eq!(board.last().unwrap()[0].callback_data, Api::KEYBOARD_CLOSE);
+        assert_eq!(board.last().unwrap()[1].callback_data, Api::RULE_CLOSE);
+    }
+
+    #[test]
+    fn empty_menu_has_create_and_close() {
+        let board = rule_command_board(&pack(), &[]);
+        assert_eq!(board.len(), 1);
+        assert_eq!(board[0][0].callback_data, Api::RULE_NEW);
+        assert_eq!(
+            super::super::router::route_str(&board[0][1].callback_data),
+            super::super::router::CallbackRoute::RuleClose
+        );
     }
 
     #[test]

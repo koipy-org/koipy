@@ -6,75 +6,12 @@ use koipy_core::config::model::MiaoSpeedSlave;
 use koipy_core::types::items::BuiltinItemPresetCatalog;
 
 use crate::command::MessageContext;
-use crate::command::impls::sub::BackendPinger;
 use crate::command::impls::task::TaskExecutor;
 use crate::miaospeed::connections::ConnectionRegistry;
-use crate::miaospeed::domain::BackendRunMetadata;
 use crate::miaospeed::service::MiaoSpeedTaskService;
 use crate::miaospeed::task_builder::{TaskDocument, TaskInvocation, TaskRequestBuilder};
 use crate::miaospeed::task_types::{TaskRequest, TaskResult, new_task_id};
 use crate::state::AppState;
-
-// ---------------------------------------------------------------------------
-// BackendPinger
-// ---------------------------------------------------------------------------
-
-/// Measures reachability through the Miaospeed client.
-#[derive(Debug)]
-pub struct MiaoSpeedBackendPinger {
-    pub(crate) default_invoker: String,
-}
-
-impl BackendPinger for MiaoSpeedBackendPinger {
-    fn ping(&self, slave: &koipy_core::config::ParsedSlave) -> (i64, String) {
-        let Some(ms) = crate::miaospeed::task_types::miaospeed_slave(slave) else {
-            return (0, "N/A".to_string());
-        };
-        let mut slave = ms.clone();
-        slave.invoker = Some(super::request::resolve_invoker(ms, &self.default_invoker));
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                // handler 同步上下文：借多线程 runtime 阻塞等待（app 使用
-                // rt-multi-thread，block_in_place 可用）。
-                tokio::task::block_in_place(|| {
-                    handle.block_on(async move { MiaoSpeedSlavePinger::ping_slave(&slave).await })
-                })
-            }
-            Err(_) => (0, "N/A".to_string()),
-        }
-    }
-}
-
-/// ping 的异步本体（供异步调用方直接复用）。
-#[derive(Debug)]
-pub struct MiaoSpeedSlavePinger;
-
-impl MiaoSpeedSlavePinger {
-    pub async fn ping_slave(slave: &MiaoSpeedSlave) -> (i64, String) {
-        // isalive 语义：用 Ping 矩阵构造一次请求，测 RTT + 版本。
-        let request = koipy_core::miaospeed::SlaveRequest {
-            Options: koipy_core::miaospeed::SlaveRequestOptions {
-                Filter: String::new(),
-                Matrices: vec![koipy_core::miaospeed::SlaveRequestMatrixEntry::ping()],
-            },
-            Basics: koipy_core::miaospeed::SlaveRequestBasics {
-                ID: String::new(),
-                Slave: String::new(),
-                SlaveName: String::new(),
-                Invoker: slave.invoker.clone().unwrap_or_default(),
-                Version: String::new(),
-            },
-            ..Default::default()
-        };
-        let metadata = BackendRunMetadata { index: 0, total: 1 };
-        let Ok(client) = MiaoSpeedClientForPing::new(slave.clone(), request, Vec::new(), metadata) else {
-            return (0, "N/A".to_string());
-        };
-        client.ping().await
-    }
-}
-
-use crate::miaospeed::client::MiaoSpeedClient as MiaoSpeedClientForPing;
 
 // ---------------------------------------------------------------------------
 // TaskExecutor

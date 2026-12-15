@@ -325,7 +325,7 @@ pub async fn run(
                         let hub = state.cron_hub();
                         let (edit_pending, edit_dropped) = hub.edit_queue.stats();
                         let (delete_pending, delete_dropped) = hub.delete_queue.stats();
-                        tracing::info!(active_tests = usage.chat + usage.guest, chat = usage.chat,
+                        tracing::debug!(edit_in_flight=hub.edit_queue.in_flight_count(),active_tests = usage.chat + usage.guest, chat = usage.chat,
                             guest = usage.guest, backend_runs = usage.backend, rss_bytes = usage.rss,
                             peak_rss_bytes = usage.peak_rss, cpu_time_seconds = usage.cpu_time.map(|cpu| cpu.as_secs_f64()),
                             edit_pending, edit_dropped, delete_pending, delete_dropped,
@@ -526,7 +526,9 @@ async fn handle_update(
                 }
             }
 
-            if state.deliver_pending_input(context.chat_id, context.text.clone()) {
+            if (context.chat_id < 0 || context.sender_id == Some(context.chat_id))
+                && state.deliver_pending_input(context.chat_id, context.text.clone())
+            {
                 debug!(chat_id = context.chat_id, "消息已投递给等待中的输入通道");
                 return Ok(false);
             }
@@ -793,7 +795,7 @@ fn context_from_message(message: &grammers_client::message::Message) -> MessageC
     MessageContext {
         chat_id: message.peer_id().bot_api_dialog_id_unchecked(),
         sender_id: message.sender_id().and_then(|id: PeerId| id.bare_id()),
-        sender_username: None,
+        sender_username: message.sender().and_then(|p| p.username()).map(str::to_owned),
         message_id: message.id(),
         text: message.text().to_string(),
         chat_kind,
@@ -1258,16 +1260,21 @@ async fn send_action(
             let job_state = std::sync::Arc::clone(state);
             let job_ops = ops::TelegramOps::new(client.clone(), mode);
             tokio::spawn(async move {
-                // `run_check_job` 全同步（ping 走 block_on、绘图是纯 CPU），必须离开
-                // async worker 线程，否则会把 runtime 的 worker 占满。
-                let blocking_state = std::sync::Arc::clone(&job_state);
-                let blocking_job = job;
+                let blocking_state = job_state.clone();
                 let finished = tokio::task::spawn_blocking(move || {
-                    // job 的 `slot` 随闭包结束 drop → 体检名额释放。
-                    crate::command::impls::sub::run_check_job(&blocking_state, &blocking_job)
+                    crate::command::impls::sub::run_check_with_progress(&blocking_state, &job, |text| {
+                        blocking_state
+                            .cron_hub()
+                            .edit_queue
+                            .put(chat_id, bot_msg_id, text, 0, None);
+                    })
                 })
                 .await;
-
+                job_state
+                    .cron_hub()
+                    .edit_queue
+                    .finish_message(chat_id, bot_msg_id)
+                    .await;
                 match finished {
                     Ok(actions) => {
                         deliver_check_result(&job_ops, &job_state, chat_id, bot_msg_id, reply_to, actions).await;
@@ -1448,7 +1455,9 @@ pub(crate) async fn run_selected_task_job(
         crate::cache::store_slave_request(creator, &request);
     }
     let execution = executor.execute(&mut request, koipy_core::VERSION, &invoker).await;
-    state.cron_hub().edit_queue.finish_message(chat_id, bot_msg_id).await;
+    if !state.cron_hub().edit_queue.finish_message(chat_id, bot_msg_id).await {
+        return;
+    }
     let mut result = match execution {
         Ok(result) => result,
         Err(err) => {

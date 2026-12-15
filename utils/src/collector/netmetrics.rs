@@ -35,6 +35,22 @@ pub fn finalize_metrics(
     name: &str,
     timestamp: &str,
 ) -> NetworkMetrics {
+    if rtts.is_empty() {
+        let mut metrics = NetworkMetrics::na();
+        metrics.id = sid.unwrap_or("").to_string();
+        metrics.timestamp = timestamp.to_owned();
+        metrics.name = name.to_owned();
+        metrics.failed_samples = if failed_attempts == 0 {
+            num_samples as i64
+        } else {
+            failed_attempts as i64
+        };
+        metrics.packet_loss = 100.0;
+        return metrics;
+    }
+    let mut sorted = rtts.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let median_rtt = (sorted[(sorted.len() - 1) / 2] + sorted[sorted.len() / 2]) / 2.0;
     let avg_rtt = mean(rtts);
     let status = classify_status(avg_rtt);
     let jitter_values: Vec<f64> = rtts.windows(2).map(|pair| (pair[1] - pair[0]).abs()).collect();
@@ -48,7 +64,9 @@ pub fn finalize_metrics(
         avg_rtt,
         max_rtt: rtts.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
         url_test: -1.0,
-        packet_loss: crate::types::subinfo::py_round1((failed_attempts as f64 / num_samples as f64) * 100.0),
+        packet_loss: crate::types::subinfo::py_round1(
+            (failed_attempts as f64 / (rtts.len() + failed_attempts) as f64) * 100.0,
+        ),
         jitter: if jitter_values.is_empty() {
             0.0
         } else {
@@ -62,7 +80,8 @@ pub fn finalize_metrics(
             0.0
         },
         percentile_95_rtt: percentile_95(rtts),
-        unsupported: None,
+        median_rtt,
+        ..NetworkMetrics::na()
     }
 }
 
@@ -75,28 +94,50 @@ pub async fn measure_network_metrics(
     sid: Option<&str>,
     name: Option<&str>,
 ) -> NetworkMetrics {
+    sample_endpoint(
+        host,
+        port,
+        num_samples,
+        Duration::from_secs_f64(timeout),
+        sid,
+        name,
+        Duration::from_millis(100),
+        MAX_CONSECUTIVE_FAILURES,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn sample_endpoint(
+    host: &str,
+    port: u16,
+    num_samples: usize,
+    timeout: Duration,
+    sid: Option<&str>,
+    name: Option<&str>,
+    interval: Duration,
+    max_failures: usize,
+) -> NetworkMetrics {
     let name = name.map_or_else(|| format!("{host}:{port}"), str::to_string);
     let mut rtts: Vec<f64> = Vec::new();
     let mut failed_attempts = 0usize;
     let mut consecutive_failures = 0usize;
 
-    for _ in 0..num_samples {
+    for index in 0..num_samples {
+        if index > 0 && !interval.is_zero() {
+            tokio::time::sleep(interval).await;
+        }
         let start = std::time::Instant::now();
-        match tokio::time::timeout(Duration::from_secs_f64(timeout), TcpStream::connect((host, port))).await {
+        match tokio::time::timeout(timeout, TcpStream::connect((host, port))).await {
             Ok(Ok(writer)) => {
                 drop(writer);
-                let mut current_rtt = start.elapsed().as_secs_f64() * 1000.0;
-                if current_rtt > 1.0 {
-                    current_rtt = current_rtt.trunc();
-                }
-                rtts.push(current_rtt);
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                rtts.push(start.elapsed().as_secs_f64() * 1000.0);
                 consecutive_failures = 0;
             }
             _ => {
                 failed_attempts += 1;
                 consecutive_failures += 1;
-                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                if consecutive_failures >= max_failures {
                     break;
                 }
                 continue;
@@ -105,19 +146,6 @@ pub async fn measure_network_metrics(
     }
 
     let timestamp = Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-    if rtts.is_empty() {
-        let mut metrics = NetworkMetrics::na();
-        metrics.id = sid.unwrap_or("").to_string();
-        metrics.timestamp = timestamp;
-        metrics.name = name;
-        metrics.failed_samples = if failed_attempts == 0 {
-            num_samples as i64
-        } else {
-            failed_attempts as i64
-        };
-        metrics.packet_loss = 100.0;
-        return metrics;
-    }
     finalize_metrics(&rtts, failed_attempts, num_samples, sid, &name, &timestamp)
 }
 
@@ -168,6 +196,7 @@ mod tests {
         let rtts: Vec<f64> = (1..=10).map(f64::from).collect();
         let m = finalize_metrics(&rtts, 0, 10, Some("id1"), "node", "2026-10-08T00:00:00");
         assert_eq!(m.avg_rtt, 5.5);
+        assert_eq!(m.median_rtt, 5.5);
         assert_eq!(m.min_rtt, 1.0);
         assert_eq!(m.max_rtt, 10.0);
         assert_eq!(m.status, NetworkStatus::ALIVE);
@@ -178,6 +207,7 @@ mod tests {
         assert!((m.std_dev_rtt - 3.0276503540974917).abs() < 1e-9);
         // sorted[9] = 10
         assert_eq!(m.percentile_95_rtt, 10.0);
+        assert_eq!(m.median_rtt, 5.5);
         assert_eq!(m.version, "N/A");
         assert_eq!(m.url_test, -1.0);
         assert!(m.is_present());
@@ -197,6 +227,6 @@ mod tests {
         let m = finalize_metrics(&[5.0], 1, 10, None, "n", "t");
         assert_eq!(m.std_dev_rtt, 0.0);
         assert_eq!(m.jitter, 0.0);
-        assert_eq!(m.packet_loss, 10.0);
+        assert_eq!(m.packet_loss, 50.0);
     }
 }

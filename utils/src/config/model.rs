@@ -412,6 +412,7 @@ cfg_struct! {
         compress: bool = false,
         invert: bool = false,
         save: bool = true,
+        cornerRadius: u32 = 24,
         /// Enable Rust render memory sampling and peak tracking.
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         memoryMonitor: bool = false,
@@ -523,6 +524,14 @@ impl MiaoSpeedSlave {
 cfg_struct! {
     pub struct HealtCheckCfg {
         numSamples: i64 = 10,
+        concurrency: i64 = 16,
+        sampleInterval: i64 = 100,
+        connectTimeout: i64 = 3000,
+        pingTimeout: i64 = 10000,
+        pingRetries: i64 = 1,
+        maxConsecutiveFailures: i64 = 3,
+        cacheTime: i64 = 60,
+        failureThreshold: i64 = 2,
         showStatusStyle: String = "default".to_string(),
         autoHideOnFailure: bool = false,
     }
@@ -815,6 +824,24 @@ impl KoiConfig {
         }
 
         let mut config: Self = serde_yaml::from_value(normalized.clone())?;
+        let h = &config.slaveConfig.healthCheck;
+        for (field, value, min, max) in [
+            ("numSamples", h.numSamples, 1, 1000),
+            ("concurrency", h.concurrency, 1, 128),
+            ("sampleInterval", h.sampleInterval, 0, 60000),
+            ("connectTimeout", h.connectTimeout, 1, 300000),
+            ("pingTimeout", h.pingTimeout, 1, 300000),
+            ("pingRetries", h.pingRetries, 0, 5),
+            ("maxConsecutiveFailures", h.maxConsecutiveFailures, 1, 1000),
+            ("cacheTime", h.cacheTime, 0, 86400),
+            ("failureThreshold", h.failureThreshold, 1, 1000),
+        ] {
+            if !(min..=max).contains(&value) {
+                return Err(crate::Error::Config(format!(
+                    "slaveConfig.healthCheck.{field}: {min}..{max}"
+                )));
+            }
+        }
         config.post_load(&normalized);
         config.raw_config = Some(raw_map);
         Ok(config)
@@ -1284,3 +1311,20 @@ impl WebApiCfg {
 }
 
 use crate::config::rename::{remove_none_values, rename_to_internal_deep, rename_to_yaml, to_compact_json};
+
+#[test]
+fn health_check_limits_and_corner_defaults() {
+    assert_eq!(KoiConfig::default().image.cornerRadius, 24);
+    for field in [
+        "concurrency: 0",
+        "pingRetries: 6",
+        "cacheTime: -1",
+        "failureThreshold: 0",
+    ] {
+        assert!(KoiConfig::from_yaml_str(&format!("slaveConfig:\n  healthCheck:\n    {field}")).is_err());
+    }
+    let cfg = KoiConfig::from_yaml_str("image: {cornerRadius: 0}\nslaveConfig: {healthCheck: {cacheTime: 0}}")
+        .expect("zero disables both settings");
+    assert_eq!(cfg.image.cornerRadius, 0);
+    assert_eq!(cfg.slaveConfig.healthCheck.cacheTime, 0);
+}

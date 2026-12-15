@@ -4,9 +4,9 @@ use koipy_core::config::{ParsedSlave, SlaveConfig};
 
 use super::{getargs, lang_text, parse_url_simple};
 use crate::command::{Action, MessageContext};
-use crate::miaospeed::executor::MiaoSpeedBackendPinger;
 use crate::perf::{RenderSource, RenderTimer};
 use crate::state::AppState;
+use koipy_core::types::ipcheck::{NetworkMetricResult, NetworkMetrics};
 
 /// Fetches and displays subscription traffic and expiry details.
 pub fn subinfo(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
@@ -89,163 +89,56 @@ fn output_type_of(cmd_opt: &serde_json::Value) -> String {
         .to_lowercase()
 }
 
-/// Caches the most recent text report.
-fn check_time_cache() -> &'static std::sync::Mutex<Vec<(f64, String)>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(f64, String)>>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+fn health_summary(state: &AppState, metrics: &[NetworkMetrics]) -> String {
+    let retried = metrics.iter().filter(|m| m.retries > 0).count();
+    let recovered = metrics.iter().filter(|m| m.retries > 0 && m.available()).count();
+    let total = metrics.len();
+    let available = metrics.iter().filter(|m| m.available()).count();
+    let offline = metrics
+        .iter()
+        .filter(|m| !m.available() && m.status == koipy_core::types::ipcheck::NetworkStatus::DEAD)
+        .count();
+    let abnormal = total - available - offline;
+    format!(
+        "\n✅ {available}/{total}  ⚠️ {abnormal}  ❌ {offline}  🔁 {} {retried}  ✅ {} {recovered}",
+        lang_text(state, "health_retried"),
+        lang_text(state, "health_recovered")
+    )
 }
 
-fn now_secs() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
-
-/// Reuses the cached report for regular users and for admins within ten seconds.
-fn cached_check_text(ctx: &MessageContext, state: &AppState) -> Option<String> {
-    let (t1, alive) = {
-        let guard = check_time_cache().lock().unwrap_or_else(|p| p.into_inner());
-        guard.last().cloned()?
-    };
-    let cached = format!("{alive}\n\n{t1}{}", lang_text(state, "ws_info5"));
-    let sender = ctx.sender_id.unwrap_or(-1);
-    let is_admin = crate::filters::is_admin_actor(&state.config().admin, sender, ctx.sender_username.as_deref());
-    if !is_admin {
-        return Some(cached);
-    }
-    let elapsed = now_secs() - t1;
-    if elapsed < 10.0 {
-        let remain = (10.0 - elapsed) as i64;
-        return Some(format!(
-            "{cached}\n{}{remain}{}",
-            lang_text(state, "ws_info6"),
-            lang_text(state, "ws_info7"),
-        ));
-    }
-    None
-}
-
-fn store_check_text(text: String) {
-    let mut guard = check_time_cache().lock().unwrap_or_else(|p| p.into_inner());
-    guard.push((now_secs(), text));
-}
-
-/// Formats backend health checks as a text report.
-fn build_text_report(state: &AppState, slaves: &[ParsedSlave], results: &[(i64, String)]) -> String {
-    let ws_info = lang_text(state, "ws_info");
-    let colon = lang_text(state, "colon");
-    let mut ok_lines = Vec::new();
-    let mut fail_lines = Vec::new();
-    for (slave, (latency, version)) in slaves.iter().zip(results.iter()) {
-        if !matches!(slave, ParsedSlave::MiaoSpeed(_)) {
+fn build_text_report(state: &AppState, metrics: &[NetworkMetrics]) -> String {
+    let pack = state.language();
+    let reason = |code: &str| koipy_core::export::metrics_draw::failure_label(&pack, code);
+    let mut text = String::new();
+    for (alive, key) in [(true, "ws_info3"), (false, "ws_info4")] {
+        let group: Vec<_> = metrics.iter().filter(|m| m.available() == alive).collect();
+        if !alive && group.is_empty() {
             continue;
         }
-        let comment = slave_comment(slave);
-        let id = slave_id(slave).unwrap_or_default();
-        let line = format!("{ws_info}{comment}({version}){colon}`{id}`");
-        if *latency > 0 {
-            ok_lines.push(line);
-        } else {
-            fail_lines.push(line);
-        }
-    }
-    let mut text = format!(
-        "{}{}{} \n\n{}",
-        lang_text(state, "ws_info3"),
-        ok_lines.len(),
-        lang_text(state, "ws_info10"),
-        ok_lines.join("\n"),
-    );
-    if !fail_lines.is_empty() {
         text.push_str(&format!(
-            "\n\n{}{}{} \n\n{}",
-            lang_text(state, "ws_info4"),
-            fail_lines.len(),
-            lang_text(state, "ws_info10"),
-            fail_lines.join("\n"),
+            "{}{}{}\n",
+            lang_text(state, key),
+            group.len(),
+            lang_text(state, "ws_info10")
         ));
+        for m in group {
+            let detail = if alive {
+                NetworkMetrics::format_ms(m.url_test)
+            } else {
+                reason(&m.error)
+            };
+            text.push_str(&format!(
+                "{} {} ({}) `{}` {}",
+                m.status, m.name, m.version, m.id, detail
+            ));
+            if m.retries > 0 {
+                text.push_str(&format!(" 🔁{} ({})", m.retries, reason(&m.first_error)));
+            }
+            text.push('\n');
+        }
     }
-    text.push('\n');
+    text.push_str(&health_summary(state, metrics));
     text
-}
-
-/// Collects backend measurements for a health report.
-fn build_metric_result(
-    state: &AppState,
-    slaves: &[ParsedSlave],
-    results: &[(i64, String)],
-    probe_tcp: bool,
-) -> koipy_core::types::ipcheck::NetworkMetricResult {
-    use koipy_core::types::ipcheck::{NetworkMetricResult, NetworkMetrics};
-
-    let health = state.config().slaveConfig.healthCheck.numSamples.max(1) as usize;
-    let unsupported = lang_text(state, "NetworkMetrics_unsupported");
-    let mut metrics = Vec::new();
-    let mut slaves_json = Vec::new();
-
-    for (slave, (latency, version)) in slaves.iter().zip(results.iter()) {
-        slaves_json.push(slave_json(slave));
-        let Some(ms) = crate::miaospeed::task_types::miaospeed_slave(slave) else {
-            continue;
-        };
-        let address = ms.address.clone().unwrap_or_default();
-        let slave_id_text = ms.id.clone().unwrap_or_default();
-        let mut metric = if probe_tcp
-            && !ms.is_reverse()
-            && let Some((host, port)) = parse_host_port(&address)
-        {
-            measure_sync(&host, port, health, &slave_id_text, &ms.comment)
-        } else {
-            let mut placeholder = NetworkMetrics::na();
-            placeholder.mark_unsupported(&unsupported);
-            placeholder.status = koipy_core::collector::netmetrics::classify_status(*latency as f64).to_string();
-            placeholder
-        };
-        metric.id = slave_id_text;
-        metric.name = ms.comment.clone();
-        metric.url_test = *latency as f64;
-        metric.version = version.clone();
-        metrics.push(metric);
-    }
-
-    NetworkMetricResult {
-        metrics,
-        slaves: slaves_json,
-    }
-}
-
-/// 同步等待一次网络测量（handler 是同步上下文，借多线程 runtime）。
-fn measure_sync(
-    host: &str,
-    port: u16,
-    num_samples: usize,
-    sid: &str,
-    name: &str,
-) -> koipy_core::types::ipcheck::NetworkMetrics {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => tokio::task::block_in_place(|| {
-            handle.block_on(koipy_core::collector::netmetrics::measure_network_metrics(
-                host,
-                port,
-                num_samples,
-                5.0,
-                Some(sid),
-                Some(name),
-            ))
-        }),
-        Err(_) => koipy_core::types::ipcheck::NetworkMetrics::na(),
-    }
-}
-
-/// Splits a backend address into host and port.
-fn parse_host_port(address: &str) -> Option<(String, u16)> {
-    let idx = address.rfind(':')?;
-    if idx == 0 {
-        return None;
-    }
-    let port = address[idx + 1..].parse::<u16>().ok()?;
-    Some((address[..idx].to_string(), port))
 }
 
 fn slave_json(slave: &ParsedSlave) -> serde_json::Value {
@@ -314,20 +207,38 @@ pub fn checkslaves(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         });
     let output = output_type_of(&cmd_opt);
 
-    // 1) 文本形态且已有体检结果 → 按 `should_refresh_check_time` 决定是否直接回缓存。
-    if output == "text"
-        && let Some(cached) = cached_check_text(ctx, state)
-    {
-        return vec![Action::plain(cached)];
+    let config = state.config();
+    let Ok(ws_slave) = resolve_ws_slaves(&config.slaveConfig, include, exclude, slaveid.as_deref()) else {
+        return vec![Action::plain(lang_text(state, "health_options"))];
+    };
+    if ws_slave.is_empty() {
+        return vec![Action::plain(lang_text(state, "health_no_match"))];
     }
-
+    if output == "text" {
+        let admin = crate::filters::is_admin_actor(
+            &config.admin,
+            ctx.sender_id.unwrap_or(-1),
+            ctx.sender_username.as_deref(),
+        );
+        let ttl = config.slaveConfig.healthCheck.cacheTime;
+        let cached = crate::cache::health_cache().snapshot(if admin { ttl.min(10) } else { ttl });
+        let hits: Option<Vec<_>> = ws_slave
+            .iter()
+            .map(|s| {
+                cached
+                    .metrics
+                    .iter()
+                    .find(|m| Some(m.id.as_str()) == slave_id(s))
+                    .cloned()
+            })
+            .collect();
+        if let Some(metrics) = hits {
+            return vec![Action::plain(build_text_report(state, &metrics))];
+        }
+    }
     let Some(slot) = try_acquire_check_slot() else {
         return vec![Action::plain(lang_text(state, "ws_info8"))];
     };
-
-    // Telegram sends the progress prompt so the job can use its message ID.
-    let config = state.config();
-    let ws_slave = resolve_ws_slaves(&config.slaveConfig, include, exclude, slaveid.as_deref());
 
     // 名额随 job 一起交给后台任务，任务结束（含 panic 展开）时释放。
     vec![Action::CheckSlaves(crate::command::CheckSlavesJob {
@@ -384,37 +295,51 @@ impl Drop for CheckSlot {
 
 /// Runs the health check and delivers the requested report format.
 pub fn run_check_job(state: &AppState, job: &crate::command::CheckSlavesJob) -> Vec<Action> {
-    let pinger = MiaoSpeedBackendPinger {
-        default_invoker: state.default_invoker(),
-    };
-    let measured_at = std::time::Instant::now();
-    let results: Vec<(i64, String)> = job.slaves.iter().map(|s| pinger.ping(s)).collect();
-    let measure_secs = measured_at.elapsed().as_secs() as i64;
+    run_check_with_progress(state, job, |_| {})
+}
 
+pub(crate) fn run_check_with_progress(
+    state: &AppState,
+    job: &crate::command::CheckSlavesJob,
+    progress: impl FnMut(String),
+) -> Vec<Action> {
+    let started = std::time::Instant::now();
+    let config = state.config();
+    let health = &config.slaveConfig.healthCheck;
+    let invoker = state.default_invoker();
+    let unsupported = lang_text(state, "NetworkMetrics_unsupported");
+    let task = crate::miaospeed::health::check(
+        &job.slaves,
+        health,
+        &invoker,
+        &unsupported,
+        job.output != "text",
+        progress,
+    );
+    let mut metrics = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.block_on(task),
+        Err(_) => match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt.block_on(task),
+            Err(_) => return vec![Action::plain(lang_text(state, "ws_info13"))],
+        },
+    };
+    crate::cache::health_cache().record(&mut metrics, health.cacheTime);
+    let result = NetworkMetricResult {
+        metrics,
+        slaves: job.slaves.iter().map(slave_json).collect(),
+    };
+    let measure_secs = started.elapsed().as_secs() as i64;
     let mut actions = Vec::new();
-    let result = build_metric_result(state, &job.slaves, &results, job.output != "text");
-    if !result.metrics.is_empty() {
-        crate::cache::store_check_slave(&result);
-    }
     match job.output.as_str() {
-        "text" => {
-            let text = build_text_report(state, &job.slaves, &results);
-            store_check_text(text.clone());
-            actions.push(Action::plain(text));
-        }
+        "text" => actions.push(Action::plain(build_text_report(state, &result.metrics))),
         _ => {
-            if result.metrics.is_empty() {
-                tracing::warn!("Checkslaves: no backend in the slave list, falling back to text");
-                actions.push(Action::plain(build_text_report(state, &job.slaves, &results)));
-                return actions;
-            }
             if job.output == "json" {
                 actions.push(Action::SendDocument {
                     source: crate::command::DocumentSource::Bytes {
                         data: result.to_json().into_bytes(),
                         name: "checkslaves_results.json".to_string(),
                     },
-                    caption: Some(lang_text(state, "checkslaves_report")),
+                    caption: Some(lang_text(state, "checkslaves_report") + &health_summary(state, &result.metrics)),
                     delete_after_secs: None,
                 });
             } else {
@@ -422,7 +347,7 @@ pub fn run_check_job(state: &AppState, job: &crate::command::CheckSlavesJob) -> 
                     Some((png, size)) => actions.push(Action::SendImage {
                         data: png,
                         name: "checkslaves.png".to_string(),
-                        caption: Some(lang_text(state, "checkslaves_report")),
+                        caption: Some(lang_text(state, "checkslaves_report") + &health_summary(state, &result.metrics)),
                         delete_after_secs: None,
                         force_document: koipy_core::export::requires_document(
                             Some(size),
@@ -431,7 +356,7 @@ pub fn run_check_job(state: &AppState, job: &crate::command::CheckSlavesJob) -> 
                         ),
                     }),
                     // 字体或资源缺失时退化为文本。
-                    None => actions.push(Action::plain(build_text_report(state, &job.slaves, &results))),
+                    None => actions.push(Action::plain(build_text_report(state, &result.metrics))),
                 }
             }
         }
@@ -439,50 +364,37 @@ pub fn run_check_job(state: &AppState, job: &crate::command::CheckSlavesJob) -> 
     actions
 }
 
-/// Measures backend reachability for health reports.
-pub trait BackendPinger: Send + Sync {
-    fn ping(&self, slave: &ParsedSlave) -> (i64, String);
-}
-
-/// Resolves the WebSocket backends to check.
-pub fn resolve_ws_slaves(
-    slave_config: &SlaveConfig,
+fn resolve_ws_slaves(
+    config: &SlaveConfig,
     include: &str,
     exclude: &str,
     slaveid: Option<&str>,
-) -> Vec<ParsedSlave> {
-    let slaves = slave_config.parsed_slaves();
-
-    let mut selected: Vec<ParsedSlave> = Vec::new();
-    if !include.is_empty() {
-        selected = filter_by_comment(&slaves, include);
-    }
-    if !exclude.is_empty() {
-        let excluded = filter_by_comment(&slaves, exclude);
-        selected.retain(|s| !excluded.iter().any(|e| same_slave(e, s)));
-    }
-    if let Some(slaveid) = slaveid.filter(|s| !s.is_empty()) {
-        let ids: Vec<&str> = slaveid.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-        let mut picked: Vec<ParsedSlave> = Vec::new();
-        for sid in ids {
-            if let Some(matched) = slaves.iter().find(|s| slave_id(s) == Some(sid))
-                && !picked.iter().any(|p| same_slave(p, matched))
-            {
-                picked.push(matched.clone());
-            }
+) -> Result<Vec<ParsedSlave>, regex::Error> {
+    let compile = |p: &str| {
+        if p.is_empty() {
+            Ok(None)
+        } else {
+            regex::Regex::new(p).map(Some)
         }
-        if !picked.is_empty() {
-            selected = picked;
-        }
-    }
-
-    if selected.is_empty() {
-        selected = slaves
-            .into_iter()
-            .filter(|s| matches!(s, ParsedSlave::MiaoSpeed(_)))
-            .collect();
-    }
-    selected
+    };
+    let allow = compile(include)?;
+    let deny = compile(exclude)?;
+    let ids: Vec<_> = slaveid
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    Ok(config
+        .parsed_slaves()
+        .into_iter()
+        .filter(|s| {
+            matches!(s, ParsedSlave::MiaoSpeed(_))
+                && (ids.is_empty() || slave_id(s).is_some_and(|id| ids.contains(&id)))
+                && allow.as_ref().is_none_or(|r| r.is_match(slave_comment(s)))
+                && deny.as_ref().is_none_or(|r| !r.is_match(slave_comment(s)))
+        })
+        .collect())
 }
 
 /// Checks whether two entries refer to the same backend.
@@ -492,22 +404,6 @@ pub(crate) fn same_slave(a: &ParsedSlave, b: &ParsedSlave) -> bool {
         (ParsedSlave::AiohttpWs(x), ParsedSlave::AiohttpWs(y)) => x.id == y.id,
         _ => false,
     }
-}
-
-/// Filters backends by matching their comments against a pattern.
-fn filter_by_comment(slaves: &[ParsedSlave], pattern: &str) -> Vec<ParsedSlave> {
-    let regex = regex::Regex::new(pattern).ok();
-    slaves
-        .iter()
-        .filter(|s| {
-            let comment = slave_comment(s);
-            match &regex {
-                Some(re) => re.is_match(comment),
-                None => comment.contains(pattern),
-            }
-        })
-        .cloned()
-        .collect()
 }
 
 fn slave_comment(slave: &ParsedSlave) -> &str {
@@ -557,23 +453,10 @@ mod tests {
         AppState::new(config, builtin_language())
     }
 
-    /// `/checkslave(s)` 全链路测试的串行锁 + 全局状态重置。
-    ///
-    /// `checkslaves` 读写两个**进程级**静态：`check_time_cache()`（文本报告缓存）与
-    /// `safe_lock()`（并发互斥）。cargo test 默认多线程并发跑测试，这两个全局量会
-    /// 让不同测试互相干扰，表现为「偶发」失败：
-    ///
-    /// - 别人存过缓存 → 本测试走 `cached_check_text` 提前返回，拿不到 JSON 文档；
-    /// - 别人正持锁 → `try_lock` 失败，只回「正在检查中」，同样没有 JSON。
-    ///
-    /// 这类失败与网络无关（测试没有 tokio runtime，`ping` 恒为 `(0, "N/A")`）。
-    /// 所以每次进测试先拿串行锁（保证同一时刻只有一个测试在用全局状态），
-    /// 并把缓存清空（保证起点确定）。`safe_lock` 是同步锁且持锁区间内不含
-    /// `await`，前一测试退出作用域即释放，串行化后不会再被 `try_lock` 拒。
     fn checkslaves_guard() -> std::sync::MutexGuard<'static, ()> {
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-        check_time_cache().lock().unwrap_or_else(|p| p.into_inner()).clear();
+        crate::cache::health_cache().record(&mut [], 0);
         guard
     }
 
@@ -651,23 +534,14 @@ mod tests {
         );
         let config = KoiConfig::from_yaml_str(yaml).expect("配置解析失败");
 
-        // include 命中 US
-        let picked = resolve_ws_slaves(&config.slaveConfig, "US", "", None);
-        assert_eq!(picked.len(), 2);
-        // include+exclude 组合：US 里排除 HK（无交集时仍是 include 结果）
-        let picked = resolve_ws_slaves(&config.slaveConfig, "US", "US-01", None);
-        assert_eq!(picked.len(), 1);
-        assert_eq!(slave_id(&picked[0]), Some("s3"));
-        // An exclusion alone leaves the selection empty and triggers the default backend list.
-        let picked = resolve_ws_slaves(&config.slaveConfig, "", "US", None);
-        assert_eq!(picked.len(), 2);
-        // slaveid 精确选择
-        let picked = resolve_ws_slaves(&config.slaveConfig, "", "", Some("s2"));
-        assert_eq!(picked.len(), 1);
-        assert_eq!(slave_id(&picked[0]), Some("s2"));
-        // 无筛选：回退为全部 miaospeed 类型
-        let picked = resolve_ws_slaves(&config.slaveConfig, "", "", None);
-        assert_eq!(picked.len(), 2);
+        let select = |include, exclude, id| resolve_ws_slaves(&config.slaveConfig, include, exclude, id).unwrap();
+        assert_eq!(select("US", "", None).len(), 1);
+        assert!(select("US", "US-01", None).is_empty());
+        assert_eq!(slave_id(&select("", "US", None)[0]), Some("s2"));
+        assert!(select("US", "", Some("s2")).is_empty());
+        assert!(select("", "", Some("unknown")).is_empty());
+        assert!(resolve_ws_slaves(&config.slaveConfig, "[", "", None).is_err());
+        assert_eq!(select("", "", None).len(), 2);
     }
 
     /// Executes a backend check job.
@@ -700,7 +574,7 @@ mod tests {
     fn checkslaves_accepts_single_slave_option() {
         let _guard = checkslaves_guard();
         let st = state_with(
-            "user: [2]\nslaveConfig:\n  slaves:\n    - id: s1\n      type: miaospeed\n      comment: US-01\n      address: 'a:1'\n    - id: s2\n      type: miaospeed\n      comment: HK-01\n      address: 'b:2'\n",
+            "user: [2]\nslaveConfig:\n  slaves:\n    - id: s1\n      type: miaospeed\n      comment: US-01\n      address: '127.0.0.1:1'\n    - id: s2\n      type: miaospeed\n      comment: HK-01\n      address: '127.0.0.1:2'\n",
         );
         let actions = run_job(&st, checkslaves(&ctx(2, "/checkslaves?slave=s2&output=json"), &st));
         let doc = actions
@@ -723,16 +597,18 @@ mod tests {
     fn checkslaves_text_updates_selector_visibility() {
         let _guard = checkslaves_guard();
         let st = state_with(
-            "slaveConfig:\n  healthCheck:\n    autoHideOnFailure: true\n  slaves:\n    - {id: text-check, type: miaospeed, address: 'localhost:1', token: t, comment: Test}\n",
+            "slaveConfig:\n  healthCheck:\n    autoHideOnFailure: true\n    failureThreshold: 1\n  slaves:\n    - {id: text-check, type: miaospeed, address: 'localhost:1', token: t, comment: Test}\n",
         );
         let config = st.config();
-        let slaves = config.slaveConfig.parsed_slaves();
-        let success = build_metric_result(&st, &slaves, &[(12, String::new())], false);
-        crate::cache::store_check_slave(&success);
+        let mut success = NetworkMetrics {
+            id: "text-check".into(),
+            url_test: 12.0,
+            ..Default::default()
+        };
         assert_eq!(crate::query::visible_slaves(&config).len(), 1);
         run_job(&st, checkslaves(&ctx(2, "/checkslave?output=text"), &st));
         assert!(crate::query::visible_slaves(&config).is_empty());
-        crate::cache::store_check_slave(&success);
+        crate::cache::health_cache().record(std::slice::from_mut(&mut success), 60);
         assert_eq!(crate::query::visible_slaves(&config).len(), 1);
     }
 
@@ -849,17 +725,5 @@ mod tests {
         assert_eq!(output_type_of(&serde_json::json!({})), "image");
         assert_eq!(output_type_of(&serde_json::json!({ "output": " TEXT " })), "text");
         assert_eq!(output_type_of(&serde_json::json!({ "output": "json" })), "json");
-    }
-
-    #[test]
-    fn host_port_parsing_matches_probe_endpoint() {
-        assert_eq!(parse_host_port("1.2.3.4:443"), Some(("1.2.3.4".to_string(), 443)));
-        assert_eq!(parse_host_port("[::1]:8443"), Some(("[::1]".to_string(), 8443)));
-        assert_eq!(parse_host_port("nohostport"), None);
-        assert_eq!(
-            parse_host_port(":443"),
-            None,
-            "缺 host 视为非法（原版 probe_endpoint 同）"
-        );
     }
 }

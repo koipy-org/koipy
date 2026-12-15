@@ -14,7 +14,7 @@ use koipy_core::config::model::Rule;
 use koipy_core::types::items::BuiltinItemPresetCatalog;
 
 use crate::command::ChatKind;
-use crate::command::impls::rule::{owner_of, print_rule};
+use crate::command::impls::rule::{menu_text, print_rule};
 
 use crate::error::Result;
 use crate::query::router::CallbackRoute;
@@ -58,6 +58,46 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
         }
     };
 
+    if matches!(
+        route,
+        CallbackRoute::RuleSettingPage { .. }
+            | CallbackRoute::RuleSetting { .. }
+            | CallbackRoute::RuleNew
+            | CallbackRoute::RuleClose
+    ) {
+        let Some(msg) = message else {
+            let _ = query.answer().send().await;
+            return Ok(false);
+        };
+        let sender = query.sender_id().bare_id().unwrap_or_default();
+        let username = query.sender().and_then(|p| p.username()).map(str::to_owned);
+        let initiator = msg
+            .get_reply()
+            .await
+            .ok()
+            .flatten()
+            .and_then(|m| m.sender_id())
+            .and_then(|id| id.bare_id());
+        let actor = RuleActor { id: sender, username };
+        if !actor.authorized(state, initiator) {
+            let _ = query
+                .answer()
+                .alert(lang_or!(state, "rule3", "❌无权操作"))
+                .send()
+                .await;
+            return Ok(false);
+        }
+        let peer = query.sender_ref().await.ok().flatten();
+        let _ = query.answer().send().await;
+        let state = state.clone();
+        let client = client.clone();
+        tokio::spawn(async move {
+            if let Err(error) = rule_callback(&client, &state, &msg, actor, peer, route).await {
+                warn!(%error,"Rule callback failed");
+            }
+        });
+        return Ok(false);
+    }
     let selection_key = message.as_ref().map(selection_cache_key);
     let result: Result<()> = match (&route, &message, &selection_key) {
         (CallbackRoute::KeyboardClose, Some(msg), key) => {
@@ -111,24 +151,6 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
         (CallbackRoute::CfgDel, Some(msg), _) => cfg_del(state, msg).await,
         (CallbackRoute::CfgEdit, Some(msg), _) => cfg_edit(client, state, msg).await,
         (CallbackRoute::LangSelect { code }, Some(msg), _) => lang_callback(state, msg, code).await,
-        (CallbackRoute::RuleSettingPage { page }, Some(msg), _) => {
-            let sender = query.sender_id().bare_id().unwrap_or_default();
-            let owner = owner_of(state, sender);
-            let names = visible_rule_names(&state.config().rules, owner);
-            let board = rule_list_board(&state.language(), &names, *page);
-            let text = msg.text().to_string();
-            msg.edit(parsed_input(state, &text).reply_markup(markup_from_buttons(&board)))
-                .await
-                .map_err(crate::Error::from)
-        }
-        (CallbackRoute::RuleSetting { action, name }, Some(msg), _) => {
-            let sender = query.sender_id().bare_id().unwrap_or_default();
-            rule_setting(state, msg, sender, action.as_deref(), name.as_deref()).await
-        }
-        (CallbackRoute::RuleNew, Some(msg), _) => {
-            let sender = query.sender_id().bare_id().unwrap_or_default();
-            rule_new_callback(state, msg, sender).await
-        }
         (CallbackRoute::ScriptPage { page }, Some(msg), Some(key)) => {
             let mut cache = state.selection_cache(key).unwrap_or_default();
             cache.page = Some(*page);
@@ -321,6 +343,10 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
             let chat_id = msg.peer_id().bot_api_dialog_id_unchecked();
             let message_id = i64::from(msg.id());
             let resolved_task_id = crate::cache::resolve_task_id_for_message(chat_id, message_id);
+            if !state.cron_hub().edit_queue.finish_message(chat_id, msg.id()).await {
+                let _ = query.answer().send().await;
+                return Ok(false);
+            }
             let outcome = crate::query::stopspeed::stop_task_for_message(
                 chat_id,
                 message_id,
@@ -397,40 +423,129 @@ fn chat_kind_of(msg: &grammers_client::message::Message) -> ChatKind {
     }
 }
 
-/// Waits for a text reply from the selected user.
-async fn listen_for_text(
-    state: &Arc<AppState>,
-    msg: &grammers_client::message::Message,
-    prompt: &str,
-) -> Option<String> {
-    let chat_id = msg.peer_id().bot_api_dialog_id_unchecked();
-    let rx = state.register_pending_input(chat_id);
-    let _ = msg.reply(parsed_input(state, prompt)).await;
-    match tokio::time::timeout(RULE_INPUT_TIMEOUT, rx).await {
-        Ok(Ok(text)) => {
-            let text = text.trim();
-            if text == "/cancel" {
-                None
-            } else {
-                Some(text.to_string())
-            }
-        }
-        _ => {
-            state.clear_pending_input(chat_id);
-            None
+struct RuleActor {
+    id: i64,
+    username: Option<String>,
+}
+impl RuleActor {
+    fn authorized(&self, state: &AppState, initiator: Option<i64>) -> bool {
+        let cfg = state.config();
+        self.id > 0
+            && Some(self.id) == initiator
+            && crate::filters::is_member_actor(&cfg.admin, &cfg.user, self.id, self.username.as_deref())
+    }
+    fn owner(&self, state: &AppState) -> i64 {
+        if crate::filters::is_admin_actor(&state.config().admin, self.id, self.username.as_deref()) {
+            RULE_ADMIN_CODE
+        } else {
+            self.id
         }
     }
 }
 
-/// `rule_callback`：查看 / 编辑 / 删除。
-async fn rule_setting(
+struct RuleDialog<'a> {
+    client: &'a Client,
+    state: &'a AppState,
+    msg: &'a grammers_client::message::Message,
+    actor: RuleActor,
+    peer: Option<grammers_client::session::types::PeerRef>,
+}
+impl RuleDialog<'_> {
+    async fn ask(&self, prompt: &str, first: bool) -> Option<String> {
+        let state = self.state;
+        let id = self.actor.id;
+        if !self.actor.authorized(state, Some(id)) {
+            return None;
+        }
+        let Some(rx) = state.register_pending_input(id) else {
+            let _ = self
+                .msg
+                .reply(parsed_input(state, &lang_or!(state, "rule_busy", "已有输入请求")))
+                .await;
+            return None;
+        };
+        let sent = match self.peer {
+            Some(peer) => self.client.send_message(peer, parsed_input(state, prompt)).await.ok(),
+            None => None,
+        };
+        let Some(sent) = sent else {
+            drop(rx);
+            state.clear_pending_input(id);
+            let _ = self
+                .msg
+                .reply(parsed_input(
+                    state,
+                    &lang_or!(state, "rule_dm_failed", "请先私聊机器人"),
+                ))
+                .await;
+            return None;
+        };
+        if first && chat_kind_of(self.msg) != ChatKind::Private {
+            let _ = self
+                .msg
+                .reply(parsed_input(state, &lang_or!(state, "rule_dm_sent", "请查看私聊")))
+                .await;
+        }
+        let text = match tokio::time::timeout(RULE_INPUT_TIMEOUT, rx).await {
+            Ok(Ok(text)) => text,
+            _ => {
+                state.clear_pending_input(id);
+                let _ = sent
+                    .reply(parsed_input(state, &lang_or!(state, "timeout1", "操作超时")))
+                    .await;
+                return None;
+            }
+        };
+        if !self.actor.authorized(state, Some(id)) {
+            let _ = sent
+                .reply(parsed_input(state, &lang_or!(state, "rule3", "❌无权操作")))
+                .await;
+            return None;
+        }
+        if text.trim() == "/cancel" || text.trim().is_empty() {
+            let _ = sent
+                .reply(parsed_input(state, &lang_or!(state, "rule_cancelled", "已取消")))
+                .await;
+            return None;
+        }
+        Some(text.trim().to_owned())
+    }
+}
+
+async fn rule_callback(
+    client: &Client,
     state: &Arc<AppState>,
     msg: &grammers_client::message::Message,
-    sender_id: i64,
-    action: Option<&str>,
-    name: Option<&str>,
+    actor: RuleActor,
+    peer: Option<grammers_client::session::types::PeerRef>,
+    route: CallbackRoute,
 ) -> Result<()> {
-    let owner = owner_of(state, sender_id);
+    let dialog = RuleDialog {
+        client,
+        state,
+        msg,
+        actor,
+        peer,
+    };
+    match route {
+        CallbackRoute::RuleClose => msg.delete().await.map_err(crate::Error::from),
+        CallbackRoute::RuleSettingPage { page } => {
+            let names = visible_rule_names(&state.config().rules, dialog.actor.owner(state));
+            let board = rule_list_board(&state.language(), &names, page);
+            msg.edit(parsed_input(state, &menu_text(state, names.is_empty())).reply_markup(markup_from_buttons(&board)))
+                .await
+                .map_err(crate::Error::from)
+        }
+        CallbackRoute::RuleNew => rule_new_callback(&dialog).await,
+        CallbackRoute::RuleSetting { action, name } => rule_setting(&dialog, action.as_deref(), name.as_deref()).await,
+        _ => Ok(()),
+    }
+}
+
+async fn rule_setting(dialog: &RuleDialog<'_>, action: Option<&str>, name: Option<&str>) -> Result<()> {
+    let state = dialog.state;
+    let msg = dialog.msg;
+    let owner = dialog.actor.owner(state);
     let Some(name) = name.filter(|value| !value.is_empty()) else {
         msg.reply(parsed_input(state, &lang_or!(state, "rule8", "❌未找到该规则")))
             .await
@@ -476,7 +591,7 @@ async fn rule_setting(
         }
         Some("edit") => {
             let prompt = lang_or!(state, "rule_set_value", "请发送新的URL，发送 /cancel 取消");
-            let Some(value) = listen_for_text(state, msg, &prompt).await else {
+            let Some(value) = dialog.ask(&prompt, true).await else {
                 return Ok(());
             };
             let Some(url) = crate::command::impls::parse_url_simple(&value) else {
@@ -489,9 +604,18 @@ async fn rule_setting(
                 return Ok(());
             };
             let mut config = (*state.config()).clone();
-            if let Some(rule) = config.rules.iter_mut().find(|rule| rule.name.as_deref() == Some(name)) {
-                rule.url = Some(url);
-            }
+            let owner = dialog.actor.owner(state);
+            let Some(current) = config.rules.iter_mut().find(|r| {
+                r.name.as_deref() == Some(name)
+                    && r.owner == rule.owner
+                    && (owner == RULE_ADMIN_CODE || r.owner == Some(owner))
+            }) else {
+                msg.reply(parsed_input(state, &lang_or!(state, "rule3", "❌无权操作")))
+                    .await
+                    .map_err(crate::Error::from)?;
+                return Ok(());
+            };
+            current.url = Some(url);
             match state.commit_config(config) {
                 Ok(()) => {
                     let text = print_rule(state, name, owner, chat_kind_of(msg));
@@ -527,14 +651,12 @@ async fn rule_setting(
     }
 }
 
-/// `rule_new_callback`：依次询问名称与 URL，校验后落盘。
-async fn rule_new_callback(
-    state: &Arc<AppState>,
-    msg: &grammers_client::message::Message,
-    sender_id: i64,
-) -> Result<()> {
+async fn rule_new_callback(dialog: &RuleDialog<'_>) -> Result<()> {
+    let state = dialog.state;
+    let msg = dialog.msg;
+    let sender_id = dialog.actor.id;
     let prompt = lang_or!(state, "rule_new_name_prompt", "请发送规则名称，发送 /cancel 取消");
-    let Some(name) = listen_for_text(state, msg, &prompt).await else {
+    let Some(name) = dialog.ask(&prompt, true).await else {
         return Ok(());
     };
     if crate::query::rule_selector::BUILDIN_RULES.contains(&name.as_str()) {
@@ -558,7 +680,7 @@ async fn rule_new_callback(
         return Ok(());
     }
     let prompt = lang_or!(state, "rule_new_url_prompt", "请发送规则的URL，发送 /cancel 取消");
-    let Some(value) = listen_for_text(state, msg, &prompt).await else {
+    let Some(value) = dialog.ask(&prompt, false).await else {
         return Ok(());
     };
     let Some(url) = crate::command::impls::parse_url_simple(&value) else {
@@ -571,6 +693,15 @@ async fn rule_new_callback(
         return Ok(());
     };
     let mut config = (*state.config()).clone();
+    if config.rules.iter().any(|r| r.name.as_deref() == Some(&name)) {
+        msg.reply(parsed_input(
+            state,
+            &lang_or!(state, "rule_name_exists", "规则名称已存在"),
+        ))
+        .await
+        .map_err(crate::Error::from)?;
+        return Ok(());
+    }
     config.rules.push(Rule {
         name: Some(name.clone()),
         url: Some(url),
@@ -691,12 +822,15 @@ async fn cfg_edit(client: &Client, state: &Arc<AppState>, msg: &grammers_client:
         return Ok(());
     };
     let chat_id = msg.peer_id().bot_api_dialog_id_unchecked();
-    let receiver = state.register_pending_input(chat_id);
+    let Some(receiver) = state.register_pending_input(chat_id) else {
+        return Ok(());
+    };
 
     let prompt = lang
         .get_or("set_value2", "⏳ 请在60秒内输入新的值，按 /cancel 取消")
         .to_string();
     let Some(peer) = msg.peer_ref().await.ok().flatten() else {
+        drop(receiver);
         state.clear_pending_input(chat_id);
         return Ok(());
     };
@@ -1040,6 +1174,19 @@ async fn edit_or_reply(
 mod tests {
     use super::*;
     use crate::miaospeed::task_types::{Task, TaskRequest};
+
+    #[test]
+    fn rule_menu_requires_the_original_author_and_current_permissions() {
+        let mut cfg = koipy_core::config::KoiConfig::default();
+        cfg.admin.push(7.into());
+        let app = AppState::new(cfg, crate::state::builtin_language());
+        let actor = RuleActor { id: 7, username: None };
+        assert!(actor.authorized(&app, Some(7)));
+        assert!(!actor.authorized(&app, Some(8)));
+        assert!(!actor.authorized(&app, None));
+        app.replace_config(Default::default());
+        assert!(!actor.authorized(&app, Some(7)));
+    }
 
     #[test]
     fn invite_owner_uses_task_creator_instead_of_group_chat() {

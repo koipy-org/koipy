@@ -192,22 +192,8 @@ pub fn load_slave_request(creator: i64) -> Option<TaskRequest> {
     cache.get(&creator.to_string()).cloned()
 }
 
-/// Returns the latest backend health report.
-pub fn latest_check_slave() -> Option<koipy_core::types::ipcheck::NetworkMetricResult> {
-    let cache = PROCESS_CACHES
-        .check_slave
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.get(CheckSlaveCache::UNIQ_KEY).cloned()
-}
-
-/// Caches the latest backend health report.
-pub fn store_check_slave(result: &koipy_core::types::ipcheck::NetworkMetricResult) {
-    let mut cache = PROCESS_CACHES
-        .check_slave
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.insert(CheckSlaveCache::UNIQ_KEY, result.clone());
+pub fn health_cache() -> std::sync::MutexGuard<'static, CheckSlaveCache> {
+    PROCESS_CACHES.check_slave.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // ---------------------------------------------------------------------------
@@ -372,7 +358,7 @@ mod tests {
     #[test]
     fn process_caches_global_is_reachable() {
         // 只读访问，确认单例可初始化。
-        assert!(lock(&PROCESS_CACHES.check_slave).is_empty());
+        assert!(health_cache().snapshot(0).metrics.is_empty());
     }
 
     #[test]

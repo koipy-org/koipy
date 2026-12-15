@@ -214,7 +214,7 @@ pub fn render_result_image(
                 TopoDraw::render(&cfg, &export_lang, &font, &inbound, &outbound)
                     .map_err(|e| format!("拓扑图渲染失败: {e}"))?
             };
-            return finish(canvas, size, &config.image.pixelThreshold);
+            return finish(canvas, size, &config.image);
         }
         RenderKind::KoiPro => {
             let table = info_table_from_data(&result.data);
@@ -241,7 +241,7 @@ pub fn render_result_image(
     };
 
     let size = canvas.size();
-    finish(canvas, size, &config.image.pixelThreshold)
+    finish(canvas, size, &config.image)
 }
 
 /// Render a result image and emit render performance metrics.
@@ -289,13 +289,15 @@ fn table_of(data: &Map<String, Value>, key: &str) -> InfoTable {
 fn finish(
     canvas: koipy_core::export::Canvas,
     size: (u32, u32),
-    pixel_threshold: &str,
+    image: &koipy_core::config::model::ImageCfg,
 ) -> Result<RenderedImage, String> {
-    let bytes = canvas.to_png().map_err(|e| format!("PNG 编码失败: {e}"))?;
+    let bytes = canvas
+        .report_png(image.cornerRadius)
+        .map_err(|e| format!("PNG 编码失败: {e}"))?;
     Ok(RenderedImage {
         bytes,
         size,
-        force_document: koipy_core::export::requires_document(Some(size), false, pixel_threshold),
+        force_document: koipy_core::export::requires_document(Some(size), false, &image.pixelThreshold),
     })
 }
 

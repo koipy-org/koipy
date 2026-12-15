@@ -70,7 +70,9 @@ pub async fn run_task_job(
         crate::cache::store_slave_request(creator, &plan.request);
     }
     let execution = executor.execute(&mut plan.request, koipy_core::VERSION, &invoker).await;
-    state.cron_hub().edit_queue.finish_message(chat_id, bot_msg_id).await;
+    if !state.cron_hub().edit_queue.finish_message(chat_id, bot_msg_id).await {
+        return;
+    }
     let mut result = match execution {
         Ok(result) => result,
         Err(err) => {

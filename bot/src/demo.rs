@@ -209,7 +209,9 @@ pub fn render_demo_png(config: &KoiConfig, resources_dir: &Path) -> Result<Vec<u
         .map_err(|e| e.to_string())?;
     let canvas = draw.render().map_err(|e| e.to_string())?;
     let size = canvas.size();
-    let png = canvas.to_png().map_err(|e| e.to_string())?;
+    let png = canvas
+        .report_png(config.image.cornerRadius)
+        .map_err(|e| e.to_string())?;
     timer.finish(size, nodenum, png.len());
     Ok(png)
 }

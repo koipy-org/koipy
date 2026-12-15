@@ -4,6 +4,7 @@ pub mod client;
 pub mod connections;
 pub mod domain;
 pub mod executor;
+pub(crate) mod health;
 pub mod job;
 pub mod progress;
 pub mod publishing;

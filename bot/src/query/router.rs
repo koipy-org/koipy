@@ -11,9 +11,13 @@ pub enum CallbackRoute {
     /// 取消：编辑为取消文案（`/api/cancel`）。
     Cancel,
     /// 脚本勾选切换（`/api/script<名字>` 传统拼接）。
-    ScriptToggle { name: String },
+    ScriptToggle {
+        name: String,
+    },
     /// 脚本翻页（`koipy:/api/script/page/<n>`）。
-    ScriptPage { page: i64 },
+    ScriptPage {
+        page: i64,
+    },
     /// 脚本确认（`/api/script?action=ok`）。
     ScriptOk,
     /// 「本页提交」锁定当前页（`/api/script?action=okpage`）。
@@ -35,21 +39,33 @@ pub enum CallbackRoute {
     /// 存活检测（`/api/alive`）。
     Alive,
     /// 排序选择（`/api/sort/<key>`）。
-    Sort { key: String },
+    Sort {
+        key: String,
+    },
     /// 单后端选择（`koipy:/api/gsid?c=<id>`）。
-    SlaveSelect { slave_id: String },
+    SlaveSelect {
+        slave_id: String,
+    },
     /// 单后端翻页（`koipy:/api/s/page/<n>`）。
-    SlavePage { page: i64 },
+    SlavePage {
+        page: i64,
+    },
     /// 多选后端（`koipy:/api/sm/gsid?c=<id>`）。
-    SlaveMultiToggle { slave_id: String },
+    SlaveMultiToggle {
+        slave_id: String,
+    },
     /// 多选翻页（`koipy:/api/sm/page/<n>`）。
-    SlaveMultiPage { page: i64 },
+    SlaveMultiPage {
+        page: i64,
+    },
     /// 多选确认（`/api/sm/ok`）。
     SlaveMultiOk,
     /// 选择确认（`/api/ok`）。
     SelectOk,
     /// 规则列表翻页（`/api/rule?page=<n>`）。
-    RuleSettingPage { page: i64 },
+    RuleSettingPage {
+        page: i64,
+    },
     /// 规则项查看 / 编辑 / 删除（`/api/rule?name=<name>&action=<action>`）。
     RuleSetting {
         action: Option<String>,
@@ -57,10 +73,15 @@ pub enum CallbackRoute {
     },
     /// 新建规则（`/api/rule/new`）。
     RuleNew,
+    RuleClose,
     /// 配置浏览翻页（`koipy:/api/config/page/<n>`）。
-    CfgPage { page: i64 },
+    CfgPage {
+        page: i64,
+    },
     /// 配置浏览进入子项（`koipy:/api/config?c=<index>`）。
-    CfgContent { index: usize },
+    CfgContent {
+        index: usize,
+    },
     /// 配置返回上一级（`/api/config/comeback`）。
     CfgComeback,
     /// 「仅重载」确认（`/api/config/reload`，不落盘）。
@@ -74,7 +95,9 @@ pub enum CallbackRoute {
     /// 编辑配置项（`/api/config/edit`）。
     CfgEdit,
     /// 语言选择（`koipy:/api/lang?code=<code>`）。
-    LangSelect { code: String },
+    LangSelect {
+        code: String,
+    },
     /// 许可证说明（`/api/license/about`）。
     LicenseAbout,
     /// `/demo` 的示例图（`/api/demo/image`）。
@@ -86,7 +109,9 @@ pub enum CallbackRoute {
     /// guest 内联流程路由。
     Guest(GuestRoute),
     /// 未知路由。
-    Unknown { data: String },
+    Unknown {
+        data: String,
+    },
 }
 
 /// guest 内联流程（`/api/g/...`）。
@@ -133,6 +158,7 @@ pub fn route_str(raw: &str) -> CallbackRoute {
         Api::HIJACK => return CallbackRoute::Hijack,
         Api::ALIVE => return CallbackRoute::Alive,
         Api::SELECT_OK => return CallbackRoute::SelectOk,
+        Api::RULE_CLOSE => return CallbackRoute::RuleClose,
         Api::RULE_NEW => return CallbackRoute::RuleNew,
         Api::SLAVE_MULTI_OK => return CallbackRoute::SlaveMultiOk,
         Api::CFG_RELOAD => return CallbackRoute::CfgReload,

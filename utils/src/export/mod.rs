@@ -47,15 +47,10 @@ pub(crate) fn finalize_tail(canvas: &mut Canvas, invert: bool, compress: bool) {
     }
 }
 
-/// 画布 → PNG 字节。
-pub(crate) fn canvas_to_png(canvas: Canvas) -> Result<Rendered> {
+fn canvas_to_png(canvas: Canvas, radius: u32) -> Result<Rendered> {
     let size = canvas.size();
-    let rgb = canvas.to_rgb();
-    let mut buf = std::io::Cursor::new(Vec::new());
-    rgb.write_to(&mut buf, image::ImageFormat::Png)
-        .map_err(|e| crate::Error::draw(format!("PNG 编码失败: {e}")))?;
     Ok(Rendered {
-        png: buf.into_inner(),
+        png: canvas.report_png(radius)?,
         size,
     })
 }
@@ -65,7 +60,7 @@ impl KoiDraw {
     pub fn render_png(&self) -> Result<Rendered> {
         let mut canvas = self.render()?;
         finalize_tail(&mut canvas, self.cfg.image.invert, self.cfg.image.compress);
-        canvas_to_png(canvas)
+        canvas_to_png(canvas, self.cfg.image.cornerRadius)
     }
 }
 
@@ -74,7 +69,7 @@ impl ProDraw {
     pub fn render_png(&self) -> Result<Rendered> {
         let mut canvas = self.render()?;
         finalize_tail(&mut canvas, self.inner.cfg.image.invert, false);
-        canvas_to_png(canvas)
+        canvas_to_png(canvas, self.cfg.image.cornerRadius)
     }
 }
 

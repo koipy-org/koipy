@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::types::ipcheck::NetworkMetricResult;
+use crate::types::ipcheck::{NetworkMetricResult, NetworkMetrics};
 
 // ---------------------------------------------------------------------------
 // 时钟
@@ -269,7 +269,7 @@ impl<K: Eq + Clone, V, C: Clock> TimedBoundedCache<K, V, C> {
 /// Stores the most recent backend health report.
 #[derive(Debug, Clone)]
 pub struct CheckSlaveCache {
-    inner: LastUpdatedOrderedMap<String, NetworkMetricResult>,
+    inner: LastUpdatedOrderedMap<String, (Instant, NetworkMetrics)>,
 }
 
 impl Default for CheckSlaveCache {
@@ -279,25 +279,44 @@ impl Default for CheckSlaveCache {
 }
 
 impl CheckSlaveCache {
-    /// Shared key for the latest health report.
-    pub const UNIQ_KEY: &'static str = "latest";
-
     pub fn new() -> Self {
         Self {
-            inner: LastUpdatedOrderedMap::new(99),
+            inner: LastUpdatedOrderedMap::new(4096),
         }
     }
 
-    pub fn insert(&mut self, key: impl Into<String>, value: NetworkMetricResult) {
-        self.inner.insert(key.into(), value);
+    pub fn record(&mut self, metrics: &mut [NetworkMetrics], ttl: i64) {
+        if ttl <= 0 {
+            self.inner.clear();
+            return;
+        }
+        let now = Instant::now();
+        for metric in metrics {
+            if metric.id.is_empty() {
+                continue;
+            }
+            let previous = self.inner.get(&metric.id).map_or(0, |(_, m)| m.consecutive_failures);
+            metric.consecutive_failures = if metric.counts_as_failure() {
+                previous.saturating_add(1)
+            } else {
+                0
+            };
+            self.inner.insert(metric.id.clone(), (now, metric.clone()));
+        }
     }
 
-    pub fn get(&self, key: &str) -> Option<&NetworkMetricResult> {
-        self.inner.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| v)
-    }
-
-    pub fn contains(&self, key: &str) -> bool {
-        self.inner.iter().any(|(k, _)| k.as_str() == key)
+    pub fn snapshot(&self, ttl: i64) -> NetworkMetricResult {
+        let ttl = std::time::Duration::from_secs(ttl.clamp(0, 86400) as u64);
+        let metrics = self
+            .inner
+            .iter()
+            .filter(|(_, (time, _))| time.elapsed() < ttl)
+            .map(|(_, (_, m))| m.clone())
+            .collect();
+        NetworkMetricResult {
+            metrics,
+            slaves: Vec::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -603,22 +622,38 @@ mod tests {
     // --- CheckSlaveCache ---
 
     #[test]
-    fn check_slave_cache_uses_uniq_key_and_capacity_99() {
+    fn health_records_are_independent_and_count_rounds() {
         let mut cache = CheckSlaveCache::new();
-        assert!(!cache.contains(CheckSlaveCache::UNIQ_KEY));
-        cache.insert(CheckSlaveCache::UNIQ_KEY, NetworkMetricResult::default());
-        assert!(cache.contains(CheckSlaveCache::UNIQ_KEY));
-        assert!(cache.get(CheckSlaveCache::UNIQ_KEY).is_some());
-
-        // 容量 99：写第 100 个不同键时淘汰最旧。
-        for i in 0..99 {
-            cache.insert(format!("k{i}"), NetworkMetricResult::default());
+        let mut a = NetworkMetrics {
+            id: "a".into(),
+            retries: 2,
+            ..Default::default()
+        };
+        let b = NetworkMetrics {
+            id: "b".into(),
+            url_test: 0.12,
+            ..Default::default()
+        };
+        cache.record(&mut [a.clone(), b], 60);
+        cache.record(std::slice::from_mut(&mut a), 60);
+        assert_eq!(a.consecutive_failures, 2);
+        assert_eq!(cache.snapshot(60).metrics.len(), 2);
+        assert!(cache.snapshot(0).metrics.is_empty());
+        cache.inner.get_mut(&"b".to_string()).expect("cached metric").0 -= std::time::Duration::from_secs(61);
+        let fresh = cache.snapshot(60);
+        assert_eq!(fresh.metrics.len(), 1);
+        assert_eq!(fresh.metrics[0].id, "a");
+        for reason in ["busy", "configuration"] {
+            a.error = reason.into();
+            cache.record(std::slice::from_mut(&mut a), 60);
+            assert_eq!(a.consecutive_failures, 0);
         }
-        assert_eq!(cache.len(), 99);
-        cache.insert("overflow", NetworkMetricResult::default());
-        assert_eq!(cache.len(), 99, "容量上限恒为 99");
-        assert!(!cache.contains(CheckSlaveCache::UNIQ_KEY), "最旧的键应被淘汰");
-        assert!(cache.contains("overflow"));
+        a.error.clear();
+        a.url_test = 0.01;
+        cache.record(std::slice::from_mut(&mut a), 60);
+        assert_eq!(a.consecutive_failures, 0);
+        cache.record(&mut [], 0);
+        assert!(cache.is_empty());
     }
 
     // --- TaskSessionRepository ---
