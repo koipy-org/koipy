@@ -100,6 +100,19 @@ cargo build --release --locked -p koipy
 
 `--check-config` 在本地检查配置，`--probe` 登录 Telegram 后退出，不消费消息。两项通过后，运行最后一条命令，让机器人保持在线。
 
+**Docker（Linux AMD64 / ARM64）**
+
+将上面配置好的 `config.yaml` 放到 `./data/`，确保容器用户（UID 1000）可读写该目录。将 `DOCKERHUB_USERNAME` 替换为镜像发布账号。
+
+```bash
+IMAGE=DOCKERHUB_USERNAME/koipy:rust
+docker pull "$IMAGE"
+docker run --rm -v "$PWD/data:/app/data" "$IMAGE" --check-config
+docker run -d --name koipy --restart unless-stopped -v "$PWD/data:/app/data" "$IMAGE"
+```
+
+`rust` 分支推送、该分支的手动构建和 Git 标签推送会在 Release 发布成功后更新 `:rust`。发布仓库需配置 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN` 两个 Actions Secrets。也可在仓库根目录运行 `docker build -t koipy:rust .` 从源码构建。
+
 ### 4. 生成第一份报告
 
 1. 私聊机器人发送 `/demo`，检查字体、图标和图片显示。

@@ -205,67 +205,52 @@ jobs:
           RELEASE_ID: ${{ needs.version.outputs.release_id }}
         run: gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false
 
-  # docker:
-  #   needs: version
-  #   if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-  #   strategy:
-  #     fail-fast: false
-  #     matrix:
-  #       include:
-  #         - os: ubuntu-24.04
-  #           arch: amd64
-  #         - os: ubuntu-24.04-arm
-  #           arch: arm64
-  #   runs-on: ${{ matrix.os }}
-  #   steps:
-  #     - uses: actions/checkout@v4
+  docker:
+    needs: [version, publish]
+    if: github.ref == 'refs/heads/rust' || (github.event_name == 'push' && github.ref_type == 'tag')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    concurrency: docker-koipy-rust
+    steps:
+      - uses: actions/checkout@v4
 
-  #     - uses: docker/setup-buildx-action@v3
+      - name: Verify and extract Linux release binaries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          mkdir -p docker-bin/{amd64,arm64}
+          cd docker-bin
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern 'koipy-*-unknown-linux-musl.tar.gz*'
+          for arch in amd64 arm64; do
+            case "$arch" in
+              amd64) cpu=x86_64 ;;
+              arm64) cpu=aarch64 ;;
+            esac
+            archives=(koipy-*-"$cpu"-unknown-linux-musl.tar.gz)
+            [[ ${#archives[@]} == 1 && -f "${archives[0]}" ]]
+            archive=${archives[0]}
+            sha256sum --check "$archive.sha256"
+            tar -xzf "$archive" -C "$arch" --strip-components=1 "${archive%.tar.gz}/koipy"
+          done
 
-  #     # Authenticate with Docker Hub before pushing the images.
-  #     - uses: docker/login-action@v3
-  #       with:
-  #         username: ${{ secrets.DOCKERHUB_USERNAME }}
-  #         password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-  #     - name: Set build metadata
-  #       shell: bash
-  #       run: |
-  #         echo "KOIPY_BUILD_TIME=$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
-
-  #     # Publish architecture-specific images for the versioned and latest manifests.
-  #     - uses: docker/build-push-action@v6
-  #       with:
-  #         context: .
-  #         push: true
-  #         platforms: linux/${{ matrix.arch }}
-  #         tags: ${{ secrets.DOCKERHUB_USERNAME }}/koipy:${{ matrix.arch }}
-  #         build-args: |
-  #           KOIPY_COMMIT=${{ github.sha }}
-  #           KOIPY_BUILD_TIME=${{ env.KOIPY_BUILD_TIME }}
-
-  # docker-manifest:
-  #   needs: [version, docker]
-  #   if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-  #   runs-on: ubuntu-24.04
-  #   steps:
-  #     - uses: docker/setup-buildx-action@v3
-
-  #     - uses: docker/login-action@v3
-  #       with:
-  #         username: ${{ secrets.DOCKERHUB_USERNAME }}
-  #         password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-  #     - name: Create and push manifest
-  #       shell: bash
-  #       run: |
-  #         IMAGE="${{ secrets.DOCKERHUB_USERNAME }}/koipy"
-  #         TAG="${{ needs.version.outputs.tag }}"
-  #         docker manifest create "${IMAGE}:latest" \
-  #           --amend "${IMAGE}:amd64" \
-  #           --amend "${IMAGE}:arm64"
-  #         docker manifest push "${IMAGE}:latest"
-  #         docker manifest create "${IMAGE}:${TAG}" \
-  #           --amend "${IMAGE}:amd64" \
-  #           --amend "${IMAGE}:arm64"
-  #         docker manifest push "${IMAGE}:${TAG}"
+      - name: Publish multi-platform Rust image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/koipy:rust
+          labels: org.opencontainers.image.revision=${{ github.sha }}

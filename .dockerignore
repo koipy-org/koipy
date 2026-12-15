@@ -20,3 +20,12 @@ config.yaml.backup
 # 编辑器
 .idea/
 .vscode/
+
+# Exclude local data and downloaded runtime assets.
+data/
+.env
+config.yml
+config.yaml.tmp
+resources/emoji/
+resources/bun*
+resources/sub-store*

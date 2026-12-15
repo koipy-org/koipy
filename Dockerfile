@@ -1,51 +1,43 @@
 # syntax=docker/dockerfile:1
 
-# Build Koipy with Rust and run the binary in a slim Debian image.
-
-FROM rust:1-slim AS builder
-
+FROM rust:1-slim-bookworm AS builder
 WORKDIR /build
 
-# 构建期元数据注入：bot crate 的 option_env!("KOIPY_COMMIT") /
-# option_env!("KOIPY_BUILD_TIME") 会读入 /version 指令。
 ARG KOIPY_COMMIT=unknown
 ARG KOIPY_BUILD_TIME=unknown
-ENV KOIPY_COMMIT=${KOIPY_COMMIT} \
-    KOIPY_BUILD_TIME=${KOIPY_BUILD_TIME}
 
-# workspace 成员必须齐全才能解析 Cargo.toml（xtask 也要，哪怕不参与构建）。
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY app ./app
 COPY bot ./bot
 COPY utils ./utils
 COPY xtask ./xtask
+COPY resources ./resources
+RUN cargo build --release --locked -p koipy
 
-RUN cargo build --release -p koipy
-
-FROM debian:12-slim
-
+FROM debian:12-slim AS runtime
 RUN apt-get update && \
     apt-get install --no-install-recommends -y ca-certificates tzdata && \
-    apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* && \
+    useradd --uid 1000 --user-group --no-create-home koipy && \
+    install -d -o koipy -g koipy /app /app/data
 
-# 运行必需资源（字体 / emoji / scripts / localization / certs 等，约 42 MB）完整打进镜像。
-COPY --from=builder /build/target/release/koipy /app/koipy
-COPY resources /app/resources
-
-# Run the bot as an unprivileged user.
-RUN useradd --system --uid 1000 koipy && \
-    mkdir -p /app/data && \
-    chown -R koipy:koipy /app
-
-USER koipy
 WORKDIR /app
-
-ENV TZ=Asia/Shanghai \
-    LANG=C.UTF-8
-
-# 配置 / 日志 / 结果都放数据卷；config.yaml 由用户挂载进 /app/data/。
+COPY --chown=koipy:koipy resources /app/resources
+USER koipy
+ENV TZ=Asia/Shanghai LANG=C.UTF-8 \
+    KOIPY_DATA_DIR=/app/data KOIPY_RESOURCES_DIR=/app/resources
 VOLUME ["/app/data"]
 
-ENTRYPOINT ["/app/koipy"]
-CMD ["--data-dir", "/app/data", "--resources-dir", "/app/resources"]
+# Resolve relative resource paths in mounted configurations.
+ENTRYPOINT ["/bin/sh", "-ec", "if [ ! -e /app/data/resources ]; then ln -s /app/resources /app/data/resources; fi; exec /app/koipy \"$@\"", "koipy"]
+
+# CI reuses the verified musl binaries from this release.
+FROM runtime AS release
+ARG TARGETARCH
+COPY --chmod=755 docker-bin/${TARGETARCH}/koipy /app/koipy
+RUN ["/app/koipy", "--version"]
+
+# Local builds compile from source by default.
+FROM runtime AS local
+COPY --from=builder /build/target/release/koipy /app/koipy
+RUN ["/app/koipy", "--version"]
