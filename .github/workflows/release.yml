@@ -4,6 +4,11 @@ on:
   push:
     branches: ['**']
     tags: ['**']
+    paths-ignore:
+      - '**/*.md'
+      - '**/*.mdx'
+      - 'docs/**'
+      - '.github/assets/**'
   workflow_dispatch:
 
 concurrency:
