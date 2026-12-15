@@ -6,6 +6,10 @@ on:
     tags: ['**']
   workflow_dispatch:
 
+concurrency:
+  group: release-${{ github.ref_type == 'tag' && github.ref_name || 'preview' }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
@@ -28,13 +32,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           prerelease=true
-          tag="preview-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA:0:8}"
+          tag="preview"
+          name="Preview"
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
             prerelease=false
             tag="$GITHUB_REF_NAME"
+            name="$GITHUB_REF_NAME"
+          else
+            existing_release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq .id 2>/dev/null || true)
+            if [[ -n "$existing_release" ]]; then
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$existing_release"
+            fi
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" 2>/dev/null || true
           fi
           release=$(gh api "repos/$GITHUB_REPOSITORY/releases" \
-            -f tag_name="$tag" -f name="$tag" -f target_commitish="$GITHUB_SHA" \
+            -f tag_name="$tag" -f name="$name" -f target_commitish="$GITHUB_SHA" \
             -F draft=true -F prerelease="$prerelease" -F generate_release_notes=true)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           jq -r '"release_id=\(.id)", "upload_url=\(.upload_url | split("{")[0])"' <<< "$release" >> "$GITHUB_OUTPUT"
