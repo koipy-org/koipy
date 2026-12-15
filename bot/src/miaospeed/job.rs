@@ -65,7 +65,7 @@ pub async fn run_task_job(
         }
     }
 
-    let invoker = plan.request.task.creator.map(|id| id.to_string()).unwrap_or_default();
+    let invoker = state.default_invoker();
     if let Some(creator) = plan.request.task.creator {
         crate::cache::store_slave_request(creator, &plan.request);
     }

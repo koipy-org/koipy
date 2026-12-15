@@ -116,6 +116,10 @@ impl AppState {
         *self.bot_id.read().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    pub(crate) fn default_invoker(&self) -> String {
+        self.bot_id().map(|id| id.to_string()).unwrap_or_default()
+    }
+
     pub fn set_bot_id(&self, id: i64) {
         *self.bot_id.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id);
     }

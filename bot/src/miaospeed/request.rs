@@ -113,6 +113,15 @@ pub fn normalize_slave(slave: &MiaoSpeedSlave) -> MiaoSpeedSlave {
     normalized
 }
 
+pub(super) fn resolve_invoker(slave: &MiaoSpeedSlave, default_invoker: &str) -> String {
+    slave
+        .invoker
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_invoker)
+        .to_owned()
+}
+
 /// Constructs requests for Miaospeed backends.
 #[derive(Debug)]
 pub struct MiaoSpeedRequestFactory;
@@ -148,11 +157,7 @@ impl MiaoSpeedRequestFactory {
                 ID: task_request.task.site.clone(),
                 Slave: normalized_slave.id.clone().unwrap_or_default(),
                 SlaveName: normalized_slave.comment.clone(),
-                Invoker: normalized_slave
-                    .invoker
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| default_invoker.to_string()),
+                Invoker: resolve_invoker(&normalized_slave, default_invoker),
                 Version: app_version.to_string(),
             },
             Options: SlaveRequestOptions {
@@ -293,6 +298,29 @@ mod tests {
     #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn invoker_prefers_backend_override_then_logged_in_bot() {
+        let state = crate::state::AppState::new(Default::default(), crate::state::builtin_language());
+        let mut task = TaskRequest::default();
+        task.task.creator = Some(123);
+        assert_eq!(state.default_invoker(), "");
+        state.set_bot_id(9876543210);
+        for (index, (invoker, expected)) in [(Some("456"), "456"), (None, "9876543210"), (Some(""), "9876543210")]
+            .into_iter()
+            .enumerate()
+        {
+            let slave = MiaoSpeedSlave {
+                invoker: invoker.map(str::to_owned),
+                ..Default::default()
+            };
+            let built = MiaoSpeedRequestFactory
+                .build(&task, &slave, index, 3, "test", &state.default_invoker())
+                .unwrap();
+            assert_eq!(built.spec.request.Basics.Invoker, expected);
+        }
+        assert_eq!(task.task.creator, Some(123));
+    }
 
     #[test]
     fn matrix_rules_match_python_table() {

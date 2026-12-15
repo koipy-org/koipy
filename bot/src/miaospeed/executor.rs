@@ -21,14 +21,17 @@ use crate::state::AppState;
 
 /// Measures reachability through the Miaospeed client.
 #[derive(Debug)]
-pub struct MiaoSpeedBackendPinger;
+pub struct MiaoSpeedBackendPinger {
+    pub(crate) default_invoker: String,
+}
 
 impl BackendPinger for MiaoSpeedBackendPinger {
     fn ping(&self, slave: &koipy_core::config::ParsedSlave) -> (i64, String) {
         let Some(ms) = crate::miaospeed::task_types::miaospeed_slave(slave) else {
             return (0, "N/A".to_string());
         };
-        let slave = ms.clone();
+        let mut slave = ms.clone();
+        slave.invoker = Some(super::request::resolve_invoker(ms, &self.default_invoker));
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 // handler 同步上下文：借多线程 runtime 阻塞等待（app 使用

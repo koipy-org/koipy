@@ -1443,7 +1443,7 @@ pub(crate) async fn run_selected_task_job(
             return;
         }
     }
-    let invoker = request.task.creator.map(|id| id.to_string()).unwrap_or_default();
+    let invoker = state.default_invoker();
     if let Some(creator) = request.task.creator {
         crate::cache::store_slave_request(creator, &request);
     }

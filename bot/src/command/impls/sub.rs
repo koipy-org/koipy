@@ -381,7 +381,9 @@ impl Drop for CheckSlot {
 
 /// Runs the health check and delivers the requested report format.
 pub fn run_check_job(state: &AppState, job: &crate::command::CheckSlavesJob) -> Vec<Action> {
-    let pinger = MiaoSpeedBackendPinger;
+    let pinger = MiaoSpeedBackendPinger {
+        default_invoker: state.default_invoker(),
+    };
     let measured_at = std::time::Instant::now();
     let results: Vec<(i64, String)> = job.slaves.iter().map(|s| pinger.ping(s)).collect();
     let measure_secs = measured_at.elapsed().as_secs() as i64;

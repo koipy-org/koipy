@@ -469,7 +469,7 @@ async fn spawn_execution(client: Client, state: Arc<AppState>, handle: Arc<Mutex
             return;
         }
         let (sink, progress_worker) = InlineProgressSink::new(client.clone(), Arc::clone(&state), inline_id);
-        let invoker = request.task.creator.map(|id| id.to_string()).unwrap_or_default();
+        let invoker = state.default_invoker();
         let execution = executor
             .execute_with_sink(&mut request, koipy_core::VERSION, &invoker, Some(Arc::new(sink)))
             .await;
