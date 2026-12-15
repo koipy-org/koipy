@@ -230,6 +230,147 @@ impl Canvas {
         image::imageops::overlay(&mut self.img, src, x, y);
     }
 
+    /// Checks whether text is one of the health report status markers.
+    pub fn is_health_status(text: &str) -> bool {
+        matches!(text, "🟩" | "🟨" | "🟧" | "🧊" | "❌" | "🔴" | "⚠️" | "⚠" | "⏳")
+    }
+
+    /// Draws health status markers without external emoji assets.
+    pub fn draw_health_status(&mut self, x: i64, y: i64, status: &str, size: i64) -> bool {
+        if !Self::is_health_status(status) {
+            return false;
+        }
+        let size = size.clamp(12, 96);
+        let glyph = (size * 2 / 3).max(8);
+        let left = x + (size - glyph) / 2;
+        let top = y + 6 + (size - glyph) / 2;
+        let center = left + glyph / 2;
+        let color = match status {
+            "🟩" => [83, 173, 85],
+            "🟨" => [245, 190, 45],
+            "🟧" => [244, 145, 52],
+            "🧊" => [71, 171, 212],
+            "❌" => [232, 55, 69],
+            "🔴" => [225, 48, 65],
+            "⚠️" | "⚠" => [244, 174, 35],
+            _ => [224, 139, 43],
+        };
+        let thickness = (glyph / 7).max(2);
+        match status {
+            "🟩" | "🟨" | "🟧" => self.fill_rect(left, top, glyph, glyph, color, 255),
+            "🔴" => {
+                let radius = glyph / 2;
+                for dy in -radius..=radius {
+                    let dx = ((radius * radius - dy * dy).max(0) as f64).sqrt() as i64;
+                    self.fill_rect(center - dx, top + radius + dy, dx * 2 + 1, 1, color, 255);
+                }
+            }
+            "❌" => {
+                let inset = glyph / 5;
+                self.line(
+                    left + inset,
+                    top + inset,
+                    left + glyph - 1 - inset,
+                    top + glyph - 1 - inset,
+                    thickness,
+                    color,
+                );
+                self.line(
+                    left + glyph - 1 - inset,
+                    top + inset,
+                    left + inset,
+                    top + glyph - 1 - inset,
+                    thickness,
+                    color,
+                );
+            }
+            "⚠️" | "⚠" => {
+                for row in 0..glyph {
+                    let half = (row * glyph / 2) / glyph;
+                    let width = half * 2 + 1;
+                    self.fill_rect(center - half, top + glyph - 1 - row, width, 1, color, 255);
+                }
+                let mark = [105, 75, 28];
+                self.fill_rect(center - thickness / 2, top + glyph / 3, thickness, glyph / 4, mark, 255);
+                self.fill_rect(
+                    center - thickness / 2,
+                    top + glyph * 2 / 3,
+                    thickness,
+                    thickness,
+                    mark,
+                    255,
+                );
+            }
+            "🧊" => {
+                let mid_y = top + glyph / 2;
+                let inset = glyph / 7;
+                self.line(center, top + inset, center, top + glyph - 1 - inset, thickness, color);
+                self.line(left + inset, mid_y, left + glyph - 1 - inset, mid_y, thickness, color);
+                self.line(
+                    left + inset + 1,
+                    top + inset,
+                    left + glyph - 2,
+                    top + glyph - 1 - inset,
+                    thickness,
+                    color,
+                );
+                self.line(
+                    left + glyph - 2,
+                    top + inset,
+                    left + inset + 1,
+                    top + glyph - 1 - inset,
+                    thickness,
+                    color,
+                );
+            }
+            _ => {
+                let inset = glyph / 5;
+                self.line(left + inset, top + inset, center, top + glyph / 2, thickness, color);
+                self.line(
+                    left + glyph - 1 - inset,
+                    top + inset,
+                    center,
+                    top + glyph / 2,
+                    thickness,
+                    color,
+                );
+                self.line(
+                    center,
+                    top + glyph / 2,
+                    left + inset,
+                    top + glyph - 1 - inset,
+                    thickness,
+                    color,
+                );
+                self.line(
+                    center,
+                    top + glyph / 2,
+                    left + glyph - 1 - inset,
+                    top + glyph - 1 - inset,
+                    thickness,
+                    color,
+                );
+                self.line(
+                    left + inset,
+                    top + inset,
+                    left + glyph - 1 - inset,
+                    top + inset,
+                    thickness,
+                    color,
+                );
+                self.line(
+                    left + inset,
+                    top + glyph - 1 - inset,
+                    left + glyph - 1 - inset,
+                    top + glyph - 1 - inset,
+                    thickness,
+                    color,
+                );
+            }
+        }
+        true
+    }
+
     /// Fills a rectangular region.
     pub fn fill_rect(&mut self, x: i64, y: i64, w: i64, h: i64, rgb: [u8; 3], alpha: u8) {
         let (dw, dh) = (self.img.width() as i64, self.img.height() as i64);
@@ -602,6 +743,33 @@ mod tests {
         c.fill_rect(2, 2, 4, 4, [255, 0, 0], 255);
         assert_eq!(c.get_pixel(3, 3), [255, 0, 0, 255]);
         assert_eq!(c.get_pixel(1, 1), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn health_status_markers_draw_without_emoji_assets() {
+        let statuses = ["🟩", "🟨", "🟧", "🧊", "❌", "🔴", "⚠️", "⏳"];
+        let mut canvas = Canvas::new(320, 64, [255, 255, 255, 255]);
+        for (index, status) in statuses.iter().enumerate() {
+            assert!(Canvas::is_health_status(status));
+            assert!(canvas.draw_health_status(index as i64 * 40, 0, status, 32));
+        }
+        assert!(!canvas.draw_health_status(0, 0, "✅", 32));
+        assert!(canvas.img.pixels().any(|pixel| pixel.0[..3] != [255, 255, 255]));
+        for color in [
+            [83, 173, 85],
+            [245, 190, 45],
+            [244, 145, 52],
+            [71, 171, 212],
+            [232, 55, 69],
+            [225, 48, 65],
+            [244, 174, 35],
+            [224, 139, 43],
+        ] {
+            assert!(
+                canvas.img.pixels().any(|pixel| pixel.0[..3] == color),
+                "missing native status color {color:?}"
+            );
+        }
     }
 
     #[test]

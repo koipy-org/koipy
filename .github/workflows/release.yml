@@ -163,8 +163,7 @@ jobs:
           fi
 
           cp -r resources "dist/${NAME}/resources"
-          # resources/emoji（约 30 MB）不进产物：首次启动由 ensure_twemoji 按需下载。
-          # Docker 镜像不受影响（Dockerfile 单独 COPY resources）。
+          # resources/emoji is downloaded on first startup when needed.
           rm -rf "dist/${NAME}/resources/emoji"
           ls -lh "dist/${NAME}"
 

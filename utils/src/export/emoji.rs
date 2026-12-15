@@ -303,22 +303,47 @@ impl EmojiSource {
 /// Download location for the Twemoji archive.
 pub const TWEMOJI_DOWNLOAD_URL: &str = "https://github.com/twitter/twemoji/archive/refs/tags/v14.0.2.zip";
 
-/// Installs Twemoji assets when they are missing.
+const MIN_TWEMOJI_ASSETS: usize = 3600;
+const TWEMOJI_MAX_ATTEMPTS: u8 = 3;
+const TWEMOJI_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const TWEMOJI_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+const REQUIRED_TWEMOJI_ASSETS: [&str; 4] = ["1f600.png", "2705.png", "274c.png", "26a0.png"];
+
+fn twemoji_is_complete(resources_dir: &Path) -> bool {
+    let assets = resources_dir.join("emoji/twemoji/assets/72x72");
+    let has_required = REQUIRED_TWEMOJI_ASSETS.iter().all(|name| assets.join(name).is_file());
+    let png_count = std::fs::read_dir(&assets)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "png"))
+        .take(MIN_TWEMOJI_ASSETS)
+        .count();
+    has_required && png_count >= MIN_TWEMOJI_ASSETS
+}
+
+/// Installs or repairs Twemoji assets with bounded retries.
 pub async fn ensure_twemoji(resources_dir: &Path, proxy: Option<&str>) -> bool {
-    let emoji_dir = resources_dir.join("emoji");
-    if emoji_dir.join("twemoji").is_dir() {
+    if twemoji_is_complete(resources_dir) {
         return true;
     }
-    match download_and_extract_twemoji(resources_dir, proxy).await {
-        Ok(()) => {
-            tracing::info!("emoji 资源包初始化完成");
-            true
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "初始化 emoji 资源包失败（图片里的 emoji 将退化为方块）");
-            false
+    for attempt in 1..=TWEMOJI_MAX_ATTEMPTS {
+        let error = match download_and_extract_twemoji(resources_dir, proxy).await {
+            Ok(()) if twemoji_is_complete(resources_dir) => {
+                tracing::info!(attempt, "emoji 资源包初始化完成");
+                return true;
+            }
+            Ok(()) => "下载后资源校验失败".to_string(),
+            Err(error) => error,
+        };
+        tracing::warn!(attempt, error = %error, "初始化 emoji 资源包失败");
+        if attempt < TWEMOJI_MAX_ATTEMPTS {
+            tokio::time::sleep(std::time::Duration::from_secs(attempt as u64)).await;
         }
     }
+    tracing::warn!("emoji 资源仍未就绪，图片中的非内置 emoji 将退化显示");
+    false
 }
 
 async fn download_and_extract_twemoji(resources_dir: &Path, proxy: Option<&str>) -> Result<(), String> {
@@ -329,7 +354,8 @@ async fn download_and_extract_twemoji(resources_dir: &Path, proxy: Option<&str>)
     let mut builder = reqwest::Client::builder()
         .tls_backend_preconfigured((*crate::tls::reqwest_tls_config()).clone())
         .user_agent("curl/8.0 koipy/1.0")
-        .timeout(std::time::Duration::from_secs(600));
+        .connect_timeout(TWEMOJI_CONNECT_TIMEOUT)
+        .timeout(TWEMOJI_REQUEST_TIMEOUT);
     if let Some(proxy) = proxy.map(str::trim).filter(|p| !p.is_empty()) {
         builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|e| format!("代理地址无效: {e}"))?);
     }
@@ -347,7 +373,13 @@ async fn download_and_extract_twemoji(resources_dir: &Path, proxy: Option<&str>)
         .map_err(|e| format!("读取 emoji 资源包失败: {e}"))?;
     std::fs::write(&zip_path, &bytes).map_err(|e| format!("写入 {} 失败: {e}", zip_path.display()))?;
 
-    let result = extract_twemoji_zip(&zip_path, &emoji_dir);
+    let result = extract_twemoji_zip(&zip_path, &emoji_dir).and_then(|()| {
+        if twemoji_is_complete(resources_dir) {
+            Ok(())
+        } else {
+            Err("解压后的 Twemoji 资源不完整".to_string())
+        }
+    });
     let _ = std::fs::remove_file(&zip_path);
     result
 }
@@ -426,6 +458,18 @@ mod tests {
     }
 
     #[test]
+    fn health_report_emoji_assets_are_available_for_fallback() {
+        let source = TwemojiLocalSource::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../resources"));
+        for emoji in ["🟩", "🟨", "🟧", "🧊", "❌", "🔴", "⚠️", "⏳", "✅"] {
+            let path = source
+                .get_file_path(emoji)
+                .unwrap_or_else(|| panic!("missing health emoji {emoji}"));
+            assert!(path.is_file(), "missing health emoji asset: {}", path.display());
+            assert!(is_emoji(emoji), "unrecognized health emoji {emoji}");
+        }
+    }
+
+    #[test]
     fn plain_text_single_node() {
         let nodes = to_nodes("节点名称|类型|HTTP(S)延迟");
         assert_eq!(nodes[0].len(), 1);
@@ -460,12 +504,32 @@ mod tests {
         assert!(nodes[0][0].is_emoji);
     }
 
+    #[test]
+    fn incomplete_twemoji_directory_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("koipy-emoji-incomplete-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("emoji/twemoji")).unwrap();
+        assert!(!twemoji_is_complete(&dir));
+        assert!(twemoji_is_complete(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../resources"
+        ))));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// 资源已在本地时 `ensure_twemoji` 直接返回 `true`（不联网）。
     #[tokio::test]
     async fn ensure_twemoji_short_circuits_when_present() {
         let dir = std::env::temp_dir().join(format!("koipy-emoji-present-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("emoji").join("twemoji")).unwrap();
+        let assets = dir.join("emoji/twemoji/assets/72x72");
+        std::fs::create_dir_all(&assets).unwrap();
+        for name in REQUIRED_TWEMOJI_ASSETS {
+            std::fs::write(assets.join(name), b"asset").unwrap();
+        }
+        for index in 0..MIN_TWEMOJI_ASSETS {
+            std::fs::write(assets.join(format!("{index}.png")), b"asset").unwrap();
+        }
+        assert!(twemoji_is_complete(&dir));
         assert!(ensure_twemoji(&dir, None).await);
         let _ = std::fs::remove_dir_all(&dir);
     }

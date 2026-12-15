@@ -290,12 +290,19 @@ mod tests {
         result.metrics[1].retries = 1;
         result.metrics[1].error = "response_timeout".into();
         let cfg = DrawConfig {
-            resources_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../resources"),
+            resources_dir: std::path::PathBuf::from("../target/no-emoji-resources"),
             ..Default::default()
         };
-        let font = KoiFont::load(cfg.resources_dir.join("alibaba-Regular.otf"), cfg.frontsize).unwrap();
+        let font_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../resources/alibaba-Regular.otf");
+        let font = KoiFont::load(font_path, cfg.frontsize).unwrap();
         let mut draw = NetworkMetricsDraw::new(&result, cfg, &pack(), font).unwrap();
-        std::fs::write("../target/checkslave-preview.png", draw.draw().unwrap()).unwrap();
+        let png = draw.draw().unwrap();
+        let rendered = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert!(
+            rendered.pixels().any(|pixel| pixel.0[..3] == [83, 173, 85]),
+            "native health status should render without emoji assets"
+        );
+        std::fs::write("../target/checkslave-preview.png", png).unwrap();
         let renderer = &draw.koidraw;
         assert_eq!(renderer.get_mid(0, 140, "⚠️"), (140 - renderer.font.size()) / 2);
     }
