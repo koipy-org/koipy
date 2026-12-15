@@ -102,10 +102,19 @@ cargo build --release --locked -p koipy
 
 **Docker（Linux AMD64 / ARM64）**
 
-将上面配置好的 `config.yaml` 放到 `./data/`，确保容器用户（UID 1000）可读写该目录。将 `DOCKERHUB_USERNAME` 替换为镜像发布账号。
+容器以 `koipy` 用户（UID 1000）运行。首次启动前，在宿主机上将 `./data/` 挂载目录及其内容的属主和属组改为容器用户和用户组，否则可能无法保存配置、写入日志或生成报告。
 
 ```bash
-IMAGE=DOCKERHUB_USERNAME/koipy:rust
+mkdir -p ./data
+cp -n ./config.yaml ./data/config.yaml
+sudo chown -R 1000:1000 ./data
+sudo chmod -R u+rwX,go-rwx ./data
+```
+
+上述命令会保留已有的 `./data/config.yaml`，并将目录及其内容的访问权限限制为仅属主可用。请仅对 Koipy 专用数据目录执行。
+
+```bash
+IMAGE=koipy/koipy:rust
 docker pull "$IMAGE"
 docker run --rm -v "$PWD/data:/app/data" "$IMAGE" --check-config
 docker run -d --name koipy --restart unless-stopped -v "$PWD/data:/app/data" "$IMAGE"
