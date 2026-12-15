@@ -606,7 +606,7 @@ pub fn visible_slaves_with(
     let health = &config.slaveConfig.healthCheck;
     let mut out = Vec::new();
     for parsed in config.slaveConfig.parsed_slaves() {
-        let (id, comment, mut hidden, ready) = match &parsed {
+        let (id, comment, hidden, ready) = match &parsed {
             ParsedSlave::MiaoSpeed(s) => (s.id.clone().unwrap_or_default(), s.comment.clone(), s.hidden, s.ready()),
             ParsedSlave::AiohttpWs(s) => (
                 s.id.clone().unwrap_or_default(),
@@ -615,26 +615,19 @@ pub fn visible_slaves_with(
                 !(s.id.is_none() || s.r#type.is_none() || s.address.is_none() || s.token.is_none()),
             ),
         };
+        if hidden || !ready {
+            continue;
+        }
         let mut comment = comment;
-        if let Some(metrics) = metric
-            && let Some(current) = metrics.metrics.iter().find(|m| m.id == id)
-            && !current.status.is_empty()
-            && current.avg_rtt != 0.0
-        {
+        if let Some(current) = metric.and_then(|report| report.metrics.iter().find(|m| m.id == id)) {
+            if health.autoHideOnFailure && !(current.url_test.is_finite() && current.url_test > 0.0) {
+                continue;
+            }
             match health.showStatusStyle.as_str() {
                 "number" => comment = format!("({}ms){comment}", current.url_test as i64),
                 "emoji" => comment = format!("{}{comment}", current.status),
                 _ => {}
             }
-            if health.autoHideOnFailure
-                && (current.status == koipy_core::types::ipcheck::NetworkStatus::DEAD
-                    || current.status == koipy_core::types::ipcheck::NetworkStatus::INVAILD)
-            {
-                hidden = true;
-            }
-        }
-        if hidden || !ready {
-            continue;
         }
         if show_id {
             comment.push_str(&format!("({id})"));
@@ -1077,11 +1070,18 @@ mod tests {
         let visible = visible_slaves_with(&config, Some(&metric));
         assert_eq!(visible[0].comment, "北京");
 
-        // autoHideOnFailure：DEAD 的后端被隐藏
+        // Only the backend ping determines automatic visibility.
         config.slaveConfig.healthCheck.autoHideOnFailure = true;
-        let visible = visible_slaves_with(&config, Some(&metric));
-        assert_eq!(visible.len(), 1);
-        assert_eq!(visible[0].id, "hk");
+        let mut metric = metric;
+        assert_eq!(visible_slaves_with(&config, Some(&metric)).len(), 2);
+        for latency in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            metric.metrics[1].url_test = latency;
+            let visible = visible_slaves_with(&config, Some(&metric));
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].id, "bj");
+        }
+        metric.metrics[1].url_test = 56.0;
+        assert_eq!(visible_slaves_with(&config, Some(&metric)).len(), 2);
 
         // 无体检结果时不加前缀、也不隐藏
         let visible = visible_slaves_with(&config, None);

@@ -175,6 +175,7 @@ fn build_metric_result(
     state: &AppState,
     slaves: &[ParsedSlave],
     results: &[(i64, String)],
+    probe_tcp: bool,
 ) -> koipy_core::types::ipcheck::NetworkMetricResult {
     use koipy_core::types::ipcheck::{NetworkMetricResult, NetworkMetrics};
 
@@ -190,17 +191,19 @@ fn build_metric_result(
         };
         let address = ms.address.clone().unwrap_or_default();
         let slave_id_text = ms.id.clone().unwrap_or_default();
-        let mut metric = match (ms.is_reverse(), parse_host_port(&address)) {
-            (false, Some((host, port))) => measure_sync(&host, port, health, &slave_id_text, &ms.comment),
-            // 反向端没有可探测地址：用 ping 结论占位，其余字段标「不支持」。
-            _ => {
-                let mut placeholder = NetworkMetrics::na();
-                placeholder.id = slave_id_text.clone();
-                placeholder.name = ms.comment.clone();
-                placeholder.mark_unsupported(&unsupported);
-                placeholder
-            }
+        let mut metric = if probe_tcp
+            && !ms.is_reverse()
+            && let Some((host, port)) = parse_host_port(&address)
+        {
+            measure_sync(&host, port, health, &slave_id_text, &ms.comment)
+        } else {
+            let mut placeholder = NetworkMetrics::na();
+            placeholder.mark_unsupported(&unsupported);
+            placeholder.status = koipy_core::collector::netmetrics::classify_status(*latency as f64).to_string();
+            placeholder
         };
+        metric.id = slave_id_text;
+        metric.name = ms.comment.clone();
         metric.url_test = *latency as f64;
         metric.version = version.clone();
         metrics.push(metric);
@@ -389,6 +392,10 @@ pub fn run_check_job(state: &AppState, job: &crate::command::CheckSlavesJob) -> 
     let measure_secs = measured_at.elapsed().as_secs() as i64;
 
     let mut actions = Vec::new();
+    let result = build_metric_result(state, &job.slaves, &results, job.output != "text");
+    if !result.metrics.is_empty() {
+        crate::cache::store_check_slave(&result);
+    }
     match job.output.as_str() {
         "text" => {
             let text = build_text_report(state, &job.slaves, &results);
@@ -396,13 +403,11 @@ pub fn run_check_job(state: &AppState, job: &crate::command::CheckSlavesJob) -> 
             actions.push(Action::plain(text));
         }
         _ => {
-            let result = build_metric_result(state, &job.slaves, &results);
             if result.metrics.is_empty() {
                 tracing::warn!("Checkslaves: no backend in the slave list, falling back to text");
                 actions.push(Action::plain(build_text_report(state, &job.slaves, &results)));
                 return actions;
             }
-            crate::cache::store_check_slave(&result);
             if job.output == "json" {
                 actions.push(Action::SendDocument {
                     source: crate::command::DocumentSource::Bytes {
@@ -712,6 +717,23 @@ mod tests {
         let slaves = json["slaves"].as_array().expect("slaves 数组");
         assert_eq!(slaves.len(), 1, "?slave=s2 应只保留 1 个后端: {json}");
         assert_eq!(slaves[0]["id"], "s2");
+    }
+
+    #[test]
+    fn checkslaves_text_updates_selector_visibility() {
+        let _guard = checkslaves_guard();
+        let st = state_with(
+            "slaveConfig:\n  healthCheck:\n    autoHideOnFailure: true\n  slaves:\n    - {id: text-check, type: miaospeed, address: 'localhost:1', token: t, comment: Test}\n",
+        );
+        let config = st.config();
+        let slaves = config.slaveConfig.parsed_slaves();
+        let success = build_metric_result(&st, &slaves, &[(12, String::new())], false);
+        crate::cache::store_check_slave(&success);
+        assert_eq!(crate::query::visible_slaves(&config).len(), 1);
+        run_job(&st, checkslaves(&ctx(2, "/checkslave?output=text"), &st));
+        assert!(crate::query::visible_slaves(&config).is_empty());
+        crate::cache::store_check_slave(&success);
+        assert_eq!(crate::query::visible_slaves(&config).len(), 1);
     }
 
     #[test]
