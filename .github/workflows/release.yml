@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: release-${{ github.ref_type == 'tag' && github.ref_name || 'preview' }}
+  group: release-${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || 'preview' }}
   cancel-in-progress: true
 
 permissions:
@@ -39,11 +39,18 @@ jobs:
             tag="$GITHUB_REF_NAME"
             name="$GITHUB_REF_NAME"
           else
-            existing_release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq .id 2>/dev/null || true)
-            if [[ -n "$existing_release" ]]; then
-              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$existing_release"
+            # Include drafts left by cancelled preview builds.
+            release_ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+              jq -r --arg tag "$tag" '.[] | select(.tag_name == $tag) |
+                if (.id | type) == "number" then .id else error("Invalid preview release ID") end')
+            has_tag=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" |
+              jq -r --arg ref "refs/tags/$tag" 'any(.[]; .ref == $ref)')
+            for release_id in $release_ids; do
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$release_id"
+            done
+            if [[ "$has_tag" == true ]]; then
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag"
             fi
-            gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" 2>/dev/null || true
           fi
           release=$(gh api "repos/$GITHUB_REPOSITORY/releases" \
             -f tag_name="$tag" -f name="$name" -f target_commitish="$GITHUB_SHA" \
