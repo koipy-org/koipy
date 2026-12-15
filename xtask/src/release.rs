@@ -9,12 +9,12 @@ use clap::Subcommand;
 use crate::util;
 
 /// Expected release artifacts for supported platforms.
-pub const RELEASE_ARTIFACTS: &[&str] = &[
-    "koipy-linux-amd64",
-    "koipy-windows-amd64",
-    "koipy-darwin-amd64",
-    "koipy-darwin-arm64",
-    "koipy-linux-arm64",
+pub const RELEASE_ARTIFACTS: &[(&str, &str)] = &[
+    ("x86_64-unknown-linux-musl", "koipy-linux-amd64"),
+    ("x86_64-pc-windows-msvc", "koipy-windows-amd64"),
+    ("x86_64-apple-darwin", "koipy-darwin-amd64"),
+    ("aarch64-apple-darwin", "koipy-darwin-arm64"),
+    ("aarch64-unknown-linux-musl", "koipy-linux-arm64"),
 ];
 
 #[derive(Debug, Subcommand)]
@@ -97,6 +97,7 @@ pub fn run(action: ReleaseAction) -> anyhow::Result<()> {
                 }
                 let missing: Vec<_> = RELEASE_ARTIFACTS
                     .iter()
+                    .map(|(triple, _)| triple)
                     .filter(|t| !uploads.iter().any(|(target, _)| target == *t))
                     .collect();
                 if !missing.is_empty() {
@@ -141,19 +142,27 @@ pub fn build_changelog_message(version: &str, changelog_text: &str) -> String {
 /// Finds the expected release artifacts in the archive directory.
 pub fn collect_artifacts(artifacts_dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
-    for target in RELEASE_ARTIFACTS {
+    for &(target, legacy) in RELEASE_ARTIFACTS {
+        let suffix = format!("-{target}");
+        let prefix = format!("{legacy}-v");
         let mut found = None;
         if let Ok(entries) = fs::read_dir(artifacts_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with(&format!("{target}-v")) && (name.ends_with(".zip") || name.ends_with(".tar.gz")) {
+                let Some(stem) = name.strip_suffix(".zip").or_else(|| name.strip_suffix(".tar.gz")) else {
+                    continue;
+                };
+                if stem.starts_with("koipy-") && stem.ends_with(&suffix) {
                     found = Some(entry.path());
                     break;
+                }
+                if stem.starts_with(&prefix) {
+                    found = Some(entry.path());
                 }
             }
         }
         if let Some(path) = found {
-            out.push(((*target).to_string(), path));
+            out.push((target.to_string(), path));
         }
     }
     Ok(out)
@@ -305,14 +314,19 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("koipy-linux-amd64-v2.0.2.tar.gz"), b"x").unwrap();
-        fs::write(dir.join("koipy-windows-amd64-v2.0.2.zip"), b"x").unwrap();
+        let linux = dir.join("koipy-v3.0.0-x86_64-unknown-linux-musl.tar.gz");
+        fs::write(&linux, b"x").unwrap();
+        fs::write(dir.join("koipy-preview-42-1-abcdef12-x86_64-pc-windows-msvc.zip"), b"x").unwrap();
+        fs::write(dir.join("koipy-v3.0.0-aarch64-unknown-linux-musl.tar.gz.sha256"), b"x").unwrap();
         fs::write(dir.join("koipy-darwin-amd64-v2.0.2.zip"), b"x").unwrap();
         fs::write(dir.join("unrelated.zip"), b"x").unwrap();
         let got = collect_artifacts(&dir).unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].1, linux);
         let targets: Vec<&str> = got.iter().map(|(t, _)| t.as_str()).collect();
-        assert!(targets.contains(&"koipy-linux-amd64"));
-        assert!(targets.contains(&"koipy-windows-amd64"));
-        assert!(targets.contains(&"koipy-darwin-amd64"));
-        assert!(!targets.contains(&"koipy-linux-arm64"));
+        assert!(targets.contains(&"x86_64-unknown-linux-musl"));
+        assert!(targets.contains(&"x86_64-pc-windows-msvc"));
+        assert!(targets.contains(&"x86_64-apple-darwin"));
+        assert!(!targets.contains(&"aarch64-unknown-linux-musl"));
     }
 }

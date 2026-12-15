@@ -10,7 +10,7 @@ use crate::util;
 
 pub fn info() -> anyhow::Result<()> {
     println!("version    = {}", env!("CARGO_PKG_VERSION"));
-    println!("target     = {}", std::env::consts::ARCH);
+    println!("target     = {}", env!("KOIPY_TARGET"));
     println!(
         "profile    = {}",
         if cfg!(debug_assertions) { "debug" } else { "release" }
@@ -21,8 +21,7 @@ pub fn info() -> anyhow::Result<()> {
 pub fn release_pack(output_dir: &Path, no_build: bool) -> anyhow::Result<()> {
     let version = env!("CARGO_PKG_VERSION");
     let platform = util::platform_name()?;
-    let arch = util::arch_name()?;
-    let tag = format!("koipy-{platform}-{arch}-v{version}");
+    let tag = format!("koipy-v{version}-{}", env!("KOIPY_TARGET"));
     let exe_name = if platform == "windows" { "koipy.exe" } else { "koipy" };
 
     let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

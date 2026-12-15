@@ -50,18 +50,15 @@ jobs:
           # 装 musl-tools 后 musl-gcc 即本机架构，无需 QEMU 或交叉工具链。
           - os: ubuntu-24.04
             platform: linux
-            arch: amd64
             target: x86_64-unknown-linux-musl
             archive: tar.gz
           - os: ubuntu-24.04-arm
             platform: linux
-            arch: arm64
             target: aarch64-unknown-linux-musl
             archive: tar.gz
           # Build the Windows release for AMD64.
           - os: windows-2022
             platform: windows
-            arch: amd64
             target: x86_64-pc-windows-msvc
             archive: zip
     runs-on: ${{ matrix.os }}
@@ -133,8 +130,12 @@ jobs:
 
       - name: Assemble
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
         run: |
-          NAME="koipy-${{ matrix.platform }}-${{ matrix.arch }}"
+          label=$(printf '%s' "$RELEASE_TAG" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-')
+          NAME="koipy-${label}-${{ matrix.target }}"
+          echo "PACKAGE_NAME=$NAME" >> "$GITHUB_ENV"
           EXE="koipy"
           if [ "${{ matrix.platform }}" = "windows" ]; then EXE="koipy.exe"; fi
           mkdir -p "dist/${NAME}"
@@ -159,13 +160,11 @@ jobs:
         shell: bash
         working-directory: dist
         env:
-          RELEASE_TAG: ${{ needs.version.outputs.tag }}
           UPLOAD_URL: ${{ needs.version.outputs.upload_url }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          name="koipy-${{ matrix.platform }}-${{ matrix.arch }}"
-          label=$(printf '%s' "$RELEASE_TAG" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-')
-          archive="${name}-${label}.${{ matrix.archive }}"
+          name="$PACKAGE_NAME"
+          archive="${name}.${{ matrix.archive }}"
           if [[ "${{ matrix.archive }}" == zip ]]; then
             7z a -tzip "$archive" "$name"
           else
