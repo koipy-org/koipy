@@ -163,7 +163,7 @@ fn build_draw_config(
     cfg
 }
 
-fn load_font(resources_dir: &Path, config: &KoiConfig, size: i64) -> Result<KoiFont, String> {
+pub(crate) fn load_font(resources_dir: &Path, config: &KoiConfig, size: i64) -> Result<KoiFont, String> {
     let raw = config.image.font.trim_start_matches("./");
     let candidate = resources_dir.join(raw);
     let path = if candidate.is_file() {

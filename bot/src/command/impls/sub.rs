@@ -260,14 +260,15 @@ fn render_metrics_png(
     exclude: &str,
     measure_secs: i64,
 ) -> Option<(Vec<u8>, (u32, u32))> {
+    use crate::miaospeed::publishing::load_font;
     use koipy_core::export::config::DrawConfig;
-    use koipy_core::export::font::KoiFont;
     use koipy_core::export::metrics_draw::NetworkMetricsDraw;
 
     let config = state.config();
     let timer = RenderTimer::start(RenderSource::Checkslaves, config.image.memoryMonitor);
-    let resources = state.resources_dir()?;
-    let font_bytes = std::fs::read(resources.join(&config.image.font)).ok()?;
+    let resources = state
+        .resources_dir()
+        .or_else(|| state.data_dir().map(|dir| dir.join("resources")))?;
     let mut cfg = DrawConfig {
         image: config.image.clone(),
         resources_dir: resources,
@@ -278,7 +279,7 @@ fn render_metrics_png(
     cfg.filter.include = include.to_string();
     cfg.filter.exclude = exclude.to_string();
     cfg.timeused = measure_secs.to_string();
-    let font = KoiFont::from_bytes(font_bytes, cfg.frontsize).ok()?;
+    let font = load_font(&cfg.resources_dir, &config, cfg.frontsize).ok()?;
     let pack = state.language();
     let mut draw = NetworkMetricsDraw::new(result, cfg, &pack, font).ok()?;
     // 连尺寸一起返回：调用方要按 `image.pixelThreshold` 选照片/文件。
@@ -672,6 +673,20 @@ mod tests {
             })
             .expect("应产出 CheckSlaves 任务");
         run_check_job(st, &job)
+    }
+
+    #[test]
+    fn checkslaves_defaults_to_png_with_data_dir() {
+        let _guard = checkslaves_guard();
+        let st = state_with(
+            "user: [2]\nslaveConfig:\n  slaves:\n    - id: s1\n      type: miaospeed\n      comment: US-01\n",
+        );
+        st.set_data_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let actions = run_job(&st, checkslaves(&ctx(2, "/checkslave"), &st));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::SendImage { data, .. }] if data.starts_with(b"\x89PNG\r\n\x1a\n")
+        ));
     }
 
     #[test]
