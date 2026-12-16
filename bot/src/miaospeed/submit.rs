@@ -32,6 +32,9 @@ impl<'a> TaskSubmissionService<'a> {
     /// Prepares nodes and task settings for submission.
     pub fn prepare(&self, request: &mut TaskRequest, cleaner: &mut ClashCleaner, is_invite: bool) {
         self.apply_nodes(request, cleaner);
+        if request.error.is_some() {
+            return;
+        }
         self.apply_dns(request, cleaner, is_invite);
         self.set_task_name(request);
     }
@@ -55,7 +58,14 @@ impl<'a> TaskSubmissionService<'a> {
 
     /// Filters the nodes included in the task.
     pub fn apply_nodes(&self, request: &mut TaskRequest, cleaner: &mut ClashCleaner) {
-        let _ = cleaner.node_filter(&request.runtime.includeFilter, &request.runtime.excludeFilter, false);
+        if cleaner
+            .try_node_filter(&request.runtime.includeFilter, &request.runtime.excludeFilter, false)
+            .is_err()
+        {
+            request.proxies.clear();
+            request.error = Some(self.lang("regex_err", "❌节点过滤正则表达式无效，已取消测试。"));
+            return;
+        }
         let nodes = cleaner.get_proxies();
         request.proxies = nodes.iter().filter_map(|p| serde_json::to_value(p).ok()).collect();
         request.extra = cleaner.extras();
@@ -184,6 +194,26 @@ mod tests {
         service(&config, &lang).apply_nodes(&mut request, &mut c);
         assert_eq!(request.proxies.len(), 1);
         assert_eq!(request.proxies[0]["name"], Value::String("HK-01".to_string()));
+    }
+
+    #[test]
+    fn invalid_filters_abort_submission_without_reusing_nodes() {
+        let config = KoiConfig::default();
+        let lang = builtin_language();
+        let svc = service(&config, &lang);
+        for (include, exclude) in [("(?=.*A)(?=.*B).*", ""), ("HK", "["), ("", r"(A)\1")] {
+            let mut request = TaskRequest::default();
+            request.runtime.includeFilter = include.to_string();
+            request.runtime.excludeFilter = exclude.to_string();
+            request.proxies.push(serde_json::json!({"name": "stale"}));
+            let mut c = cleaner(CLASH);
+            let err = svc.prepare_for_execution(&mut request, &mut c, false);
+            assert_eq!(err.as_deref(), Some(lang.get("regex_err").unwrap()));
+            assert_eq!(request.error, err);
+            assert!(request.proxies.is_empty());
+            assert!(request.task.name.is_empty());
+            assert_eq!(c.get_proxies().len(), 2);
+        }
     }
 
     /// 过滤后为空 → `error_4`。

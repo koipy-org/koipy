@@ -340,7 +340,7 @@ realtime6: "❌Real-time supports at most %1 nodes in multi-backend mode (curren
 realtime_guest: "❌Real-time rendering is unavailable in guest mode; remove realtime and try again"
 reboot: Rebooting...
 reboot2: Starting reboot (wait 5s)...
-regex-err: Regex error, check your expression
+regex-err: '❌Test cancelled: invalid node filter regex. Check the syntax. Lookaround and backreferences are not supported.'
 reload-err: ❌Reload failed
 reload-ok: ✅Reload success
 reload1: |

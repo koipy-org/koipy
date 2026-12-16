@@ -288,25 +288,21 @@ impl ClashCleaner {
         Some(lis)
     }
 
-    /// Filters nodes by name and leaves the list unchanged for invalid patterns.
+    /// Preserves the legacy return value for invalid filters.
     pub fn node_filter(&mut self, include: &str, exclude: &str, issave: bool) -> Option<Vec<String>> {
-        tracing::debug!("Node filter text>> included: {include}, excluded: {exclude}");
-        let nodelist = self.get_proxies();
+        if self.try_node_filter(include, exclude, issave).is_err() {
+            tracing::error!("Invalid node filter expression");
+            return self.nodes_name();
+        }
+        None
+    }
 
-        let pattern1 = match compile_pattern(include) {
-            Ok(pattern) => pattern,
-            Err(_) => {
-                tracing::error!("Regular Error. Please check the regular expression!");
-                return self.nodes_name();
-            }
-        };
-        let pattern2 = match compile_pattern(exclude) {
-            Ok(pattern) => pattern,
-            Err(_) => {
-                tracing::error!("Regular Error. Please check the regular expression!");
-                return self.nodes_name();
-            }
-        };
+    /// Validates both filters before changing the node list.
+    pub fn try_node_filter(&mut self, include: &str, exclude: &str, issave: bool) -> Result<(), regex::Error> {
+        tracing::debug!("Node filter text>> included: {include}, excluded: {exclude}");
+        let pattern1 = compile_pattern(include)?;
+        let pattern2 = compile_pattern(exclude)?;
+        let nodelist = self.get_proxies();
 
         let mut result: Vec<Value> = Vec::new();
         match &pattern1 {
@@ -345,7 +341,7 @@ impl ClashCleaner {
         if issave {
             let _ = self.save("./sub.yaml");
         }
-        None
+        Ok(())
     }
 
     /// Writes the cleaned subscription to disk.

@@ -342,7 +342,7 @@ reboot: 正在重启bot...
 reboot2: ️开始重启(大约等待五秒)...
 refresh-lang: 语言已切换为 `%1`
 refresh-lang-failed: 语言切换失败，未找到 `%1` 对应的语言包文件
-regex-err: 正则匹配错误，请检查正则表达式
+regex-err: '❌节点过滤正则表达式无效，已取消测试。请检查语法，注意不支持环视断言和反向引用。'
 reload-err: ❌配置重载失败
 reload-ok: ✅配置重载成功~
 reload-ok2: ✅来自Webapp的配置已成功应用~
