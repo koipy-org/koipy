@@ -1392,8 +1392,9 @@ pub(crate) async fn run_selected_task_job(
     mut request: crate::miaospeed::task_types::TaskRequest,
 ) {
     let _active = crate::ops::ActiveWork::Chat.track();
-    let mut tg = ops::TelegramOps::new(client, resolve_parse_mode(&state.config()));
-    let Some(executor) = state.task_executor() else {
+    let config = request.config(&state);
+    let mut tg = ops::TelegramOps::new(client, resolve_parse_mode(&config));
+    let Some(executor) = state.task_executor_for(config.clone()) else {
         edit_task_message(&mut tg, chat_id, bot_msg_id, "❌任务执行链路尚未接入").await;
         return;
     };
@@ -1402,7 +1403,6 @@ pub(crate) async fn run_selected_task_job(
     request.task.botMsgChatID = Some(chat_id);
     let _session_guard = crate::cache::register_task_session(&request.task.taskID, chat_id, bot_msg_id as i64);
 
-    let config = state.config();
     let lang = state.language();
 
     let mut cleaner = match crate::miaospeed::job::load_task_cleaner(&config, &lang, &request).await {

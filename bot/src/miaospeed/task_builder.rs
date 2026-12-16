@@ -176,6 +176,7 @@ pub struct TaskInvocation {
 pub struct TaskRequestBuildResult {
     pub request: TaskRequest,
     pub resolution: TaskRuleResolution,
+    pub sort_selected: bool,
     pub selected_items: Vec<String>,
     pub slave_ids: Vec<String>,
 }
@@ -260,11 +261,16 @@ impl<'a> TaskRequestBuilder<'a> {
         }
 
         let profile = get_builtin_task_profile(&invocation.command);
-        let mut req = request.unwrap_or_default();
+        let mut sort_selected = request.as_ref().is_some_and(|req| req.runtime.sort.is_some());
+        let mut req = request.unwrap_or_else(|| {
+            let mut req = TaskRequest::default();
+            req.runtime.from_runtime(&self.config.runtime);
+            req
+        });
         self.initialize_request(&mut req, invocation, resolved.command_cfg.as_ref());
 
         let rules = resolved.rules();
-        self.apply_runtime(&mut req, &rules, &profile, &mut arguments, &options);
+        sort_selected |= self.apply_runtime(&mut req, &rules, &profile, &mut arguments, &options);
         self.resolve_source(&mut req, &candidate, &resolved, invocation.document.as_ref())?;
         let (selected_items, slave_ids) = self.resolve_items_and_slaves(&rules, &profile, &options);
         drop(rules);
@@ -272,6 +278,7 @@ impl<'a> TaskRequestBuilder<'a> {
         let mut result = TaskRequestBuildResult {
             request: req,
             resolution: resolved,
+            sort_selected,
             selected_items,
             slave_ids,
         };
@@ -321,7 +328,8 @@ impl<'a> TaskRequestBuilder<'a> {
         profile: &TaskProfile,
         arguments: &mut Vec<String>,
         options: &Map<String, Value>,
-    ) {
+    ) -> bool {
+        let mut sort_selected = profile.sort.is_some() || options.get("sort").is_some_and(Value::is_string);
         if let Some(sort) = &profile.sort {
             req.runtime.sort = Some(sort.clone());
         }
@@ -329,6 +337,7 @@ impl<'a> TaskRequestBuilder<'a> {
             if let Some(serde_yaml::Value::Mapping(map)) = &rule.runtime
                 && let Ok(rt) = serde_yaml::from_value::<RuntimeCfg>(serde_yaml::Value::Mapping(map.clone()))
             {
+                sort_selected |= rt.sort.as_ref().is_some_and(|sort| !sort.is_empty());
                 req.runtime.from_runtime(&rt);
             }
         }
@@ -349,6 +358,7 @@ impl<'a> TaskRequestBuilder<'a> {
         if !arguments.is_empty() {
             req.runtime.excludeFilter = arguments.remove(0);
         }
+        sort_selected
     }
 
     /// Resolves the subscription source from the command and its reply.
@@ -820,5 +830,46 @@ mod tests {
         assert_eq!(result.request.slaves.len(), 1);
         assert_eq!(result.request.slaves[0].id.as_deref(), Some("local"));
         assert_eq!(result.request.slave.as_ref().unwrap().id.as_deref(), Some("local"));
+    }
+    #[test]
+    fn guest_and_chat_apply_nullable_rule_flags_before_options() {
+        let mut config = base_config();
+        config.runtime.speedThreads = Some(13);
+        config.runtime.duration = Some(42);
+        config.runtime.pingURL = Some("https://example.org/ping".into());
+        config.runtime.output = Some("json".into());
+        config.runtime.realtime = Some(true);
+        config.runtime.disableSubCvt = Some(true);
+        config.runtime.protectContent = Some(true);
+        let mut flags = RuntimeCfg::null();
+        flags.ipstack = Some(false);
+        flags.entrance = Some(false);
+        flags.disableSubCvt = Some(false);
+        flags.realtime = Some(false);
+        flags.protectContent = Some(false);
+        config.rules = vec![Rule {
+            name: Some("flags".into()),
+            owner: Some(1),
+            url: Some("https://example.org/sub".into()),
+            runtime: Some(serde_yaml::to_value(flags).unwrap()),
+            ..Default::default()
+        }];
+        let mut inv = invocation("test", &["flags"]);
+        let lang = builtin_language();
+        let guest = TaskRequestBuilder::new(&config, &lang).build_guest(&inv).unwrap();
+        let chat = build(&config, &inv).request;
+        assert_eq!(guest.runtime, chat.runtime);
+        let rt = guest.runtime;
+        assert_eq!(
+            (rt.ipstack, rt.entrance, rt.protectContent),
+            (Some(false), Some(false), Some(false))
+        );
+        assert!(!rt.realtime && !rt.disableSubCvt);
+        assert_eq!((rt.speedThreads, rt.duration), (Some(13), Some(42)));
+        assert_eq!(rt.pingURL, config.runtime.pingURL);
+        assert_eq!(rt.output, config.runtime.output);
+        inv.options = serde_json::json!({"nocvt":true,"realtime":true});
+        let override_rt = build(&config, &inv).request.runtime;
+        assert!(override_rt.realtime && override_rt.disableSubCvt);
     }
 }

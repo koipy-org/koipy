@@ -308,6 +308,11 @@ impl SingleBackendProgressObserver {
         }
     }
 
+    fn realtime_enabled(&self) -> bool {
+        let default = self.request.as_ref().is_some_and(|req| req.runtime.realtime);
+        crate::query::realtime::enabled_or(self.chat_id, self.message_id, default)
+    }
+
     /// Builds controls for the current realtime rendering state.
     pub(crate) fn progress_keyboard(&self, client: &MiaoSpeedClient) -> Vec<Vec<InlineButton>> {
         let lang = self.lang.as_ref();
@@ -315,7 +320,7 @@ impl SingleBackendProgressObserver {
         if !self.realtime_possible || client.metadata.total > 1 || client.nodes.len() > limit {
             return super::ui::stop_ikm(lang);
         }
-        if crate::query::realtime_enabled(self.chat_id, self.message_id) {
+        if self.realtime_enabled() {
             super::ui::conntest_ikm2(lang)
         } else {
             super::ui::conntest_ikm(lang)
@@ -386,7 +391,7 @@ impl ProgressObserver for SingleBackendProgressObserver {
             if self.realtime_possible
                 && client.metadata.total <= 1
                 && client.nodes.len() <= realtime_limit(client.metadata.total, super::ui::REALTIME_LIMIT)
-                && crate::query::realtime_enabled(self.chat_id, self.message_id)
+                && self.realtime_enabled()
                 && let (Some(hook), Some(request)) = (&self.realtime, &self.request)
             {
                 let text = self.progress_text(client, response.Progress.Queuing, &client.slave.comment);

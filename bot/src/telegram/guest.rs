@@ -280,6 +280,7 @@ pub async fn handle_guest_query(client: Client, state: Arc<AppState>, input: Gue
         return;
     }
 
+    request.snapshot = Some(crate::miaospeed::task_types::TaskConfig(config.clone()));
     request.task.taskID = format!("guest-{}", input.query_id);
     let mut selection = SelectionCache::default();
     let (stage, view) = initial_view(&request, &mut selection, &config, &lang);
@@ -438,11 +439,11 @@ async fn spawn_execution(client: Client, state: Arc<AppState>, handle: Arc<Mutex
         let task = handle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         (task.inline_id, task.request.clone(), task.reply_message.clone())
     };
-    let Some(executor) = state.task_executor() else {
+    let config = request.config(&state);
+    let Some(executor) = state.task_executor_for(config.clone()) else {
         let _ = edit_inline(&client, &state, inline_id, "❌任务执行链路尚未接入", None).await;
         return;
     };
-    let config = state.config();
     let lang = state.language();
 
     tokio::spawn(async move {
@@ -647,7 +648,7 @@ async fn publish_guest_result(
     request: &TaskRequest,
     result: &crate::miaospeed::task_types::TaskResult,
 ) {
-    let config = state.config();
+    let config = request.config(state);
     let lang = state.language();
 
     if let Some(text) = crate::miaospeed::publishing::result_error_text(&lang, result) {

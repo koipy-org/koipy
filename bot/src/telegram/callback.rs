@@ -1097,7 +1097,7 @@ async fn submit_from_cache(
         warn!("cache_not_found: {key}");
         return Ok(());
     };
-    let config = state.config();
+    let config = request.config(state);
     let lang = state.language();
 
     // 排序 / 测项 / 后端：与邀请流程共用同一套落地逻辑。

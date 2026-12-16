@@ -88,7 +88,7 @@ pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         args.insert(1.min(args.len()), INVITE_PLACEHOLDER_URL.to_string());
     }
 
-    if state.task_executor().is_none() {
+    if !state.has_task_executor() {
         return vec![Action::plain(TASK_NOT_INTEGRATED)];
     }
 
@@ -132,6 +132,7 @@ pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     let msg_key = format!("{}:{}", ctx.chat_id, ctx.message_id);
 
     let mut request = std::mem::take(&mut result.request);
+    request.snapshot = Some(crate::miaospeed::task_types::TaskConfig(config.clone()));
     request.task.taskID = new_task_id();
     request.task.messageID = Some(target_id);
     request.task.chatID = Some(ctx.chat_id);
@@ -156,7 +157,9 @@ pub fn task_stub(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         entry.slaves = result.slave_ids.clone();
         entry.slave = Some(result.slave_ids[0].clone());
     }
-    if let Some(sort) = entry.request.as_ref().and_then(|r| r.runtime.sort.clone()) {
+    if result.sort_selected
+        && let Some(sort) = entry.request.as_ref().and_then(|r| r.runtime.sort.clone())
+    {
         entry.sort = Some(sort);
     }
 
@@ -293,6 +296,7 @@ pub fn repeat_task(ctx: &MessageContext, state: &AppState) -> Vec<Action> {
     };
 
     let mut request = cached.clone_new_task();
+    request.snapshot = Some(crate::miaospeed::task_types::TaskConfig(config.clone()));
 
     // include/exclude 的三个来源：位置参数 > 命令选项；被回复消息只在前面为空时补位。
     let mut maybe_url = args.get(1).cloned().unwrap_or_default();

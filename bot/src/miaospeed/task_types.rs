@@ -98,19 +98,13 @@ impl SlaveRuntimeOption {
         {
             self.excludeFilter = v.clone();
         }
-        if let Some(v) = runtime.ipstack
-            && v
-        {
+        if let Some(v) = runtime.ipstack {
             self.ipstack = Some(v);
         }
-        if let Some(v) = runtime.entrance
-            && v
-        {
+        if let Some(v) = runtime.entrance {
             self.entrance = Some(v);
         }
-        if let Some(v) = runtime.realtime
-            && v
-        {
+        if let Some(v) = runtime.realtime {
             self.realtime = v;
         }
         if let Some(v) = runtime.duration
@@ -123,14 +117,10 @@ impl SlaveRuntimeOption {
         {
             self.output = Some(v.clone());
         }
-        if let Some(v) = runtime.disableSubCvt
-            && v
-        {
+        if let Some(v) = runtime.disableSubCvt {
             self.disableSubCvt = v;
         }
-        if let Some(v) = runtime.protectContent
-            && v
-        {
+        if let Some(v) = runtime.protectContent {
             self.protectContent = Some(v);
         }
         if runtime.enableDNSInject.is_some() {
@@ -191,9 +181,26 @@ impl SlaveRuntimeOption {
 // TaskRequest（task 层的 SlaveRequest）
 // ---------------------------------------------------------------------------
 
+/// Shares one immutable configuration across the lifetime of a task.
+#[derive(Clone)]
+pub struct TaskConfig(pub std::sync::Arc<koipy_core::config::KoiConfig>);
+
+impl std::fmt::Debug for TaskConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TaskConfig")
+    }
+}
+
+impl PartialEq for TaskConfig {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// Inputs for a task submitted to a backend.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TaskRequest {
+    pub snapshot: Option<TaskConfig>,
     pub slave: Option<MiaoSpeedSlave>,
     pub slaves: Vec<MiaoSpeedSlave>,
     pub command: Option<String>,
@@ -220,6 +227,13 @@ pub const OUTPUT_TEXT: &str = "text";
 pub const OUTPUT_VIDEO: &str = "video";
 
 impl TaskRequest {
+    pub fn config(&self, state: &crate::state::AppState) -> std::sync::Arc<koipy_core::config::KoiConfig> {
+        self.snapshot
+            .as_ref()
+            .map(|cfg| cfg.0.clone())
+            .unwrap_or_else(|| state.config())
+    }
+
     pub fn contain_speed(&self) -> bool {
         self.items.iter().any(|i| items::is_speed_item(&i.name))
     }

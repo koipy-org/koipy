@@ -38,8 +38,12 @@ pub fn set_realtime_enabled(chat_id: i64, message_id: i64, enabled: bool) {
 
 /// 读取某条任务消息的实时渲染开关状态（默认关闭）。
 pub fn realtime_enabled(chat_id: i64, message_id: i64) -> bool {
+    enabled_or(chat_id, message_id, false)
+}
+
+pub(crate) fn enabled_or(chat_id: i64, message_id: i64, default: bool) -> bool {
     let guard = realtime_states().lock().unwrap_or_else(|e| e.into_inner());
-    guard.get(&(chat_id, message_id)).copied().unwrap_or(false)
+    guard.get(&(chat_id, message_id)).copied().unwrap_or(default)
 }
 
 /// 任务结束时清理状态（`delete_task_messages` 调用）。

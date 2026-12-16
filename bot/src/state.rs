@@ -9,6 +9,9 @@ use koipy_core::localization::LanguagePack;
 use crate::cron::CronHub;
 use crate::query::SelectionCache;
 
+type Executor = Arc<dyn crate::command::impls::task::TaskExecutor>;
+type ExecutorFactory = Arc<dyn Fn(&AppState, Arc<KoiConfig>) -> Executor + Send + Sync>;
+
 /// Shares runtime configuration and bot services across handlers.
 pub struct AppState {
     config: RwLock<Arc<KoiConfig>>,
@@ -28,7 +31,7 @@ pub struct AppState {
     /// Shared queues for scheduled message operations.
     cron_hub: Arc<CronHub>,
     /// Executor for submitted test tasks.
-    task_executor: RwLock<Option<Arc<dyn crate::command::impls::task::TaskExecutor>>>,
+    task_executor: RwLock<Option<ExecutorFactory>>,
     /// Pending text input requests from interactive handlers.
     pending_input: Mutex<HashMap<i64, tokio::sync::oneshot::Sender<String>>>,
     started_at: Instant,
@@ -153,18 +156,25 @@ impl AppState {
     }
 
     /// Installs the executor for task submissions.
-    pub fn set_task_executor(&self, executor: Arc<dyn crate::command::impls::task::TaskExecutor>) {
-        *self
-            .task_executor
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(executor);
+    pub fn set_task_executor(&self, executor: Executor) {
+        self.set_task_executor_factory(Arc::new(move |_, _| executor.clone()));
     }
 
-    pub fn task_executor(&self) -> Option<Arc<dyn crate::command::impls::task::TaskExecutor>> {
-        self.task_executor
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+    pub(crate) fn set_task_executor_factory(&self, factory: ExecutorFactory) {
+        *self.task_executor.write().unwrap_or_else(|e| e.into_inner()) = Some(factory);
+    }
+
+    pub fn has_task_executor(&self) -> bool {
+        self.task_executor.read().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    pub fn task_executor(&self) -> Option<Executor> {
+        self.task_executor_for(self.config())
+    }
+
+    pub fn task_executor_for(&self, config: Arc<KoiConfig>) -> Option<Executor> {
+        let factory = self.task_executor.read().unwrap_or_else(|e| e.into_inner()).clone()?;
+        Some(factory(self, config))
     }
 
     /// Accesses cached keyboard selections.

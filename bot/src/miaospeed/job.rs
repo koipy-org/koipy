@@ -20,8 +20,9 @@ pub async fn run_task_job(
     bot_msg_id: i32,
     plan: crate::command::impls::task::TaskPlan,
 ) {
-    let mut ops = TelegramOps::new(client, crate::telegram::resolve_parse_mode(&state.config()));
-    let Some(executor) = state.task_executor() else {
+    let config = plan.request.config(&state);
+    let mut ops = TelegramOps::new(client, crate::telegram::resolve_parse_mode(&config));
+    let Some(executor) = state.task_executor_for(config.clone()) else {
         edit(&mut ops, chat_id, bot_msg_id, "❌任务执行链路尚未接入").await;
         return;
     };
@@ -33,7 +34,6 @@ pub async fn run_task_job(
     plan.request.task.botMsgChatID = Some(chat_id);
     let _session_guard = crate::cache::register_task_session(&plan.request.task.taskID, chat_id, bot_msg_id as i64);
 
-    let config = state.config();
     let lang = state.language();
 
     let mut cleaner = match load_task_cleaner(&config, &lang, &plan.request).await {
@@ -119,7 +119,7 @@ pub(crate) async fn publish_result(
     chat_id: i64,
     bot_msg_id: i32,
 ) -> PublishOutcome {
-    let config = state.config();
+    let config = request.config(state);
     let lang = state.language();
     let resources = state
         .resources_dir()
@@ -175,7 +175,9 @@ pub(crate) async fn publish_result(
 
     match rendered {
         Ok((bytes, name, force_document, caption)) => {
-            maybe_save_output(state, &name, &bytes);
+            if config.image.save {
+                maybe_save_output(state, &name, &bytes);
+            }
             // Reply to the command because the receipt is deleted before queued delivery.
             let reply_to = request.task.messageID.map(|id| id as i32).unwrap_or(bot_msg_id);
             let message_thread_id = request
@@ -248,9 +250,6 @@ pub(crate) async fn submit_fallback(ops: &mut TelegramOps, state: &AppState, cha
 
 /// Saves a local copy when output storage is enabled.
 fn maybe_save_output(state: &AppState, name: &str, bytes: &[u8]) {
-    if !state.config().image.save {
-        return;
-    }
     let Some(data_dir) = state.data_dir() else {
         return;
     };

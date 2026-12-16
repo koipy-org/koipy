@@ -172,7 +172,13 @@ pub async fn run_invite_pass(client: Client, state: Arc<AppState>, chat_id: i64,
 
     let msg_key = format!("{}:{}", origin.chat_id, origin.command_message_id);
     let mut entry = state.selection_cache(&msg_key).unwrap_or_default();
-    let mut request = entry.request.clone().unwrap_or_default();
+    let mut request = entry.request.clone().unwrap_or_else(|| {
+        let mut request = crate::miaospeed::task_types::TaskRequest::default();
+        request.runtime.from_runtime(&config.runtime);
+        request.snapshot = Some(crate::miaospeed::task_types::TaskConfig(config.clone()));
+        request
+    });
+    let config = request.config(&state);
 
     let mut rule_str = String::new();
     if let Some(cmd) = find_invite_command(&config.bot.commands, &subtext[1]) {

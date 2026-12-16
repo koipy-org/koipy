@@ -58,12 +58,9 @@ impl MiaoSpeedTaskExecutor {
             }),
         };
 
-        let mut seed = TaskRequest::default();
-        seed.runtime.from_runtime(&config.runtime);
-
         let builder = TaskRequestBuilder::new(&config, &language);
         let mut request = builder
-            .build_with(&invocation, Some(seed), false, true)
+            .build_with(&invocation, None, false, true)
             .map_err(|e| e.to_string())?
             .request;
 
@@ -89,6 +86,7 @@ impl MiaoSpeedTaskExecutor {
             request.slaves = slaves;
         }
 
+        request.snapshot = Some(super::task_types::TaskConfig(config));
         request.task.taskID = new_task_id();
         request.task.messageID = Some(ctx.reply_to_message_id.unwrap_or(ctx.message_id) as i64);
         request.task.chatID = Some(ctx.chat_id);
@@ -168,10 +166,19 @@ pub fn install_task_executor(
     registry: Arc<ConnectionRegistry>,
     tg_client: Option<grammers_client::Client>,
 ) {
-    let config = state.config();
-    // 接上进度文本出口（`CronHub::edit_queue`）：否则任务跑起来也没有任何进度编辑。
-    // 接上真实结果清洗（`ResultCleaner`）：否则延迟列没有 `ms`、速度不换算、
-    // 「每秒速度」不缩放 → 绘图色块全错。
+    state.set_task_executor_factory(Arc::new(move |state, config| {
+        Arc::new(MiaoSpeedTaskExecutor {
+            service: Arc::new(task_service(state, registry.clone(), tg_client.clone(), config)),
+        })
+    }));
+}
+
+fn task_service(
+    state: &AppState,
+    registry: Arc<ConnectionRegistry>,
+    tg_client: Option<grammers_client::Client>,
+    config: Arc<koipy_core::config::KoiConfig>,
+) -> MiaoSpeedTaskService {
     let cleaner: Arc<dyn crate::miaospeed::service::ResultCleanHook> = Arc::new(
         crate::miaospeed::service::CoreResultCleaner::new(state.language(), &config.image.speedFormat),
     );
@@ -197,9 +204,7 @@ pub fn install_task_executor(
             ));
         service = service.with_realtime_factory(realtime);
     }
-    state.set_task_executor(Arc::new(MiaoSpeedTaskExecutor {
-        service: Arc::new(service),
-    }));
+    service
 }
 
 #[cfg(test)]
@@ -325,5 +330,36 @@ mod tests {
             .expect("应构造出任务请求");
         assert_eq!(request.runtime.includeFilter, "US");
         assert_eq!(request.runtime.excludeFilter, "CN");
+    }
+    #[test]
+    fn reload_keeps_existing_task_settings_and_updates_new_tasks() {
+        let state = AppState::new(config_with_local_slave(), builtin_language());
+        let executor = executor_for(&state);
+        let build = || {
+            executor
+                .build_task_request(
+                    &state,
+                    &ctx("/test https://example.org/sub"),
+                    "test",
+                    &["/test".into(), "https://example.org/sub".into()],
+                    &serde_json::Value::Null,
+                )
+                .unwrap()
+        };
+        let before = build();
+        let mut next = (*state.config()).clone();
+        next.slaveConfig.speedScheduling = "sequential".into();
+        next.runtime.speedThreads = Some(15);
+        next.image.speedFormat = "MB/s".into();
+        state.replace_config(next);
+        let after = build();
+        let registry = Arc::new(ConnectionRegistry::new());
+        let old = task_service(&state, registry.clone(), None, before.config(&state));
+        let new = task_service(&state, registry, None, after.config(&state));
+        assert_eq!(old.speed_scheduling.as_deref(), Some("pipeline"));
+        assert_eq!(new.speed_scheduling.as_deref(), Some("sequential"));
+        assert_eq!(before.runtime.speedThreads, Some(4));
+        assert_eq!(after.runtime.speedThreads, Some(15));
+        assert_eq!(after.config(&state).image.speedFormat, "MB/s");
     }
 }
