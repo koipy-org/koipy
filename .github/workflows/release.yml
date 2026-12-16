@@ -210,15 +210,16 @@ jobs:
           RELEASE_ID: ${{ needs.version.outputs.release_id }}
         run: gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false
 
-  telegram:
-    needs: [version, publish]
+  telegram-build:
+    needs: version
+    outputs:
+      enabled: ${{ steps.settings.outputs.enabled }}
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     env:
       RELEASE_TAG: ${{ needs.version.outputs.tag }}
-      TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID || '@koipyc' }}
     steps:
       - name: Check Telegram release settings
         id: settings
@@ -239,14 +240,50 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify release version and archives
+      - name: Build Telegram publisher
         if: steps.settings.outputs.enabled == 'true'
+        shell: bash
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "koipy") | .version')
+          [[ "$version" == "$RELEASE_TAG" ]] || { echo '::error::Tag and workspace version differ'; exit 1; }
+          cargo build --locked -p xtask
+
+      - uses: actions/upload-artifact@v7
+        if: steps.settings.outputs.enabled == 'true'
+        with:
+          name: telegram-xtask
+          path: target/debug/xtask
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  telegram:
+    needs: [version, publish, telegram-build]
+    if: needs.telegram-build.outputs.enabled == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+      TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID || '@koipyc' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: telegram-xtask
+          path: target/debug
+
+      - name: Download and verify release archives
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "koipy") | .version')
-          [[ "$version" == "$RELEASE_TAG" ]] || { echo '::error::Tag and workspace version differ'; exit 1; }
           mkdir telegram-dist
           cd telegram-dist
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "koipy-${RELEASE_TAG}-*"
@@ -256,14 +293,12 @@ jobs:
             sha256sum --check --strict "$file.sha256"
           done
 
-      - name: Build and preview Telegram announcement
-        if: steps.settings.outputs.enabled == 'true'
+      - name: Preview Telegram announcement
         run: |
-          cargo build --locked -p xtask
+          chmod +x target/debug/xtask
           target/debug/xtask release announce --chat="$TELEGRAM_CHAT_ID" --artifacts-dir telegram-dist
 
       - name: Send Telegram release
-        if: steps.settings.outputs.enabled == 'true'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
         run: target/debug/xtask release announce --chat="$TELEGRAM_CHAT_ID" --artifacts-dir telegram-dist --yes
