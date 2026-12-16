@@ -671,11 +671,7 @@ impl BackendScheduler for SequentialScheduler {
     fn wait(&self, index: usize) -> BoxFuture<'_, ()> {
         self.0.wait(index)
     }
-    fn on_progress(&self, index: usize, current: usize, total: usize) {
-        if total > 0 && current >= total {
-            self.0.on_finished(index);
-        }
-    }
+    fn on_progress(&self, _index: usize, _current: usize, _total: usize) {}
     fn on_finished(&self, index: usize) {
         self.0.on_finished(index);
     }
@@ -830,19 +826,14 @@ mod tests {
     #[tokio::test]
     async fn sequential_scheduler_releases_only_after_completion() {
         let scheduler = create_scheduler(Some("sequential"), 2);
-        let s = scheduler.clone();
-        let waiter = tokio::spawn(async move {
-            s.wait(1).await;
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        scheduler.on_progress(0, 5, 10);
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        assert!(!waiter.is_finished(), "未完成前 sequential 不得放行");
-        scheduler.on_progress(0, 10, 10);
-        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
-            .await
-            .expect("完成后应放行")
-            .unwrap();
+        scheduler.wait(0).await;
+        let mut next = scheduler.wait(1);
+        for current in [0, 5, 10] {
+            scheduler.on_progress(0, current, 10);
+            assert!(futures_util::poll!(&mut next).is_pending());
+        }
+        scheduler.on_finished(0);
+        assert!(futures_util::poll!(&mut next).is_ready());
     }
 
     #[tokio::test]

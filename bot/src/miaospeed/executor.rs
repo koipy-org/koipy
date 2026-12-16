@@ -182,6 +182,7 @@ pub fn install_task_executor(
     let mut service = MiaoSpeedTaskService::new(registry, state.language())
         .with_progress_hub(state.cron_hub())
         .with_cleaner(cleaner.clone())
+        .with_speed_scheduling(config.slaveConfig.speedScheduling.clone())
         .with_runtime_defaults(config.runtime.clone());
     // 实时渲染需要 Telegram 客户端；离线场景（示例/测试）没有客户端，跳过。
     if let Some(tg_client) = tg_client {

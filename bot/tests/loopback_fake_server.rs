@@ -87,6 +87,7 @@ impl ProgressObserver for RecordingObserver {
 #[derive(Clone)]
 enum Step {
     Frame(String),
+    Gate(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>),
     Hold,
     Close,
     /// 保持连接直到客户端关闭，并把收到的 Close 帧 (code, reason) 记到槽里。
@@ -158,6 +159,10 @@ async fn handle_conn(ws: WebSocketStream<tokio::net::TcpStream>, script: Vec<Ste
                     return;
                 }
             }
+            Step::Gate(arrived, resume) => {
+                arrived.notify_one();
+                resume.notified().await;
+            }
             Step::Hold => {
                 // 不回帧，等客户端取消/关闭。
                 let _ = stream.next().await;
@@ -225,6 +230,62 @@ fn make_client(port: u16) -> MiaoSpeedClient {
 // ---------------------------------------------------------------------------
 // 用例
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn configured_sequential_speed_waits_for_the_first_result() {
+    use koipy_bot::miaospeed::{executor::install_task_executor, task_types::TaskRequest};
+    use koipy_bot::state::{AppState, builtin_language};
+    use koipy_core::config::KoiConfig;
+    use koipy_core::types::items::ItemType;
+    use tokio::sync::Notify;
+    use tokio::time::{Duration, timeout};
+
+    let config = KoiConfig::from_yaml_str("slaveConfig:\n  speedScheduling: sequential\n").unwrap();
+    let state = AppState::new(config, builtin_language());
+    install_task_executor(&state, Arc::new(ConnectionRegistry::new()), None);
+    let executor = state.task_executor().unwrap();
+    let mut request = TaskRequest::default();
+    request.items.push(ItemType {
+        name: "SPEED_AVERAGE".into(),
+        script: None,
+    });
+    request
+        .proxies
+        .push(json!({"name":"n1", "type":"ss", "server":"example.org", "port":443}));
+    let gates = [
+        (Arc::new(Notify::new()), Arc::new(Notify::new())),
+        (Arc::new(Notify::new()), Arc::new(Notify::new())),
+    ];
+    for (index, (arrived, resume)) in gates.iter().enumerate() {
+        let port = spawn_fake_server(vec![
+            Step::Frame(progress_frame(1)),
+            Step::Gate(arrived.clone(), resume.clone()),
+            Step::Frame(result_frame("v1")),
+        ])
+        .await;
+        let mut slave = loopback_slave(port);
+        slave.comment = format!("backend-{index}");
+        slave.id = Some(slave.comment.clone());
+        request.slaves.push(slave);
+    }
+    let task = tokio::spawn(async move { executor.execute(&mut request, "test", "test").await });
+    let limit = Duration::from_secs(5);
+    timeout(limit, gates[0].0.notified())
+        .await
+        .expect("first backend did not start");
+    assert!(
+        timeout(Duration::from_millis(150), gates[1].0.notified())
+            .await
+            .is_err(),
+        "second backend started before the first result"
+    );
+    gates[0].1.notify_one();
+    timeout(limit, gates[1].0.notified())
+        .await
+        .expect("second backend did not start");
+    gates[1].1.notify_one();
+    timeout(limit, task).await.unwrap().unwrap().unwrap();
+}
 
 #[tokio::test]
 async fn start_receives_progress_and_result() {
