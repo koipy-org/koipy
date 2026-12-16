@@ -4,7 +4,6 @@ admin: # 管理员，可以不填，不填删掉。首次启动自动设置管�
 - 12345678
 network: # 网络配置
   httpProxy: "http://host:port" # http代理，如果设置的话，bot会用这个拉取订阅
-  socks5Proxy: "socks5://host:port" # socks5代理， bot的代理在下面bot那一栏填
   userAgent: "ClashMetaForAndroid/2.8.9.Meta Mihomo/0.16" # UA设置，影响订阅获取
 subscription: # 订阅获取相关配置
   age: # age 加密订阅解密配置，仅支持 age X25519 ASCII armor 格式；不依赖额外二进制
@@ -91,18 +90,6 @@ image:
         label: 0
         name: ''
         value: '#ffffff'
-      speedTitle: # 速度图标题栏颜色
-        alpha: 255
-        end-color: '#ffffff'
-        label: 0
-        name: ''
-        value: '#EAEAEA'
-      topoTitle: # 拓扑图标题栏颜色
-        alpha: 255
-        end-color: '#ffffff'
-        label: 0
-        name: ''
-        value: '#EAEAEA'
     delay: # 延迟配色
     - label: 1 # 延迟的值， >1 就采用这个颜色 单位ms
       name: '1'
@@ -234,7 +221,6 @@ image:
     source: TwemojiLocalSource
   endColorsSwitch: false
   font: ./resources/alibaba-Regular.otf #字体路径
-  speedEndColorSwitch: false # 是否开启渐变色
   invert: false # 是否将图片取反色，与透明度模式不兼容，开启此项透明度将失效
   save: true # 是否保存图片到本地，设置为false时，图片将不会保存到本地，默认保存到本地备份(true)
   pixelThreshold: 2500x3500 # 图片像素阈值，超过阈值则发送原图，否则发送压缩图片，发送压缩图有助于让TG客户端自动下载图片以提升视觉体验。格式：宽的像素x高的像素，例如：2500x3500
@@ -365,7 +351,6 @@ slaveConfig: # 后端配置
   # 2. 流水线模式（当第一个测速后端测完第一个节点，第二个后端才开始发送测速任务，以此类推）
   # 3. 串行模式（前一个后端全部测完后下一个才开始）
   speedScheduling: pipeline 
-  geoClustering: true # 是否开启拓扑结果的聚类排序，默认为true。开启后会将结果相同或相近的后端排列在一起，提高绘图时的单元格合并率，使图片更整洁。
   slaves: # 后端列表，注意是数组类型
     - type: miaospeed # 固定值，目前只这个支持
       id: "localmiaospeed" # 后端id

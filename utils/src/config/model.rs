@@ -321,9 +321,7 @@ cfg_struct! {
         inbound: Color = Color::default(),
         outbound: Color = Color::default(),
         speed: Color = Color::default(),
-        speedTitle: Color = Color { value: "#EAEAEA".to_string(), ..Color::default() },
         scriptTitle: Color = Color { value: "#EAEAEA".to_string(), ..Color::default() },
-        topoTitle: Color = Color { value: "#EAEAEA".to_string(), ..Color::default() },
     }
 }
 
@@ -407,7 +405,6 @@ cfg_struct! {
         pixelThreshold: String = "2500x3500".to_string(),
         font: String = DEFAULT_FONT_PATH.to_string(),
         emoji: EmojiCfg = EmojiCfg::default(),
-        speedEndColorSwitch: bool = false,
         endColorsSwitch: bool = false,
         compress: bool = false,
         invert: bool = false,
@@ -543,7 +540,6 @@ cfg_struct! {
         showID: bool = true,
         slaves: Option<Vec<Value>> = None,
         speedScheduling: String = "pipeline".to_string(),
-        geoClustering: bool = true,
     }
 }
 
@@ -663,7 +659,6 @@ cfg_struct! {
 
 cfg_struct! {
     pub struct NetworkCfg {
-        socks5Proxy: Option<String> = None,
         httpProxy: Option<String> = None,
         userAgent: Option<String> = None,
     }

@@ -249,7 +249,6 @@ fn defaults_match_python_when_config_is_empty() {
         Some("https://www.gstatic.com/generate_204")
     );
     assert_eq!(cfg.slaveConfig.speedScheduling, "pipeline");
-    assert!(cfg.slaveConfig.geoClustering);
     assert_eq!(cfg.subconverter.mode, "builtin");
     assert!(cfg.subconverter.islocal());
     assert_eq!(cfg.subscription.age.publicKeyHeader, "X-Age-Public-Key");

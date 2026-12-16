@@ -71,7 +71,7 @@ cargo build --release --locked -p koipy
 | `admin` | 将示例 ID 替换为自己的 Telegram 数字 ID。若管理员列表为空，首位符合条件的私聊用户会成为管理员。 |
 | `bot.bot-token` | 填写机器人的 Token。 |
 | `slaveConfig.slaves` | 替换示例后端，核对地址、路径、连接口令和 TLS 设置。 |
-| `bot.proxy`、`network.httpProxy`、`network.socks5Proxy` | 按需设置代理，直连时删除示例代理项。 |
+| `bot.proxy`、`network.httpProxy` | 按需设置代理，直连时删除示例代理项。 |
 | `license` | 按部署要求填写。当前版本尚未接入许可证解析。 |
 
 > [!IMPORTANT]

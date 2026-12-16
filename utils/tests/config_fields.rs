@@ -80,8 +80,15 @@ fn top_level_keys_match_python() {
 }
 
 #[test]
-fn every_python_field_path_exists_in_rust() {
-    let py = python_paths();
+fn retained_python_field_paths_exist_in_rust() {
+    let mut py = python_paths();
+    py.retain(|path| {
+        !matches!(
+            path.as_str(),
+            "network.socks5Proxy" | "slaveConfig.geoClustering" | "image.speedEndColorSwitch"
+        ) && !path.starts_with("image.color.background.speedTitle.")
+            && !path.starts_with("image.color.background.topoTitle.")
+    });
     let rs = rust_paths();
 
     let missing: Vec<&String> = py.difference(&rs).collect();

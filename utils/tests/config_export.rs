@@ -13,7 +13,44 @@ const INPUT: &str = include_str!("../../tests/fixtures/config_export_input.yaml"
 const BASELINE: &str = include_str!("../../tests/fixtures/config_export_baseline.json");
 
 fn baseline() -> serde_json::Value {
-    serde_json::from_str(BASELINE).unwrap_or_else(|e| panic!("基线 fixture 必须可解析: {e}"))
+    let mut root: serde_json::Value =
+        serde_json::from_str(BASELINE).unwrap_or_else(|e| panic!("Invalid baseline: {e}"));
+    // Remove only the retired fields from Python's expected exports.
+    for path in [
+        "/to_dict_retain_raw_false",
+        "/to_dict_retain_raw_true",
+        "/to_yaml_data",
+        "/to_json_data",
+        "/safe_copy_to_dict",
+        "/apply_patch/to_dict_retain_raw_false",
+        "/apply_patch/to_dict_retain_raw_true",
+    ] {
+        let field = root
+            .pointer_mut(path)
+            .unwrap_or_else(|| panic!("Missing export: {path}"));
+        let mut value = parse_yaml(field.as_str().unwrap_or_default());
+        for (section, key) in [
+            ("network", "socks5Proxy"),
+            ("slaveConfig", "geoClustering"),
+            ("image", "speedEndColorSwitch"),
+            ("background", "speedTitle"),
+            ("background", "topoTitle"),
+        ] {
+            let parent = if section == "background" {
+                value
+                    .get_mut("image")
+                    .and_then(|image| image.get_mut("color"))
+                    .and_then(|color| color.get_mut(section))
+            } else {
+                value.get_mut(section)
+            };
+            if let Some(map) = parent.and_then(Value::as_mapping_mut) {
+                map.remove(key);
+            }
+        }
+        *field = serde_json::Value::String(to_canonical_json(&value).unwrap_or_else(|e| panic!("Invalid export: {e}")));
+    }
+    root
 }
 
 fn baseline_str(field: &str) -> String {
