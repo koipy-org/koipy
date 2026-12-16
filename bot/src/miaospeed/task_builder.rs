@@ -559,6 +559,28 @@ mod tests {
             .expect("应构建成功")
     }
 
+    #[tokio::test]
+    async fn builtin_loads_single_trojan_link() {
+        let mut config = base_config();
+        config.subconverter.enable = true;
+        let lang = builtin_language();
+        for link in [
+            "trojan://demo@example.org:443?sni=example.com#HK-01",
+            "trojan：//demo@example.org:443?sni=example.com#HK-01",
+        ] {
+            let request = build(&config, &invocation("test", &[link])).request;
+            let cleaner = crate::miaospeed::job::load_task_cleaner(&config, &lang, &request)
+                .await
+                .unwrap();
+            let proxies = cleaner.proxies();
+            assert_eq!(proxies.len(), 1);
+            assert_eq!(proxies[0]["type"], "trojan");
+            assert_eq!(proxies[0]["name"], "HK-01");
+            assert_eq!(proxies[0]["server"], "example.org");
+            assert_eq!(proxies[0]["sni"], "example.com");
+        }
+    }
+
     /// Checks the presets for built-in task commands.
     #[test]
     fn builtin_task_profiles_match_python() {

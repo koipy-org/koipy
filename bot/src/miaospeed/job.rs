@@ -279,9 +279,7 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// 订阅拉取 + Clash 清洗，返回**未过滤**的清洗器（节点过滤由调用方按 runtime 施加）。
-///
-/// 支持 http(s) 订阅地址、本地文件路径、直接给出的节点行文本。
+/// Loads an HTTP subscription or an inline proxy link without applying task filters.
 pub async fn load_cleaner(
     config: &koipy_core::config::model::KoiConfig,
     url: &str,
@@ -314,7 +312,17 @@ pub async fn load_cleaner(
             }
         }
     } else {
-        std::fs::read_to_string(url).map_err(|e| format!("读取 {url} 失败: {e}"))?
+        let Some((scheme, rest)) = url.split_once([':', '：']).filter(|(_, rest)| rest.starts_with("//")) else {
+            return Err("请提供订阅地址或节点链接".to_string());
+        };
+        if !config.subconverter.enable || !config.subconverter.islocal() {
+            return Err("直接使用节点链接需要开启内置订阅转换".to_string());
+        }
+        let cleaner = cleaner_from_raw(&format!("{scheme}:{rest}"));
+        if cleaner.proxies().is_empty() {
+            return Err("无法解析节点链接".to_string());
+        }
+        return Ok(cleaner);
     };
 
     Ok(cleaner_from_raw(&raw))
@@ -342,7 +350,7 @@ pub fn cleaner_from_raw(raw: &str) -> koipy_core::cleaner::clash::ClashCleaner {
     use koipy_core::cleaner::clash::ClashCleaner;
 
     let mut cleaner = ClashCleaner::new(None, false);
-    cleaner.load(raw);
+    cleaner.load_inline(raw);
     cleaner.check();
     if !cleaner.proxies().is_empty() {
         return cleaner;
@@ -355,7 +363,7 @@ pub fn cleaner_from_raw(raw: &str) -> koipy_core::cleaner::clash::ClashCleaner {
         && !text.trim().is_empty()
     {
         let mut converted = ClashCleaner::new(None, false);
-        converted.load(&text);
+        converted.load_inline(&text);
         converted.check();
         converted.pass_info = pass_info;
         return converted;
@@ -418,9 +426,8 @@ mod tests {
         assert!(pre_render_fallback_text(&lang, &request, &result).is_none());
     }
 
-    /// 本地 Clash 配置文件 → 清洗出可测节点（覆盖节点来源链路，不联网）。
     #[tokio::test]
-    async fn load_proxies_reads_clash_file() {
+    async fn task_inputs_never_load_local_files() {
         let dir = std::env::temp_dir().join("koipy-job-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sub.yaml");
@@ -430,13 +437,24 @@ mod tests {
         )
         .unwrap();
 
-        let config = koipy_core::config::model::KoiConfig::default();
-        let proxies = load_proxies(&config, path.to_str().unwrap()).await.unwrap();
-        assert_eq!(proxies.len(), 1, "应清洗出 1 个节点: {proxies:?}");
-        assert_eq!(proxies[0]["name"], serde_json::json!("HK-01"));
-        assert_eq!(proxies[0]["type"], serde_json::json!("ss"));
+        let mut config = koipy_core::config::model::KoiConfig::default();
+        let input = path.to_str().unwrap();
+        assert!(load_proxies(&config, input).await.is_err());
+        config.subconverter.enable = true;
+        assert!(load_proxies(&config, input).await.is_err());
+        assert!(cleaner_from_raw(input).proxies().is_empty());
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn invalid_node_link_does_not_expose_credentials() {
+        let mut config = koipy_core::config::model::KoiConfig::default();
+        config.subconverter.enable = true;
+        let err = load_proxies(&config, "unknown://secret@example.org:443")
+            .await
+            .unwrap_err();
+        assert!(!err.contains("secret"));
     }
 
     #[tokio::test]

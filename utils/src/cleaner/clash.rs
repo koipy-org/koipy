@@ -136,10 +136,19 @@ impl ClashCleaner {
         } else {
             None
         };
-        let raw = Self::strip_bom(file.as_deref().unwrap_or(data));
+        self.load_yaml(file.as_deref().unwrap_or(data), file.is_none());
+    }
+
+    /// Parses subscription text without resolving file paths.
+    pub fn load_inline(&mut self, data: &str) {
+        self.load_yaml(data, true);
+    }
+
+    fn load_yaml(&mut self, data: &str, retry_tabs: bool) {
+        let raw = Self::strip_bom(data);
         self.pass_info = Self::extract_pass_info(raw);
         let mut parsed = serde_yaml::from_str(raw);
-        if parsed.is_err() && file.is_none() && raw.contains('\t') {
+        if parsed.is_err() && retry_tabs && raw.contains('\t') {
             parsed = serde_yaml::from_str(&Self::notag(raw));
         }
         match parsed {
