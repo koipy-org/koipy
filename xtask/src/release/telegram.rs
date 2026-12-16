@@ -114,7 +114,7 @@ impl<'a> Announcement<'a> {
             };
             files.push(Archive { path, name, note, size });
         }
-        ensure!(!files.is_empty(), "No archives for v{version}");
+        ensure!(!files.is_empty(), "No archives for {version}");
         Ok(Self {
             chat,
             version,
@@ -130,7 +130,7 @@ impl<'a> Announcement<'a> {
             let name = file.name;
             let url = match (self.chat.strip_prefix('@'), ids.get(i)) {
                 (Some(user), Some(id)) => format!("https://t.me/{user}/{id}"),
-                _ => format!("{REPO}/releases/download/v{}/{name}", self.version),
+                _ => format!("{REPO}/releases/download/{}/{name}", self.version),
             };
             let label = if rich {
                 format!("[{name}]({url})")
@@ -143,7 +143,7 @@ impl<'a> Announcement<'a> {
     }
 
     pub(super) fn markdown(&self, ids: &[i64]) -> String {
-        let mut out = format!("# 🔔 Koipy v{}\n\n\\#release\n\n{}", self.version, sections(&self.body));
+        let mut out = format!("# 🔔 Koipy {}\n\n\\#release\n\n{}", self.version, sections(&self.body));
         if !self.english.is_empty() {
             out.push_str(&format!(
                 "\n\n<details><summary>English</summary>\n\n{}\n\n</details>",
@@ -156,7 +156,7 @@ impl<'a> Announcement<'a> {
     }
 
     fn plain_text(&self, ids: &[i64]) -> String {
-        let title = format!("🔔Koipy v{} 发布包\n\n⬆️更新日志:\n\n", self.version);
+        let title = format!("🔔Koipy {} 发布包\n\n⬆️更新日志:\n\n", self.version);
         let downloads = format!("\n\n下载\n{}", self.downloads(ids, false));
         let mut available = 4096usize.saturating_sub(title.encode_utf16().count() + downloads.encode_utf16().count());
         let body: String = self
@@ -176,7 +176,7 @@ impl<'a> Announcement<'a> {
     fn reply(&self, ids: &[i64]) -> Value {
         json!({"chat_id": self.chat, "reply_parameters":{"message_id": ids.last()},
         "reply_markup": {"inline_keyboard": [
-            [{"text":"GitHub Release", "url":format!("{REPO}/releases/tag/v{}",self.version)}],
+            [{"text":"GitHub Release", "url":format!("{REPO}/releases/tag/{}",self.version)}],
             [{"text":"问题反馈", "url":format!("{REPO}/issues")}, {"text":"源码", "url":REPO}]
         ]}})
     }
@@ -279,7 +279,7 @@ mod tests {
         assert_eq!(reply["reply_parameters"]["message_id"], 43);
         assert_eq!(
             reply["reply_markup"]["inline_keyboard"][0][0]["url"],
-            format!("{REPO}/releases/tag/v3.0.1")
+            format!("{REPO}/releases/tag/3.0.1")
         );
     }
 
@@ -290,7 +290,7 @@ mod tests {
         msg.body = "🎉".repeat(5000);
         let plain = msg.plain_text(&[42]);
         assert!(plain.encode_utf16().count() <= 4096);
-        assert!(plain.contains("/releases/download/v3.0.1/app.zip"));
+        assert!(plain.contains("/releases/download/3.0.1/app.zip"));
         assert!(!plain.contains("t.me/"));
     }
 

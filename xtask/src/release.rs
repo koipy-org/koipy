@@ -127,7 +127,7 @@ fn versioned_artifacts(artifacts_dir: &Path, version: Option<&str>) -> anyhow::R
                     continue;
                 };
                 if let Some(v) = version
-                    && stem != format!("koipy-v{v}-{target}")
+                    && stem != format!("koipy-{v}-{target}")
                     && stem != format!("{legacy}-v{v}")
                 {
                     continue;
@@ -207,13 +207,13 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("koipy-linux-amd64-v2.0.2.tar.gz"), b"x").unwrap();
-        let linux = dir.join("koipy-v3.0.0-x86_64-unknown-linux-musl.tar.gz");
+        let linux = dir.join("koipy-3.0.1-x86_64-unknown-linux-musl.tar.gz");
         fs::write(&linux, b"x").unwrap();
         fs::write(dir.join("koipy-preview-42-1-abcdef12-x86_64-pc-windows-msvc.zip"), b"x").unwrap();
         fs::write(dir.join("koipy-v3.0.0-aarch64-unknown-linux-musl.tar.gz.sha256"), b"x").unwrap();
         fs::write(dir.join("koipy-darwin-amd64-v2.0.2.zip"), b"x").unwrap();
         fs::write(dir.join("unrelated.zip"), b"x").unwrap();
-        let release = versioned_artifacts(&dir, Some("3.0.0")).unwrap();
+        let release = versioned_artifacts(&dir, Some("3.0.1")).unwrap();
         assert_eq!(release.len(), 1);
         assert_eq!(release[0].1, linux);
         let got = collect_artifacts(&dir).unwrap();

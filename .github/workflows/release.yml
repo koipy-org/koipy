@@ -212,7 +212,7 @@ jobs:
 
   telegram:
     needs: [version, publish]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -226,7 +226,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
         run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ ! "$RELEASE_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo 'Skipping Telegram for a non-stable tag.'
           elif [[ -z "$TELEGRAM_BOT_TOKEN" ]]; then
             echo '::notice::Set TELEGRAM_TOKEN to enable Telegram announcements.'
@@ -246,7 +246,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "koipy") | .version')
-          [[ "v$version" == "$RELEASE_TAG" ]] || { echo '::error::Tag and workspace version differ'; exit 1; }
+          [[ "$version" == "$RELEASE_TAG" ]] || { echo '::error::Tag and workspace version differ'; exit 1; }
           mkdir telegram-dist
           cd telegram-dist
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "koipy-${RELEASE_TAG}-*"

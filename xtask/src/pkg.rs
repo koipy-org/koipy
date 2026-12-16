@@ -21,7 +21,7 @@ pub fn info() -> anyhow::Result<()> {
 pub fn release_pack(output_dir: &Path, no_build: bool) -> anyhow::Result<()> {
     let version = env!("CARGO_PKG_VERSION");
     let platform = util::platform_name()?;
-    let tag = format!("koipy-v{version}-{}", env!("KOIPY_TARGET"));
+    let tag = format!("koipy-{version}-{}", env!("KOIPY_TARGET"));
     let exe_name = if platform == "windows" { "koipy.exe" } else { "koipy" };
 
     let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
