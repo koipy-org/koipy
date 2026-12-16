@@ -1944,7 +1944,7 @@ dependencies = [
 
 [[package]]
 name = "koipy"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1957,7 +1957,7 @@ dependencies = [
 
 [[package]]
 name = "koipy-bot"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "bytes",
  "chrono",
@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "koipy-core"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "ab_glyph",
  "aes",
@@ -4461,7 +4461,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "chrono",

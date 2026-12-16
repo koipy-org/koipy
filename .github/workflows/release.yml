@@ -210,6 +210,64 @@ jobs:
           RELEASE_ID: ${{ needs.version.outputs.release_id }}
         run: gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false
 
+  telegram:
+    needs: [version, publish]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+      TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID || '@koipyc' }}
+    steps:
+      - name: Check Telegram release settings
+        id: settings
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Skipping Telegram for a non-stable tag.'
+          elif [[ -z "$TELEGRAM_BOT_TOKEN" ]]; then
+            echo '::notice::Set TELEGRAM_TOKEN to enable Telegram announcements.'
+          else
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.settings.outputs.enabled == 'true'
+        with:
+          persist-credentials: false
+
+      - name: Verify release version and archives
+        if: steps.settings.outputs.enabled == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "koipy") | .version')
+          [[ "v$version" == "$RELEASE_TAG" ]] || { echo '::error::Tag and workspace version differ'; exit 1; }
+          mkdir telegram-dist
+          cd telegram-dist
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "koipy-${RELEASE_TAG}-*"
+          for target in x86_64-unknown-linux-musl.tar.gz aarch64-unknown-linux-musl.tar.gz x86_64-pc-windows-msvc.zip; do
+            file="koipy-${RELEASE_TAG}-${target}"
+            [[ -s "$file" && -s "$file.sha256" ]]
+            sha256sum --check --strict "$file.sha256"
+          done
+
+      - name: Build and preview Telegram announcement
+        if: steps.settings.outputs.enabled == 'true'
+        run: |
+          cargo build --locked -p xtask
+          target/debug/xtask release announce --chat="$TELEGRAM_CHAT_ID" --artifacts-dir telegram-dist
+
+      - name: Send Telegram release
+        if: steps.settings.outputs.enabled == 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+        run: target/debug/xtask release announce --chat="$TELEGRAM_CHAT_ID" --artifacts-dir telegram-dist --yes
+
   docker:
     needs: [version, publish]
     if: github.ref == 'refs/heads/rust' || (github.event_name == 'push' && github.ref_type == 'tag')

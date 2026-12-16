@@ -246,7 +246,7 @@ pub(crate) fn botinfo(state: &AppState) -> String {
     let commit = option_env!("KOIPY_COMMIT").unwrap_or("unknown");
     let build_time = option_env!("KOIPY_BUILD_TIME").unwrap_or("unknown");
     format!(
-        "{}: `{}`\n{}: `{commit}`\n{}: `{build_time}`\n",
+        "{}: `{}`\n{}: `{commit:.7}`\n{}: `{build_time}`\n",
         lang_text_or(state, "bot_version", "Bot版本"),
         koipy_core::VERSION,
         lang_text(state, "commit"),
@@ -266,7 +266,7 @@ fn sysinfo(state: &AppState) -> String {
         lang_text(state, "sysn"),
         lang_text(state, "sysv"),
         lang_text(state, "syst"),
-        lang_text(state, "pyv"),
+        lang_text(state, "release_version"),
         koipy_core::VERSION,
         lang_text(state, "mem"),
         match (used_mem, total_mem) {
@@ -591,8 +591,10 @@ mod tests {
     fn panel_contains_system_and_bot_info() {
         let body = only_text(panel(&ctx("/panel"), &state()));
         assert!(body.contains("控制面板"), "应包含 panel 文案: {body}");
-        assert!(body.contains(env!("CARGO_PKG_VERSION")));
-        assert!(body.contains("提交哈希"), "应包含 commit 行: {body}");
+        assert!(body.contains(&format!("发行版本: `koipy-rust {}`", koipy_core::VERSION)));
+        let commit = option_env!("KOIPY_COMMIT").unwrap_or("unknown");
+        let short = commit.chars().take(7).collect::<String>();
+        assert!(body.contains(&format!("提交哈希: `{short}`")), "{body}");
     }
 
     /// 回归：普通 `cargo build` / `cargo test` 也必须拿到构建元数据，不能一直是 unknown。
@@ -601,7 +603,8 @@ mod tests {
         let commit = option_env!("KOIPY_COMMIT").unwrap_or("unknown");
         let build_time = option_env!("KOIPY_BUILD_TIME").unwrap_or("unknown");
         let body = botinfo(&state());
-        assert!(body.contains(commit) && body.contains(build_time), "实际: {body}");
+        assert!(body.contains(build_time), "{body}");
+        assert!(about_info_rows(&state()).contains(commit));
 
         // 有 .git 时 build.rs 必须给出真实值；源码 tarball（无 .git）不强制。
         let git_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.git");

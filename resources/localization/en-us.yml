@@ -329,7 +329,7 @@ progress-4: '⚙️Slave:'
 progress-5: '🎉Queue size:'
 progress-6: 'Progress:'
 progress-7: ⏳Slave connectivity test in progress...
-pyv: Python Version
+release-version: Release Version
 query-not-found: ❌Button resource reclaimed
 realtime: "{c:danger}❌Real-time Rendering{}"
 realtime2: "{c:success}✔️Real-time Rendering{}"

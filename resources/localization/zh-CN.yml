@@ -329,7 +329,7 @@ progress-4: '⚙️后端:'
 progress-5: '🎉队列中的任务数量为:'
 progress-6: '当前进度:'
 progress-7: ⏳后端连通性测试进行中...
-pyv: Python版本
+release-version: 发行版本
 query-not-found: ❌按钮资源已回收~
 realtime: '{c:danger}❌实时渲染{}'
 realtime-guest: ❌访客模式不支持实时渲染，请关闭 realtime 参数后重试

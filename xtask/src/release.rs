@@ -8,6 +8,8 @@ use clap::Subcommand;
 
 use crate::util;
 
+mod telegram;
+
 /// Expected release artifacts for supported platforms.
 pub const RELEASE_ARTIFACTS: &[(&str, &str)] = &[
     ("x86_64-unknown-linux-musl", "koipy-linux-amd64"),
@@ -19,10 +21,10 @@ pub const RELEASE_ARTIFACTS: &[(&str, &str)] = &[
 
 #[derive(Debug, Subcommand)]
 pub enum ReleaseAction {
-    /// 向 Telegram 频道发送发布播报（changelog 消息 + 逐个上传归档 + 置顶最后一条）。
+    /// Upload the release archives and reply with a Telegram announcement.
     Announce {
         /// 目标频道（@频道名 或数字 id）。
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         chat: String,
         /// CHANGELOG.md 路径。
         #[arg(long, default_value = "CHANGELOG.md")]
@@ -78,44 +80,21 @@ pub fn run(action: ReleaseAction) -> anyhow::Result<()> {
                 None => crate::version::strip_pre_release(env!("CARGO_PKG_VERSION")).to_string(),
             };
 
-            let changelog_text = fs::read_to_string(&changelog_path)
-                .map_err(|e| anyhow::anyhow!("无法读取 {}: {e}", changelog_path.display()))?;
-            let message = build_changelog_message(&version, &changelog_text);
-            let uploads = collect_artifacts(&artifacts_dir)?;
-
+            let version = version.trim_start_matches('v');
+            crate::version::validate_version(version)?;
+            let uploads = versioned_artifacts(&artifacts_dir, Some(version))?;
+            let announcement = telegram::Announcement::load(&chat, version, &changelog_path, &uploads)?;
             if !yes {
-                println!("[dry-run] 目标频道 : {chat}");
-                println!("[dry-run] 版本    : v{version}");
-                println!("[dry-run] 播报文本:\n---\n{message}\n---");
-                println!("[dry-run] 上传归档:");
-                for (target, path) in &uploads {
-                    println!(
-                        "  {target}: {} ({} bytes)",
-                        path.display(),
-                        fs::metadata(path).map(|m| m.len()).unwrap_or(0)
-                    );
-                }
-                let missing: Vec<_> = RELEASE_ARTIFACTS
-                    .iter()
-                    .map(|(triple, _)| triple)
-                    .filter(|t| !uploads.iter().any(|(target, _)| target == *t))
-                    .collect();
-                if !missing.is_empty() {
-                    let names: Vec<String> = missing.into_iter().map(|t| (*t).to_string()).collect();
-                    println!("[dry-run] 缺失（将跳过）: {}", names.join(", "));
-                }
-                println!("[dry-run] 发送后将置顶最后一条归档消息。");
-                println!("确认无误后加 --yes 执行。");
+                println!("[dry-run] {chat}\n{}", announcement.markdown(&[]));
+                println!("[dry-run] Pass --yes to upload the files and post the announcement.");
                 return Ok(());
             }
-
-            let token = match &token {
-                Some(t) => t.clone(),
-                None => std::env::var("TELEGRAM_BOT_TOKEN")
-                    .map_err(|_| anyhow::anyhow!("缺少 bot token：--token 或环境变量 TELEGRAM_BOT_TOKEN"))?,
-            };
-            send_announcement(&token, proxy.as_deref(), &chat, &message, &uploads)?;
-            Ok(())
+            let token = token
+                .or_else(|| std::env::var("TELEGRAM_BOT_TOKEN").ok())
+                .filter(|t| !t.trim().is_empty())
+                .ok_or_else(|| anyhow::anyhow!("Missing TELEGRAM_BOT_TOKEN or --token"))?;
+            let client = util::http_client(proxy.as_deref(), Some(300))?;
+            announcement.send(&client, token.trim())
         }
         ReleaseAction::Notes { repo } => {
             let commits = get_commits_between_last_two_tags(&repo)?;
@@ -130,17 +109,12 @@ pub fn run(action: ReleaseAction) -> anyhow::Result<()> {
     }
 }
 
-/// Formats the changelog for a Telegram announcement.
-pub fn build_changelog_message(version: &str, changelog_text: &str) -> String {
-    let rest = match changelog_text.split_once('\n') {
-        Some((_, rest)) => rest.to_string(),
-        None => String::new(),
-    };
-    format!("🔔Koipy v{version} 发布包\n⬆️更新日志: \n\n{rest}")
-}
-
 /// Finds the expected release artifacts in the archive directory.
 pub fn collect_artifacts(artifacts_dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
+    versioned_artifacts(artifacts_dir, None)
+}
+
+fn versioned_artifacts(artifacts_dir: &Path, version: Option<&str>) -> anyhow::Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
     for &(target, legacy) in RELEASE_ARTIFACTS {
         let suffix = format!("-{target}");
@@ -152,6 +126,12 @@ pub fn collect_artifacts(artifacts_dir: &Path) -> anyhow::Result<Vec<(String, Pa
                 let Some(stem) = name.strip_suffix(".zip").or_else(|| name.strip_suffix(".tar.gz")) else {
                     continue;
                 };
+                if let Some(v) = version
+                    && stem != format!("koipy-v{v}-{target}")
+                    && stem != format!("{legacy}-v{v}")
+                {
+                    continue;
+                }
                 if stem.starts_with("koipy-") && stem.ends_with(&suffix) {
                     found = Some(entry.path());
                     break;
@@ -204,97 +184,10 @@ fn parse_nonempty_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn send_announcement(
-    token: &str,
-    proxy: Option<&str>,
-    chat: &str,
-    message: &str,
-    uploads: &[(String, PathBuf)],
-) -> anyhow::Result<()> {
-    let client = util::http_client(proxy, Some(120))?;
-    let api = |method: &str| format!("https://api.telegram.org/bot{token}/{method}");
-
-    let resp: serde_json::Value = client
-        .post(api("sendMessage"))
-        .json(&serde_json::json!({ "chat_id": chat, "text": message }))
-        .send()?
-        .error_for_status()?
-        .json()?;
-    if resp["ok"].as_bool() != Some(true) {
-        anyhow::bail!("sendMessage 失败: {resp}");
-    }
-    let message_id = resp["result"]["message_id"].as_i64().unwrap_or(0);
-    println!("[announce] 播报已发送 message_id={message_id}");
-
-    let mut last_message_id = message_id;
-    for (target, path) in uploads {
-        let file = fs::File::open(path)?;
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| target.clone());
-        let part = reqwest::blocking::multipart::Part::reader(file)
-            .file_name(file_name)
-            .mime_str("application/octet-stream")?;
-        let form = reqwest::blocking::multipart::Form::new()
-            .text("chat_id", chat.to_string())
-            .text("caption", target.clone())
-            .part("document", part);
-        let resp: serde_json::Value = client
-            .post(api("sendDocument"))
-            .multipart(form)
-            .send()?
-            .error_for_status()?
-            .json()?;
-        if resp["ok"].as_bool() != Some(true) {
-            anyhow::bail!("sendDocument({target}) 失败: {resp}");
-        }
-        if let Some(id) = resp["result"]["message_id"].as_i64() {
-            last_message_id = id;
-        }
-        println!("[announce] 已上传 {target}: {}", path.display());
-    }
-
-    let resp: serde_json::Value = client
-        .post(api("pinChatMessage"))
-        .json(&serde_json::json!({
-            "chat_id": chat,
-            "message_id": last_message_id,
-            "disable_notification": true,
-        }))
-        .send()?
-        .error_for_status()?
-        .json()?;
-    if resp["ok"].as_bool() != Some(true) {
-        anyhow::bail!("pinChatMessage 失败: {resp}");
-    }
-    println!("[announce] 已置顶 message_id={last_message_id}");
-    Ok(())
-}
-
 #[cfg(test)]
 #[allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn changelog_message_matches_python_join() {
-        let changelog = "## v2.0.2\n- fix a\n- fix b\n";
-        let msg = build_changelog_message("2.0.2", changelog);
-        assert_eq!(msg, "🔔Koipy v2.0.2 发布包\n⬆️更新日志: \n\n- fix a\n- fix b\n");
-    }
-
-    #[test]
-    fn changelog_message_single_line() {
-        let msg = build_changelog_message("1.0.0", "## v1.0.0");
-        assert_eq!(msg, "🔔Koipy v1.0.0 发布包\n⬆️更新日志: \n\n");
-    }
-
-    #[test]
-    fn changelog_message_empty_input() {
-        let msg = build_changelog_message("1.0.0", "");
-        assert_eq!(msg, "🔔Koipy v1.0.0 发布包\n⬆️更新日志: \n\n");
-    }
 
     #[test]
     fn parse_nonempty_lines_drops_blank() {
@@ -320,6 +213,9 @@ mod tests {
         fs::write(dir.join("koipy-v3.0.0-aarch64-unknown-linux-musl.tar.gz.sha256"), b"x").unwrap();
         fs::write(dir.join("koipy-darwin-amd64-v2.0.2.zip"), b"x").unwrap();
         fs::write(dir.join("unrelated.zip"), b"x").unwrap();
+        let release = versioned_artifacts(&dir, Some("3.0.0")).unwrap();
+        assert_eq!(release.len(), 1);
+        assert_eq!(release[0].1, linux);
         let got = collect_artifacts(&dir).unwrap();
         assert_eq!(got.len(), 3);
         assert_eq!(got[0].1, linux);
