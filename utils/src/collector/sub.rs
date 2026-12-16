@@ -40,6 +40,14 @@ pub struct SubCollector {
 impl SubCollector {
     /// Creates a subscription collector.
     pub fn new(suburl: &str, config: Option<&KoiConfig>) -> Self {
+        Self::configured(suburl, config, true)
+    }
+
+    pub fn new_with_conversion(suburl: &str, config: &KoiConfig, convert: bool) -> Self {
+        Self::configured(suburl, Some(config), convert)
+    }
+
+    fn configured(suburl: &str, config: Option<&KoiConfig>, convert: bool) -> Self {
         let mut headers = vec![("user-agent".to_string(), DEFAULT_SUB_UA.to_string())];
         let mut subcvt_conf = None;
         let mut sub_age = None;
@@ -59,7 +67,7 @@ impl SubCollector {
                     headers.push((public_key_header.to_string(), public_key.to_string()));
                 }
             }
-            if config.subconverter.enable {
+            if convert && config.subconverter.enable {
                 subcvt_conf = Some(config.subconverter.clone());
             }
         }

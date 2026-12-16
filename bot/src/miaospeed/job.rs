@@ -283,6 +283,14 @@ pub async fn load_cleaner(
     config: &koipy_core::config::model::KoiConfig,
     url: &str,
 ) -> Result<koipy_core::cleaner::clash::ClashCleaner, String> {
+    load_subscription(config, url, config.runtime.disableSubCvt.unwrap_or(false)).await
+}
+
+async fn load_subscription(
+    config: &koipy_core::config::KoiConfig,
+    url: &str,
+    disabled: bool,
+) -> Result<koipy_core::cleaner::clash::ClashCleaner, String> {
     use koipy_core::collector::sub::{SubCollector, SubConfigResult};
 
     if url.trim().is_empty() {
@@ -292,20 +300,25 @@ pub async fn load_cleaner(
     let raw: String = if url.starts_with("http://") || url.starts_with("https://") {
         // Reuse the subscription only while its positive cache lifetime is valid.
         let now = super::task_types::now_secs();
-        match crate::cache::cached_sub_raw(url, config.bot.cacheTime, now) {
+        let cache_key = if disabled {
+            format!("nocvt:{url}")
+        } else {
+            url.to_owned()
+        };
+        match crate::cache::cached_sub_raw(&cache_key, config.bot.cacheTime, now) {
             Some(cached) => {
                 tracing::info!(url, "订阅命中缓存（bot.cacheTime）");
                 cached
             }
             None => {
-                let mut collector = SubCollector::new(url, Some(config));
+                let mut collector = SubCollector::new_with_conversion(url, config, !disabled);
                 let text = match collector.get_sub_config(None, None).await {
                     Ok(SubConfigResult::Data(bytes)) => String::from_utf8_lossy(&bytes).to_string(),
                     Ok(_) => return Err("订阅获取失败".to_string()),
                     Err(err) => return Err(err.to_string()),
                 };
                 if config.bot.cacheTime > 0 {
-                    crate::cache::store_sub_raw(url, &text, super::task_types::now_secs());
+                    crate::cache::store_sub_raw(&cache_key, &text, super::task_types::now_secs());
                 }
                 text
             }
@@ -314,17 +327,17 @@ pub async fn load_cleaner(
         let Some((scheme, rest)) = url.split_once([':', '：']).filter(|(_, rest)| rest.starts_with("//")) else {
             return Err("请提供订阅地址或节点链接".to_string());
         };
-        if !config.subconverter.enable || !config.subconverter.islocal() {
+        if disabled || !config.subconverter.enable || !config.subconverter.islocal() {
             return Err("直接使用节点链接需要开启内置订阅转换".to_string());
         }
-        let cleaner = cleaner_from_raw(&format!("{scheme}:{rest}"));
+        let cleaner = parse_subscription(&format!("{scheme}:{rest}"), config.bot.strictMode, false);
         if cleaner.proxies().is_empty() {
             return Err("无法解析节点链接".to_string());
         }
         return Ok(cleaner);
     };
 
-    Ok(cleaner_from_raw(&raw))
+    Ok(parse_subscription(&raw, config.bot.strictMode, disabled))
 }
 
 /// 任务订阅清洗：`tg://` / `invite://` 走内存正文，其余保持原订阅链路。
@@ -334,10 +347,10 @@ pub async fn load_task_cleaner(
     request: &crate::miaospeed::task_types::TaskRequest,
 ) -> Result<koipy_core::cleaner::clash::ClashCleaner, String> {
     if !request.task.url.starts_with("tg://") && !request.task.url.starts_with("invite://") {
-        return load_cleaner(config, &request.task.url).await;
+        return load_subscription(config, &request.task.url, request.runtime.disableSubCvt).await;
     }
     crate::cache::cached_document_subscription(&request.task.url)
-        .map(|raw| cleaner_from_raw(&raw))
+        .map(|raw| parse_subscription(&raw, config.bot.strictMode, request.runtime.disableSubCvt))
         .ok_or_else(|| {
             tracing::warn!(url = %request.task.url, "内存订阅正文缓存未命中");
             lang.get_or("subget_err", "❌获取订阅失败，出错域名:").to_string()
@@ -346,12 +359,16 @@ pub async fn load_task_cleaner(
 
 /// Parses raw subscription text into a node cleaner.
 pub fn cleaner_from_raw(raw: &str) -> koipy_core::cleaner::clash::ClashCleaner {
+    parse_subscription(raw, false, false)
+}
+
+pub(crate) fn parse_subscription(raw: &str, strict: bool, disabled: bool) -> koipy_core::cleaner::clash::ClashCleaner {
     use koipy_core::cleaner::clash::ClashCleaner;
 
-    let mut cleaner = ClashCleaner::new(None, false);
+    let mut cleaner = ClashCleaner::new(None, strict);
     cleaner.load_inline(raw);
     cleaner.check();
-    if !cleaner.proxies().is_empty() {
+    if disabled || !cleaner.proxies().is_empty() {
         return cleaner;
     }
 
@@ -361,7 +378,7 @@ pub fn cleaner_from_raw(raw: &str) -> koipy_core::cleaner::clash::ClashCleaner {
     if let Ok(text) = koipy_core::subconvet::convert(raw, "clashmeta", false)
         && !text.trim().is_empty()
     {
-        let mut converted = ClashCleaner::new(None, false);
+        let mut converted = ClashCleaner::new(None, strict);
         converted.load_inline(&text);
         converted.check();
         converted.pass_info = pass_info;
@@ -545,5 +562,14 @@ mod tests {
         let name = publishing::result_media_filename(&request, "png");
         assert!(!name.contains(':'), "文件名不应含冒号: {name}");
         assert!(name.ends_with("-rule-name-sub.png"), "实际: {name}");
+    }
+    #[test]
+    fn strict_and_conversion_flags_apply_to_subscription_content() {
+        let raw = "proxies: [{name: test, type: unsupported, server: example.org, port: 443}]";
+        assert_eq!(parse_subscription(raw, false, true).proxies().len(), 1);
+        assert!(parse_subscription(raw, true, true).proxies().is_empty());
+        let link = "trojan://test@example.org:443#test";
+        assert_eq!(parse_subscription(link, true, false).proxies().len(), 1);
+        assert!(parse_subscription(link, false, true).proxies().is_empty());
     }
 }

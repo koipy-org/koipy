@@ -450,11 +450,11 @@ async fn spawn_execution(client: Client, state: Arc<AppState>, handle: Arc<Mutex
         let _session = ActiveGuestSession(inline_id);
         let _active = crate::ops::ActiveWork::Guest.track();
         let sub_result = if request.task.url.starts_with("tg://") {
-            download_guest_subdoc(&client, reply_message, &lang)
-                .await
-                .map(|raw| crate::miaospeed::job::cleaner_from_raw(&raw))
+            download_guest_subdoc(&client, reply_message, &lang).await.map(|raw| {
+                crate::miaospeed::job::parse_subscription(&raw, config.bot.strictMode, request.runtime.disableSubCvt)
+            })
         } else {
-            crate::miaospeed::job::load_cleaner(&config, &request.task.url).await
+            crate::miaospeed::job::load_task_cleaner(&config, &lang, &request).await
         };
         let mut cleaner = match sub_result {
             Ok(cleaner) => cleaner,
