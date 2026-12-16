@@ -12,7 +12,7 @@ use koipy_core::export::koi_draw::{KoiDraw, KoiVariant};
 use koipy_core::export::pro::{ProDraw, ProVariant, TopoDraw, TopoDrawPro};
 use koipy_core::localization::LanguagePack;
 
-use crate::miaospeed::results::ResultKeys;
+use crate::miaospeed::results::{ResultKeys, STYLE_KEY};
 use crate::miaospeed::task_types::{OUTPUT_IMAGE, OUTPUT_VIDEO, TaskRequest, TaskResult};
 use crate::perf::{RenderSource, RenderTimer};
 
@@ -56,6 +56,13 @@ pub fn select_render_kind(request: &TaskRequest, data: &Map<String, Value>) -> R
 pub fn info_table_from_data(data: &Map<String, Value>) -> InfoTable {
     let mut table = InfoTable::new();
     for (label, column) in data {
+        if label == STYLE_KEY {
+            table.insert(
+                label.clone(),
+                vec![CellValue::scalar(column.to_string())],
+            );
+            continue;
+        }
         if label.starts_with('_') {
             continue;
         }
@@ -643,11 +650,15 @@ mod tests {
     }
 
     #[test]
-    fn table_skips_underscore_keys_and_nests_lists() {
+    fn table_preserves_script_styles_skips_other_underscore_keys_and_nests_lists() {
         let mut data = data_koi();
+        let styles = json!({"IP类型3": [{"bg": "#ee6b73"}, {"bg": "#bae67e"}]});
+        data.insert(STYLE_KEY.to_string(), styles.clone());
         data.insert("_slave_names".to_string(), json!(["A", "B"]));
         let table = info_table_from_data(&data);
-        assert!(table.get("_slave_names").is_none(), "下划线键不进表");
+        assert!(table.get("_slave_names").is_none(), "其他下划线键不进表");
+        let style_json = table.get(STYLE_KEY).unwrap()[0].display();
+        assert_eq!(serde_json::from_str::<Value>(&style_json).unwrap(), styles);
         assert_eq!(table.get("节点名称").unwrap()[0], CellValue::scalar("香港01"));
         assert_eq!(table.get("地区解锁").unwrap()[0], CellValue::nested(["解锁", "N/A"]));
     }
