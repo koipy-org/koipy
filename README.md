@@ -12,6 +12,7 @@
   <a href="#报告预览">报告预览</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#常用指令">常用指令</a> ·
+  <a href="PERFORMANCE.md">性能测试</a> ·
   <a href="#重构对比">重构对比</a> ·
   <a href="resources/config.example.yaml">配置示例</a>
 </p>
@@ -156,30 +157,7 @@ docker run -d --name koipy --restart unless-stopped -v "$PWD/data:/app/data" "$I
 | 配置更新 | 共享可变配置对象 | 通过 `Arc<KoiConfig>` 共享配置快照，重载时替换 |
 | 报告生成 | Pillow 绘图和 PNG 编码 | Rust 绘制与编码，复用已解析字体、缩放图标和协议标识 |
 
-### 300 节点出图实测
-
-![同一份 300 节点报告，Python 出图 30.727 秒，PNG 8.70 MB，Rust 出图 0.763 秒，PNG 15.22 MB](.github/assets/benchmark.png)
-
-在这组历史测试中，Rust 将绘图与编码耗时从 **30.73 秒降到 0.76 秒**。两份报告的尺寸均为 2,412 × 19,825 像素。Rust 使用 RGBA 和快速压缩，输出文件约为 Python 版的 **1.75 倍**，上传大图时需要考虑带宽。
-
-<details>
-<summary>测试条件与更多操作对比</summary>
-
-2026 年 11 月 10 日，在 Windows、8 个逻辑核心、16 GB 内存的机器上，使用相同的 300 行 × 9 列数据。Python 3.11.12 使用 Pillow 10.1.0 和 RGB PNG，压缩级别为 6。Rust 使用 `opt-level=3` 和 RGBA PNG，快速压缩。计时范围为本地绘图和 PNG 编码，未计入后端测速、网络等待或 Telegram 上传。
-
-下表为 2026 年 11 月 1 日的独立微基准，Rust 使用 `opt-level="z"`。单次操作耗时越短越好。
-
-| 操作 | Python | Rust |
-| --- | ---: | ---: |
-| 加载配置文件 | 51.84 ms | **3.146 ms** |
-| 解析订阅 | 3.287 ms | **0.530 ms** |
-| 解析 Markdown | 1.168 ms | **0.266 ms** |
-| 清洗任务结果 | 0.263 ms | **0.107 ms** |
-| 单层配置键名规范化 | **0.048 ms** | 0.092 ms |
-
-实际耗时会随硬件、字体、报告列数和编码设置变化。
-
-</details>
+[查看性能测试、优化说明与复现方法](PERFORMANCE.md)
 
 ## 开发与运维
 

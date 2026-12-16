@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="180" viewBox="0 0 960 180" role="img" aria-labelledby="title desc">
+  <title id="title">koipy Rust 版优化前后的本地耗时</title>
+  <desc id="desc">300 条节点链接转 YAML 加速 875 倍，300 行带样式报告绘制加速 2.16 倍，40 行入口与 100 行出口的合并拓扑图绘制加速 2.50 倍。</desc>
+  <style>
+    text { font-family: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; text-anchor: middle; }
+    .label { fill: #cddaf7; font-size: 18px; font-weight: 600; }
+    .ratio { fill: #61e8da; font-size: 58px; font-weight: 700; }
+    .time { fill: #a5bce6; font-size: 18px; font-variant-numeric: tabular-nums; }
+    .time tspan { fill: #fff; font-weight: 600; }
+  </style>
+  <rect width="960" height="180" fill="#101b38"/>
+  <path d="M320 28v124 M640 28v124" stroke="#37496b"/>
+  <g class="label">
+    <text x="160" y="41">转为 YAML · 300 个节点</text>
+    <text x="480" y="41">带样式报告 · 300 行</text>
+    <text x="800" y="41">合并拓扑图 · 40 + 100 行</text>
+  </g>
+  <g class="ratio">
+    <text x="160" y="108">875×</text>
+    <text x="480" y="108">2.16×</text>
+    <text x="800" y="108">2.50×</text>
+  </g>
+  <g class="time">
+    <text x="160" y="149">1.63 s　→　<tspan>1.86 ms</tspan></text>
+    <text x="480" y="149">249.54 ms　→　<tspan>115.51 ms</tspan></text>
+    <text x="800" y="149">88.50 ms　→　<tspan>35.45 ms</tspan></text>
+  </g>
+</svg>
