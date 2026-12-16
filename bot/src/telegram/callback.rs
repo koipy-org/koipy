@@ -43,6 +43,20 @@ macro_rules! lang_or {
 pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: CallbackQuery) -> Result<bool> {
     let route = crate::query::router::route(query.data());
 
+    // Demo callbacks already contain both IDs, so no message lookup is needed.
+    if let (CallbackRoute::DemoImage, tl::enums::Update::BotCallbackQuery(update)) = (&route, &query.raw) {
+        let text = lang_or!(state, "demo3", "正在生成示例图，请稍候…");
+        if let Err(error) = query.answer().text(text).send().await {
+            warn!(%error, "Failed to acknowledge demo request");
+        }
+        spawn_demo_image(
+            Arc::clone(state),
+            query.peer_id().bot_api_dialog_id_unchecked(),
+            update.msg_id,
+        );
+        return Ok(false);
+    }
+
     // 按钮所在消息（可能加载失败——消息被删等）。
     // 内联按钮回调按设计没有可加载的聊天消息，guest 分支用内联消息 id 定位会话，
     // 不必尝试 load_message，否则每次点击都会打一条无害的 WARN。
@@ -282,38 +296,6 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
         }
         (CallbackRoute::ScriptOk, Some(msg), Some(key)) => submit_from_cache(client, state, msg, key).await,
         (CallbackRoute::LicenseAbout, Some(_msg), _) => Ok(()),
-        (CallbackRoute::DemoImage, Some(msg), _) => {
-            let chat_id = msg.peer_id().bot_api_dialog_id_unchecked();
-            let reply_to = msg.id();
-            let state = std::sync::Arc::clone(state);
-            let caption = lang_or!(state, "demo5", "示例图");
-            tokio::spawn(async move {
-                let config = state.config();
-                let resources = state
-                    .resources_dir()
-                    .unwrap_or_else(|| std::path::PathBuf::from("resources"));
-                // 绘图是 CPU 密集的，放到阻塞线程池里跑。
-                let rendered =
-                    tokio::task::spawn_blocking(move || crate::demo::render_demo_png(&config, &resources)).await;
-                match rendered {
-                    Ok(Ok(png)) => state.cron_hub().image_queue.put_image(
-                        chat_id,
-                        crate::queue::ws_message::ImageData::Bytes(png),
-                        caption,
-                        reply_to,
-                        Some("demo.png".to_string()),
-                        false,
-                        false,
-                        crate::queue::ws_message::ImageSendPriority::Normal,
-                        None,
-                        crate::miaospeed::task_types::now_secs() as i64,
-                    ),
-                    Ok(Err(err)) => tracing::warn!(error = %err, "示例图渲染失败"),
-                    Err(err) => tracing::warn!(error = %err, "示例图渲染任务失败"),
-                }
-            });
-            Ok(())
-        }
         (CallbackRoute::SpeedRealtimeToggle, Some(msg), _) => {
             let sender_id = query.sender_id().bare_id().unwrap_or_default();
             if !crate::filters::is_user_actor(&state.config().user, sender_id, None) {
@@ -390,6 +372,33 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
     let _ = query.answer().send().await;
     result?;
     Ok(false)
+}
+
+fn spawn_demo_image(state: Arc<AppState>, chat_id: i64, reply_to: i32) {
+    let caption = lang_or!(state, "demo5", "示例图");
+    tokio::spawn(async move {
+        let config = state.config();
+        let resources = state
+            .resources_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("resources"));
+        let rendered = tokio::task::spawn_blocking(move || crate::demo::render_demo_png(&config, &resources)).await;
+        match rendered {
+            Ok(Ok(png)) => state.cron_hub().image_queue.put_image(
+                chat_id,
+                crate::queue::ws_message::ImageData::Bytes(png),
+                caption,
+                reply_to,
+                Some("demo.png".to_string()),
+                false,
+                false,
+                crate::queue::ws_message::ImageSendPriority::Normal,
+                None,
+                crate::miaospeed::task_types::now_secs() as i64,
+            ),
+            Ok(Err(err)) => tracing::warn!(error = %err, "示例图渲染失败"),
+            Err(err) => tracing::warn!(error = %err, "示例图渲染任务失败"),
+        }
+    });
 }
 
 /// Identifies the cached selection for a callback message.

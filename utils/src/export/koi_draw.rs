@@ -1081,12 +1081,14 @@ impl KoiDraw {
                 return Some(Arc::clone(hit));
             }
         }
-        let full = kind.draw(&self.cfg.resources_dir, Some(background), is_ssr).ok()?;
-        let resized = Arc::new(crate::logo::raster::resize_lanczos(
-            &full,
-            logosize as u32,
-            logosize as u32,
-        ));
+        let size = logosize.max(1) as u32;
+        let resized = Arc::new(match kind {
+            crate::logo::LogoKind::Sudoku => crate::logo::sudoku::render(size),
+            _ => {
+                let full = kind.draw(&self.cfg.resources_dir, Some(background), is_ssr).ok()?;
+                crate::logo::raster::resize_lanczos(&full, size, size)
+            }
+        });
         let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.insert(key, Arc::clone(&resized));
         Some(resized)
