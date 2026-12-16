@@ -96,6 +96,18 @@ pub fn parse_url(string: &str, subcvtconf: Option<&SubConverterCfg>) -> Option<S
     if string.is_empty() {
         return None;
     }
+    if subcvtconf.is_some_and(|conf| conf.enable && conf.islocal()) {
+        let mut words = string.split_whitespace();
+        let first = words.next()?;
+        let source = if first.starts_with('/') {
+            words.next().unwrap_or("")
+        } else {
+            first
+        };
+        if crate::subconvet::parsers::is_proxy_link(source) {
+            return Some(source.to_string());
+        }
+    }
     if let Some(m) = url_pattern().find(string) {
         return Some(m.as_str().to_string());
     }

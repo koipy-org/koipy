@@ -33,6 +33,8 @@ pub const SUPPORT_PROXY_TYPE: &[&str] = &[
     "openvpn",
     "tailscale",
     "shadowquic",
+    "easytier",
+    "zerotier",
     "x365",
     "miu",
     "ninja",

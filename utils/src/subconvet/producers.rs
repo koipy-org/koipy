@@ -187,11 +187,68 @@ pub fn produce_clashmeta(proxies: &[Mapping], metadata: Option<&Mapping>) -> Str
     render_clashmeta(proxies.iter().cloned(), metadata.cloned().unwrap_or_default())
 }
 
+fn clash_node(node: Mapping) -> Option<Value> {
+    let mut node = normalize_owned(node);
+    match node.get("type").and_then(Value::as_str) {
+        Some("masque-surge") => return None,
+        Some("anytls") if node.get("reuse").and_then(Value::as_bool) == Some(false) => {
+            node.remove("reuse");
+            node.insert("disable-reuse".into(), true.into());
+        }
+        Some("snell") => {
+            let version = node.get("version").and_then(python_int).unwrap_or(1);
+            if node.contains_key("version") {
+                node.insert("version".into(), version.into());
+            }
+            if version < 3 {
+                node.remove("udp");
+            }
+            if version < 6 {
+                node.remove("mode");
+            }
+            if node.get("plugin").and_then(Value::as_str) == Some("shadow-tls")
+                && let Some(Value::Mapping(mut opts)) = node.remove("plugin-opts")
+            {
+                node.remove("plugin");
+                opts.insert("mode".into(), "shadow-tls".into());
+                node.insert("obfs-opts".into(), Value::Mapping(opts));
+            }
+        }
+        Some("vless") if node.get("network").and_then(Value::as_str) == Some("xhttp") => {
+            let upstream_reality =
+                node.contains_key("reality-opts") && node.get("tls").and_then(Value::as_bool) == Some(true);
+            if let Some(down) = node
+                .get_mut("xhttp-opts")
+                .and_then(|opts| opts.get_mut("download-settings"))
+                .and_then(Value::as_mapping_mut)
+            {
+                if down
+                    .get("reality-opts")
+                    .is_some_and(|opts| opts.get("public-key").and_then(Value::as_str).is_none_or(str::is_empty))
+                {
+                    return None;
+                }
+                if upstream_reality
+                    && down.get("tls").and_then(Value::as_bool) == Some(true)
+                    && !down.contains_key("reality-opts")
+                {
+                    // Explicitly prevent TLS downloads from inheriting upstream REALITY.
+                    let mut none = Mapping::new();
+                    none.insert("public-key".into(), "".into());
+                    down.insert("reality-opts".into(), Value::Mapping(none));
+                }
+            }
+        }
+        _ => (),
+    }
+    Some(Value::Mapping(node))
+}
+
 fn render_clashmeta(proxies: impl Iterator<Item = Mapping>, mut payload: Mapping) -> String {
     let comments = payload.remove("_comments");
     payload.insert(
         Value::String("proxies".to_string()),
-        Value::Sequence(proxies.map(normalize_owned).map(Value::Mapping).collect()),
+        Value::Sequence(proxies.filter_map(clash_node).collect()),
     );
     let text = dump(
         &Value::Mapping(payload),
