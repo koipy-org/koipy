@@ -49,7 +49,7 @@ impl LogoKind {
         } else if content_lower == "ssh" {
             Some((Self::Ssh, 1.0))
         } else if content_lower == "sudoku" {
-            Some((Self::Sudoku, 1.5))
+            Some((Self::Sudoku, 1.0))
         } else if content_lower.contains("snell") {
             Some((Self::Surge, 1.5))
         } else {
@@ -106,7 +106,7 @@ mod tests {
         assert_eq!(LogoKind::resolve("wireguard"), Some((LogoKind::Wireguard, 1.0)));
         assert_eq!(LogoKind::resolve("miu"), Some((LogoKind::Miu, 1.0)));
         assert_eq!(LogoKind::resolve("ssh"), Some((LogoKind::Ssh, 1.0)));
-        assert_eq!(LogoKind::resolve("sudoku"), Some((LogoKind::Sudoku, 1.5)));
+        assert_eq!(LogoKind::resolve("sudoku"), Some((LogoKind::Sudoku, 1.0)));
         assert_eq!(LogoKind::resolve("snell-v4"), Some((LogoKind::Surge, 1.5)));
         assert_eq!(LogoKind::resolve("trojan"), None);
         // 「in」语义：包含即命中，优先级按链顺序
