@@ -339,18 +339,15 @@ pub async fn run_invite_pass(client: Client, state: Arc<AppState>, chat_id: i64,
     request.task.chatID = Some(origin.chat_id);
     state.remove_selection_cache(&msg_key);
 
-    let lang = state.language();
-    let receipt_text = crate::query::submission_text(&lang, &request);
-    let receipt_buttons = crate::query::submission_keyboard(&lang, &request);
-    let Ok(receipt_id) = ops
-        .send_text_in_thread(
-            origin.chat_id,
-            &receipt_text,
-            Some(&receipt_buttons),
-            Some(origin.message_id),
-            origin.topic_id,
-        )
-        .await
+    let Ok(receipt_id) = super::send_task_receipt(
+        &client,
+        &state,
+        &request,
+        origin.chat_id,
+        origin.message_id,
+        origin.topic_id,
+    )
+    .await
     else {
         tracing::warn!(chat_id = origin.chat_id, "邀请任务回执发送失败");
         return;

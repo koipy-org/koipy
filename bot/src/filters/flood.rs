@@ -13,11 +13,16 @@ pub fn flood_applies(chat_kind: ChatKind, include_guest: bool, is_guest: bool) -
 #[derive(Debug, Default)]
 pub struct FloodLimiter {
     last: HashMap<i64, Instant>,
+    callbacks: HashMap<i64, Instant>,
 }
 
 impl FloodLimiter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn check_callback(&mut self, actor: i64, limit_secs: f64) -> bool {
+        Self::limited(&mut self.callbacks, actor, limit_secs / 2.0, Instant::now())
     }
 
     /// Checks the sender's current message rate.
@@ -27,17 +32,21 @@ impl FloodLimiter {
 
     /// 可注入时钟的版本，供测试模拟时间推进。
     pub fn check_at(&mut self, chat_id: i64, limit_secs: f64, now: Instant) -> bool {
+        Self::limited(&mut self.last, chat_id, limit_secs, now)
+    }
+
+    fn limited(last: &mut HashMap<i64, Instant>, chat_id: i64, limit_secs: f64, now: Instant) -> bool {
         if limit_secs <= 0.0 {
             return false;
         }
-        let flooded = match self.last.get(&chat_id) {
+        let flooded = match last.get(&chat_id) {
             None => false,
             Some(prev) => {
                 let delta = now.duration_since(*prev).as_secs_f64();
                 0.0 < delta && delta < limit_secs
             }
         };
-        self.last.insert(chat_id, now);
+        last.insert(chat_id, now);
         flooded
     }
 
@@ -106,5 +115,14 @@ mod tests {
         assert!(flood_applies(ChatKind::Private, false, true));
         assert!(flood_applies(ChatKind::Group, true, true));
         assert!(!flood_applies(ChatKind::Group, true, false));
+    }
+    #[test]
+    fn callback_limits_are_independent_of_messages_and_other_actors() {
+        let mut limiter = FloodLimiter::new();
+        assert!(!limiter.check(1, 10.0));
+        assert!(!limiter.check_callback(1, 10.0));
+        assert!(!limiter.check_callback(2, 10.0));
+        assert!(limiter.check_callback(1, 10.0));
+        assert!(!limiter.check_callback(1, 0.0));
     }
 }

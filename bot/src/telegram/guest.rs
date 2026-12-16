@@ -347,7 +347,27 @@ pub async fn handle_guest_button(
             .await;
         return Ok(());
     };
-    let config = state.config();
+    let (config, owner) = {
+        let task = handle.lock().unwrap_or_else(|e| e.into_inner());
+        (task.request.config(&state), task.request.task.creator)
+    };
+    if config.bot.strictMode
+        && !crate::filters::message::callback_master_allows(
+            &config.user,
+            true,
+            &config.admin,
+            owner,
+            query.sender_id().bare_id(),
+            query.sender().and_then(|p| p.username()),
+        )
+    {
+        let _ = query
+            .answer()
+            .alert(crate::filters::message::CALLBACK_DENY_TEXT)
+            .send()
+            .await;
+        return Ok(());
+    }
     let lang = state.language();
     let script_options = crate::query::selector::script_names(&config);
     let rule_item = crate::command::impls::guest::builtin_rule_item();
@@ -657,7 +677,8 @@ async fn publish_guest_result(
     }
 
     let output = crate::miaospeed::publishing::effective_output(request);
-    if output == crate::miaospeed::task_types::OUTPUT_IMAGE {
+    // Inline edits cannot set noforwards, so use the text report for protected images.
+    if output == crate::miaospeed::task_types::OUTPUT_IMAGE && request.runtime.protectContent != Some(true) {
         let resources = state
             .resources_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("resources"));

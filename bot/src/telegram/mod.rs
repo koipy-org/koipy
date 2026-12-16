@@ -415,6 +415,24 @@ async fn handle_update(
             tg_ops.learn_peer(&message).await;
             let mut context = context_from_message(&message);
             let config = state.config();
+            if config.bot.antiGroup
+                && context.chat_id < 0
+                && let Some(bot_id) = state.bot_id()
+            {
+                let added = match message.action() {
+                    Some(tl::enums::MessageAction::ChatAddUser(action)) => action.users.contains(&bot_id),
+                    Some(tl::enums::MessageAction::ChatCreate(action)) => action.users.contains(&bot_id),
+                    _ => false,
+                };
+                if added
+                    && let Some(actor) = context.sender_id
+                    && crate::filters::message::anti_group_should_leave(config.bot.antiGroup, actor, &config.admin)
+                    && !crate::filters::is_admin_actor(&config.admin, actor, context.sender_username.as_deref())
+                {
+                    tg_ops.leave_chat(context.chat_id).await?;
+                    return Ok(false);
+                }
+            }
             let mut reply_for_task = None;
             if context.reply_to_message_id.is_some()
                 && context.text.trim_start().starts_with('/')
@@ -628,7 +646,13 @@ async fn handle_update(
         }
         Update::CallbackQuery(query) => {
             // callback 执行 + 应答（避免客户端转圈）都在 callback 模块完成。
-            callback::handle_callback(client, state, query).await?;
+            if let Some(actor) = query.sender_id().bare_id()
+                && flood_limiter.check_callback(actor, state.config().bot.echoLimit)
+            {
+                let _ = query.answer().send().await;
+            } else {
+                callback::handle_callback(client, state, query).await?;
+            }
         }
         other => {
             debug!(kind = ?std::mem::discriminant(&other), "未处理的更新类型");
@@ -1142,31 +1166,39 @@ async fn send_action(
                     return Ok(());
                 }
             };
-            let lang = state.language();
-            let text = crate::query::submission_text(&lang, &plan.request);
-            let buttons = crate::query::submission_keyboard(&lang, &plan.request);
-            let input = build_input(&text, Format::Plain, mode).reply_markup(ops::markup_from_buttons(&buttons));
-            let sent = message.reply(input).await.map_err(Error::from)?;
             let chat_id = message.peer_id().bot_api_dialog_id_unchecked();
+            let receipt_id = send_task_receipt(
+                client,
+                state,
+                &plan.request,
+                chat_id,
+                message.id(),
+                message_topic_id(message),
+            )
+            .await?;
             let job_state = std::sync::Arc::clone(state);
             let job_client = client.clone();
             tokio::spawn(async move {
-                crate::miaospeed::job::run_task_job(job_client, job_state, ctx, chat_id, sent.id(), plan).await;
+                crate::miaospeed::job::run_task_job(job_client, job_state, ctx, chat_id, receipt_id, plan).await;
             });
             Ok(())
         }
         Action::SubmitPreparedTask { request } => {
-            let lang = state.language();
-            let text = crate::query::submission_text(&lang, &request);
-            let buttons = crate::query::submission_keyboard(&lang, &request);
-            let input = build_input(&text, Format::Plain, mode).reply_markup(ops::markup_from_buttons(&buttons));
-            let sent = message.reply(input).await.map_err(Error::from)?;
             let chat_id = message.peer_id().bot_api_dialog_id_unchecked();
+            let receipt_id = send_task_receipt(
+                client,
+                state,
+                &request,
+                chat_id,
+                message.id(),
+                message_topic_id(message),
+            )
+            .await?;
             let job_state = std::sync::Arc::clone(state);
             let job_client = client.clone();
             let request = *request;
             tokio::spawn(async move {
-                crate::telegram::run_selected_task_job(job_client, job_state, chat_id, sent.id(), request).await;
+                crate::telegram::run_selected_task_job(job_client, job_state, chat_id, receipt_id, request).await;
             });
             Ok(())
         }
@@ -1213,26 +1245,21 @@ async fn send_action(
             force_document,
         } => {
             let chat_id = message.peer_id().bot_api_dialog_id_unchecked();
-            let ops = ops::TelegramOps::new(client.clone(), resolve_parse_mode(&state.config()));
-            ops.send_chat_action(chat_id, force_document).await?;
-            let uploaded = client
-                .upload_stream(&mut data.as_slice(), data.len(), name)
-                .await
-                .map_err(|e| Error::SignIn(format!("图片上传失败: {e}")))?;
-            let mut input = grammers_client::message::InputMessage::new();
-            if let Some(caption) = &caption {
-                // 图片 caption 同样按 `app.parse_mode` 解析。
-                let (plain, entities) = parse_plain(caption, mode);
-                input = input.text(plain).fmt_entities(entities);
-            }
-            let input = if force_document {
-                input.document(uploaded)
-            } else {
-                input.photo(uploaded)
-            };
-            let sent = message.respond(input).await.map_err(Error::from)?;
+            let ops = ops::TelegramOps::new(client.clone(), mode)
+                .with_protection(state.config().runtime.protectContent.unwrap_or(false));
+            let (_, id) = ops
+                .send_media_in_thread(
+                    chat_id,
+                    0,
+                    &data,
+                    &name,
+                    caption.as_deref(),
+                    force_document,
+                    message_topic_id(message),
+                )
+                .await?;
             if let Some(secs) = delete_after_secs {
-                state.cron_hub().delete_queue.put(chat_id, sent.id(), secs, false);
+                state.cron_hub().delete_queue.put(chat_id, id, secs, false);
             }
             Ok(())
         }
@@ -1298,7 +1325,9 @@ async fn deliver_check_result(
     reply_to: i32,
     actions: Vec<Action>,
 ) {
-    let mut ops = ops.clone();
+    let mut ops = ops
+        .clone()
+        .with_protection(state.config().runtime.protectContent.unwrap_or(false));
     for action in actions {
         let outcome = match action {
             Action::SendImage {
@@ -1381,6 +1410,30 @@ async fn send_reply_with_markup(
     }
     // Reply to the command so callbacks can retrieve the sender's original message.
     message.reply(input).await.map_err(Error::from)
+}
+
+async fn send_task_receipt(
+    client: &Client,
+    state: &AppState,
+    request: &crate::miaospeed::task_types::TaskRequest,
+    chat_id: i64,
+    reply_to: i32,
+    topic: Option<i32>,
+) -> Result<i32> {
+    let config = request.config(state);
+    let lang = state.language();
+    let text = crate::query::submission_text(&lang, request);
+    let buttons = crate::query::submission_keyboard(&lang, request);
+    ops::TelegramOps::new(client.clone(), resolve_parse_mode(&config))
+        .with_protection(
+            request
+                .runtime
+                .protectContent
+                .or(config.runtime.protectContent)
+                .unwrap_or(false),
+        )
+        .send_text_in_thread(chat_id, &text, Some(&buttons), Some(reply_to), topic)
+        .await
 }
 
 /// Runs a task after interactive selection.

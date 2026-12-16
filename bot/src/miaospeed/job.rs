@@ -193,7 +193,11 @@ pub(crate) async fn publish_result(
                 reply_to,
                 Some(name),
                 force_document,
-                config.runtime.protectContent.unwrap_or(false),
+                request
+                    .runtime
+                    .protectContent
+                    .or(config.runtime.protectContent)
+                    .unwrap_or(false),
                 ImageSendPriority::High,
                 message_thread_id,
                 now_secs(),

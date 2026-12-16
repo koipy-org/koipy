@@ -167,6 +167,7 @@ pub struct TelegramOps {
     peers: Arc<Mutex<HashMap<i64, PeerRef>>>,
     /// Formatting mode for outgoing messages.
     parse_mode: super::ParseMode,
+    protect_content: bool,
 }
 
 /// 进程内共享 peer 缓存，避免异步任务新建实例后退化为 `access_hash=0`。
@@ -181,7 +182,13 @@ impl TelegramOps {
             client,
             peers: Arc::clone(shared_peers()),
             parse_mode,
+            protect_content: false,
         }
+    }
+
+    pub fn with_protection(mut self, enabled: bool) -> Self {
+        self.protect_content = enabled;
+        self
     }
 
     /// Records peer information for later Telegram requests.
@@ -269,7 +276,7 @@ impl TelegramOps {
         reply_to: Option<i32>,
         topic_id: Option<i32>,
     ) -> Result<i32> {
-        if topic_id.is_none() {
+        if topic_id.is_none() && !self.protect_content {
             return self.send_text(chat_id, text, buttons, reply_to).await;
         }
         let peer = self.peer(chat_id).await?;
@@ -282,7 +289,7 @@ impl TelegramOps {
                 silent: false,
                 background: false,
                 clear_draft: false,
-                noforwards: false,
+                noforwards: self.protect_content,
                 update_stickersets_order: false,
                 invert_media: false,
                 allow_paid_floodskip: false,
@@ -396,7 +403,7 @@ impl TelegramOps {
             .upload_stream(&mut cursor, data.len(), name.to_string())
             .await
             .map_err(|e| Error::SignIn(format!("图片上传失败: {e}")))?;
-        if let Some(topic_id) = topic_id {
+        if topic_id.is_some() || self.protect_content {
             let media = if force_document {
                 uploaded_document_media(uploaded, name, false)
             } else {
@@ -410,11 +417,11 @@ impl TelegramOps {
                 .send_raw_media(
                     chat_id,
                     reply_to,
-                    Some(topic_id),
+                    topic_id,
                     media,
                     &caption_text,
                     caption_entities,
-                    None,
+                    self.protect_content,
                 )
                 .await;
         }
@@ -441,7 +448,7 @@ impl TelegramOps {
         media: tl::enums::InputMedia,
         caption: &str,
         caption_entities: Vec<tl::enums::MessageEntity>,
-        reply_markup: Option<tl::enums::ReplyMarkup>,
+        protect_content: bool,
     ) -> Result<(i64, i32)> {
         let peer = self.peer(chat_id).await?;
         let random_id = next_random_id();
@@ -451,7 +458,7 @@ impl TelegramOps {
                 silent: false,
                 background: false,
                 clear_draft: false,
-                noforwards: false,
+                noforwards: protect_content,
                 update_stickersets_order: false,
                 invert_media: false,
                 allow_paid_floodskip: false,
@@ -460,7 +467,7 @@ impl TelegramOps {
                 media,
                 message: caption.to_string(),
                 random_id,
-                reply_markup,
+                reply_markup: None,
                 entities: if caption_entities.is_empty() {
                     None
                 } else {
@@ -601,7 +608,7 @@ impl cron::ImageSender for TelegramOps {
                         .map_err(|e| Error::SignIn(format!("图片上传失败: {e}")))?
                 }
             };
-            if let Some(topic_id) = item.message_thread_id {
+            if item.message_thread_id.is_some() || item.protect_content {
                 let name = image_name.unwrap_or_else(|| {
                     if item.force_document {
                         "result.bin".to_string()
@@ -617,11 +624,11 @@ impl cron::ImageSender for TelegramOps {
                 self.send_raw_media(
                     item.chat_id,
                     item.reply_to_msg_id,
-                    Some(topic_id),
+                    item.message_thread_id,
                     media,
                     &caption_text,
                     caption_entities,
-                    None,
+                    item.protect_content,
                 )
                 .await?;
                 return Ok(());

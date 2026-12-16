@@ -21,8 +21,8 @@ use crate::query::router::CallbackRoute;
 use crate::query::{
     Api, InlineButton, RULE_ADMIN_CODE, SelectionCache, rule_detail_board, rule_list_board, script_names,
     script_selector_buttons_callback, script_selector_buttons_initial, slave_multi_selector_buttons,
-    slave_selection_validate, slave_selector_buttons, sort_option_value, sort_selector_buttons, submission_keyboard,
-    submission_text, visible_rule_names, visible_slaves,
+    slave_selection_validate, slave_selector_buttons, sort_option_value, sort_selector_buttons, visible_rule_names,
+    visible_slaves,
 };
 use crate::state::AppState;
 
@@ -43,7 +43,61 @@ macro_rules! lang_or {
 pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: CallbackQuery) -> Result<bool> {
     let route = crate::query::router::route(query.data());
 
-    // Demo callbacks already contain both IDs, so no message lookup is needed.
+    let config = state.config();
+    // 按钮所在消息（可能加载失败——消息被删等）。
+    // 内联按钮回调按设计没有可加载的聊天消息，guest 分支用内联消息 id 定位会话，
+    // 不必尝试 load_message，否则每次点击都会打一条无害的 WARN。
+    let message = if matches!(query.raw, tl::enums::Update::InlineBotCallbackQuery(_))
+        || (!config.bot.strictMode && matches!(route, CallbackRoute::DemoImage))
+    {
+        None
+    } else {
+        match query.load_message().await {
+            Ok(m) => Some(m),
+            Err(err) => {
+                warn!(error = %err, "callback 消息加载失败");
+                None
+            }
+        }
+    };
+
+    if config.bot.strictMode && matches!(query.raw, tl::enums::Update::BotCallbackQuery(_)) {
+        let owner = if let Some(msg) = message.as_ref() {
+            let chat = msg.peer_id().bot_api_dialog_id_unchecked();
+            let cached = state
+                .selection_cache(&selection_cache_key(msg))
+                .and_then(|cache| cache.request?.task.creator);
+            if chat > 0 {
+                Some(chat)
+            } else if cached.is_some() {
+                cached
+            } else {
+                msg.get_reply()
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|reply| reply.sender_id())
+                    .and_then(|id| id.bare_id())
+            }
+        } else {
+            None
+        };
+        if !crate::filters::message::callback_master_allows(
+            &config.user,
+            true,
+            &config.admin,
+            owner,
+            query.sender_id().bare_id(),
+            query.sender().and_then(|p| p.username()),
+        ) {
+            let _ = query
+                .answer()
+                .alert(crate::filters::message::CALLBACK_DENY_TEXT)
+                .send()
+                .await;
+            return Ok(false);
+        }
+    }
     if let (CallbackRoute::DemoImage, tl::enums::Update::BotCallbackQuery(update)) = (&route, &query.raw) {
         let text = lang_or!(state, "demo3", "正在生成示例图，请稍候…");
         if let Err(error) = query.answer().text(text).send().await {
@@ -56,21 +110,6 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
         );
         return Ok(false);
     }
-
-    // 按钮所在消息（可能加载失败——消息被删等）。
-    // 内联按钮回调按设计没有可加载的聊天消息，guest 分支用内联消息 id 定位会话，
-    // 不必尝试 load_message，否则每次点击都会打一条无害的 WARN。
-    let message = if matches!(query.raw, tl::enums::Update::InlineBotCallbackQuery(_)) {
-        None
-    } else {
-        match query.load_message().await {
-            Ok(m) => Some(m),
-            Err(err) => {
-                warn!(error = %err, "callback 消息加载失败");
-                None
-            }
-        }
-    };
 
     if matches!(
         route,
@@ -381,6 +420,7 @@ fn spawn_demo_image(state: Arc<AppState>, chat_id: i64, reply_to: i32) {
         let resources = state
             .resources_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("resources"));
+        let protect = config.runtime.protectContent.unwrap_or(false);
         let rendered = tokio::task::spawn_blocking(move || crate::demo::render_demo_png(&config, &resources)).await;
         match rendered {
             Ok(Ok(png)) => state.cron_hub().image_queue.put_image(
@@ -390,7 +430,7 @@ fn spawn_demo_image(state: Arc<AppState>, chat_id: i64, reply_to: i32) {
                 reply_to,
                 Some("demo.png".to_string()),
                 false,
-                false,
+                protect,
                 crate::queue::ws_message::ImageSendPriority::Normal,
                 None,
                 crate::miaospeed::task_types::now_secs() as i64,
@@ -1113,21 +1153,19 @@ async fn submit_from_cache(
 
     let chat_id = msg.peer_id().bot_api_dialog_id_unchecked();
     let target_id = msg.reply_to_message_id().unwrap_or_else(|| msg.id());
-    let text = submission_text(&lang, &request);
-    let buttons = submission_keyboard(&lang, &request);
-    let input = parsed_input(state, &text)
-        .reply_markup(markup_from_buttons(&buttons))
-        .reply_to(Some(target_id));
-    let Some(peer) = msg.peer_ref().await.ok().flatten() else {
-        warn!(chat_id, "回执发送失败：无法解析 peer");
-        return Ok(());
-    };
-    let sent = client.send_message(peer, input).await.map_err(crate::Error::from)?;
+    let bot_msg_id = super::send_task_receipt(
+        client,
+        state,
+        &request,
+        chat_id,
+        target_id,
+        super::message_topic_id(msg),
+    )
+    .await?;
 
     state.remove_selection_cache(key);
     let job_state = Arc::clone(state);
     let job_client = client.clone();
-    let bot_msg_id = sent.id();
     tokio::spawn(async move {
         crate::telegram::run_selected_task_job(job_client, job_state, chat_id, bot_msg_id, request).await;
     });
