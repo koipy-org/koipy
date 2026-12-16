@@ -98,23 +98,30 @@ cargo build --release --locked -p koipy
 
 **Docker（Linux AMD64 / ARM64）**
 
-容器以 `koipy` 用户（UID 1000）运行。首次启动前，在宿主机上将 `./data/` 挂载目录及其内容的属主和属组改为容器用户和用户组，否则可能无法保存配置、写入日志或生成报告。
+从 Python 版迁移时，可以继续把配置文件挂载到 `/app/config.yaml` 或 `/app/config.yml`。容器以 `koipy`（UID 1000）运行，请确保该用户可读取配置；要通过 Bot 或 Web API 保存修改，还需授予写权限。
+
+```bash
+IMAGE=koipy/koipy:rust
+docker pull "$IMAGE"
+docker run --rm --mount "type=bind,src=$PWD/config.yaml,dst=/app/config.yaml" "$IMAGE" --check-config
+docker run -d --name koipy --restart unless-stopped \
+  --mount "type=bind,src=$PWD/config.yaml,dst=/app/config.yaml" "$IMAGE"
+```
+
+只读部署可在 `--mount` 参数末尾加 `,readonly`。单文件挂载保存时会先备份，再原地写入；备份在容器内，宿主机只同步挂载的配置文件。需要原子保存并持久化备份、日志和报告时，改用下面的目录挂载方式。
 
 ```bash
 mkdir -p ./data
 cp -n ./config.yaml ./data/config.yaml
 sudo chown -R 1000:1000 ./data
 sudo chmod -R u+rwX,go-rwx ./data
-```
-
-上述命令会保留已有的 `./data/config.yaml`，并将目录及其内容的访问权限限制为仅属主可用。请仅对 Koipy 专用数据目录执行。
-
-```bash
-IMAGE=koipy/koipy:rust
-docker pull "$IMAGE"
 docker run --rm -v "$PWD/data:/app/data" "$IMAGE" --check-config
 docker run -d --name koipy --restart unless-stopped -v "$PWD/data:/app/data" "$IMAGE"
 ```
+
+请仅对 Koipy 专用数据目录执行上述权限命令。`cp -n` 保留已有的 `./data/config.yaml`。
+
+配置优先级为 `--config`、`KOIPY_CONFIG`、`/app/data`、`/app`，最后使用环境变量 `KOIPY_LICENSE` 和 `KOIPY_BOT_TOKEN`。每个目录依次查找 `config.yaml`、`config.yaml.backup`、`config.yml`。可通过 `--check-config` 输出的「配置来源」确认实际使用的文件。
 
 `rust` 分支推送、该分支的手动构建和 Git 标签推送会在 Release 发布成功后更新 `:rust`。发布仓库需配置 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN` 两个 Actions Secrets。也可在仓库根目录运行 `docker build -t koipy:rust .` 从源码构建。
 

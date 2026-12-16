@@ -52,9 +52,22 @@ pub fn load_file(path: impl AsRef<Path>) -> crate::Result<LoadedConfig> {
 
 /// Loads configuration from the given directory.
 pub fn load_from_dir(dir: impl AsRef<Path>) -> crate::Result<LoadedConfig> {
-    for candidate in default_candidates(&dir) {
-        if candidate.is_file() {
-            return load_file(candidate);
+    load_from_dirs([dir.as_ref()])
+}
+
+/// Searches directories in order before using environment credentials.
+pub fn load_from_dirs<'a>(dirs: impl IntoIterator<Item = &'a Path>) -> crate::Result<LoadedConfig> {
+    for candidate in dirs.into_iter().flat_map(default_candidates) {
+        match candidate.metadata() {
+            Ok(meta) if meta.is_file() => return load_file(candidate),
+            Ok(_) => {
+                return Err(crate::Error::ConfigPath(format!(
+                    "{} 不是普通文件",
+                    candidate.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(crate::Error::io(candidate, e)),
         }
     }
     load_from_env()
@@ -167,6 +180,23 @@ mod tests {
                 PathBuf::from("/tmp/app/config.yml"),
             ]
         );
+    }
+
+    #[test]
+    fn config_search_uses_the_first_directory_and_propagates_errors() -> crate::Result<()> {
+        let root = std::env::temp_dir().join(format!("koipy-search-{}", rand::random::<u64>()));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).map_err(|e| crate::Error::io(&data, e))?;
+        let legacy = root.join("config.yml");
+        let primary = data.join("config.yaml");
+        let load = || load_from_dirs([data.as_path(), root.as_path()]);
+        std::fs::write(&legacy, "{}").map_err(|e| crate::Error::io(&legacy, e))?;
+        assert_eq!(load()?.path.as_ref(), Some(&legacy));
+        std::fs::write(&primary, "{}").map_err(|e| crate::Error::io(&primary, e))?;
+        assert_eq!(load()?.path.as_ref(), Some(&primary));
+        std::fs::write(&primary, "bot: [").map_err(|e| crate::Error::io(&primary, e))?;
+        assert!(matches!(load(), Err(crate::Error::ConfigParse(_))));
+        std::fs::remove_dir_all(&root).map_err(|e| crate::Error::io(&root, e))
     }
 
     #[test]

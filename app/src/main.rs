@@ -6,7 +6,7 @@ use std::sync::Arc;
 use clap::Parser;
 use koipy_bot::command::Registry;
 use koipy_bot::state::{AppState, load_language};
-use koipy_core::config::{BotCredentials, LoadedConfig, load_file, load_from_dir};
+use koipy_core::config::{BotCredentials, LoadedConfig, load_file, load_from_dirs};
 use tracing::{info, warn};
 
 #[derive(Debug, Parser)]
@@ -68,7 +68,12 @@ async fn real_main() -> anyhow::Result<()> {
 
     let loaded = match &cli.config {
         Some(path) => load_file(path)?,
-        None => load_from_dir(&data_dir)?,
+        None => {
+            let fallback = std::env::var_os("KOIPY_CONFIG_FALLBACK_DIR")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from);
+            load_from_dirs(std::iter::once(data_dir.as_path()).chain(fallback.as_deref()))?
+        }
     };
     // Keep the log writer alive until shutdown so queued records are flushed.
     let _log_guard = koipy_bot::ops::init_logging(&data_dir, &loaded.config.log_level);

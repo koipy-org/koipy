@@ -4,12 +4,13 @@ pub mod hooks;
 pub mod loader;
 pub mod model;
 pub mod rename;
+mod save;
 
 pub use hooks::{ReloadHook, ReloadHooks};
 
 pub use loader::{
-    BotCredentials, ConfigSource, LoadedConfig, default_candidates, load_file, load_from_dir, load_from_env,
-    redact_token,
+    BotCredentials, ConfigSource, LoadedConfig, default_candidates, load_file, load_from_dir, load_from_dirs,
+    load_from_env, redact_token,
 };
 
 pub use model::{

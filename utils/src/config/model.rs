@@ -987,38 +987,9 @@ impl KoiConfig {
         copy
     }
 
-    /// 同目录临时文件 + fsync + 原子 rename；失败不截断原配置（P0 §2.1）。
+    /// Saves the configuration with a backup of the previous contents.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> crate::Result<()> {
-        use std::io::Write as _;
-
-        let path = path.as_ref();
-        let text = self.to_yaml_string()?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "config.yaml".to_string());
-        let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
-
-        let result = (|| -> crate::Result<()> {
-            let mut file = std::fs::File::create(&tmp).map_err(|e| crate::Error::io(&tmp, e))?;
-            file.write_all(text.as_bytes()).map_err(|e| crate::Error::io(&tmp, e))?;
-            file.flush().map_err(|e| crate::Error::io(&tmp, e))?;
-            file.sync_all().map_err(|e| crate::Error::io(&tmp, e))?;
-            drop(file);
-            if path.exists() {
-                let backup = format!("{}.backup", path.display());
-                std::fs::copy(path, &backup).map_err(|e| crate::Error::io(&backup, e))?;
-            }
-            std::fs::rename(&tmp, path).map_err(|e| crate::Error::io(path, e))
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result
+        super::save::write_config(path.as_ref(), self.to_yaml_string()?.as_bytes())
     }
 }
 

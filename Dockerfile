@@ -11,6 +11,7 @@ COPY app ./app
 COPY bot ./bot
 COPY utils ./utils
 COPY xtask ./xtask
+COPY vendor ./vendor
 COPY resources ./resources
 RUN cargo build --release --locked -p koipy
 
@@ -25,7 +26,7 @@ WORKDIR /app
 COPY --chown=koipy:koipy resources /app/resources
 USER koipy
 ENV TZ=Asia/Shanghai LANG=C.UTF-8 \
-    KOIPY_DATA_DIR=/app/data KOIPY_RESOURCES_DIR=/app/resources
+    KOIPY_DATA_DIR=/app/data KOIPY_RESOURCES_DIR=/app/resources KOIPY_CONFIG_FALLBACK_DIR=/app
 VOLUME ["/app/data"]
 
 # Resolve relative resource paths in mounted configurations.
