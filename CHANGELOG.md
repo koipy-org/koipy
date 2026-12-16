@@ -2,9 +2,9 @@ koipy 3.0.2 (2026-12-16)
 
 ### 测试相关
 
-* 修复多后端联测时，speedScheduling 设为 sequential 仍会并发测速的问题。现在会等上一个后端测完再开始下一个。
+* 修复多后端联测时，speedScheduling 配置没有生效的问题
 * 访客测试和普通测试使用相同的默认参数，测速线程数、测试时长和延迟测试地址等设置对访客同样生效。
-* 开启 realtime 后，测速时会自动显示实时结果，仍可通过按钮随时切换。
+* 修复realtime指令参数未生效。测速时会自动显示实时结果，仍可通过按钮随时切换。
 
 ### 订阅转换
 
@@ -23,7 +23,7 @@ koipy 3.0.2 (2026-12-16)
 ### 配置相关
 
 * 规则中的开关留空或填 null 时继承全局设置，填 true 或 false 可单独开启或关闭。
-* 重新加载配置后，新任务会使用新的联测方式、速度单位和绘图设置，已开始的任务不受影响。
+* 配置热重载后，新任务会使用新的runtime配置，已开始的任务不受影响。
 * 移除未生效的 slaveConfig.geoClustering、network.socks5Proxy、image.speedEndColorSwitch、image.color.background.speedTitle 和 image.color.background.topoTitle，旧配置中的这些项可以删除。
 
 
