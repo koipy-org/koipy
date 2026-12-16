@@ -1,5 +1,7 @@
 //! Represents report tables and selects values from grouped measurements.
 
+use std::borrow::Cow;
+
 /// Display value for one report cell.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CellValue {
@@ -20,48 +22,54 @@ impl CellValue {
 
     /// Formats the cell value for display.
     pub fn display(&self) -> String {
+        self.display_text().into_owned()
+    }
+
+    pub(super) fn display_text(&self) -> Cow<'_, str> {
         match self {
-            CellValue::Scalar(s) => s.clone(),
-            CellValue::Nested(items) => format!(
-                "[{}]",
-                items.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", ")
-            ),
+            CellValue::Scalar(s) => Cow::Borrowed(s),
+            CellValue::Nested(items) if items.is_empty() => Cow::Borrowed("[]"),
+            CellValue::Nested(items) => Cow::Owned(format!("['{}']", items.join("', '"))),
         }
     }
 
     /// Returns the first value that is not a placeholder.
     pub fn pick_representative(&self) -> Option<String> {
-        const PLACEHOLDERS: [&str; 3] = ["", "-", "N/A"];
+        self.representative().map(str::to_owned)
+    }
+
+    pub(super) fn representative(&self) -> Option<&str> {
         match self {
-            CellValue::Scalar(text) => {
-                let text = text.trim();
-                Some(text.to_string()).filter(|t| !t.is_empty())
-            }
+            CellValue::Scalar(s) => Some(s.trim()).filter(|s| !s.is_empty()),
             CellValue::Nested(list) => {
-                for v in list {
-                    let text = v.trim();
-                    if !PLACEHOLDERS.contains(&text) {
-                        return Some(text.to_string());
+                let mut fallback = None;
+                for text in list.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    if !matches!(text, "-" | "N/A") {
+                        return Some(text);
                     }
+                    fallback.get_or_insert(text);
                 }
-                for v in list {
-                    let text = v.trim();
-                    if !text.is_empty() {
-                        return Some(text.to_string());
-                    }
-                }
-                None
+                fallback
             }
         }
     }
 
     /// Selects a stable value for comparing grouped cells.
     pub fn pick_compare(&self) -> String {
-        let text = self.pick_representative().unwrap_or_else(|| "-".to_string());
-        if ["", "-", "N/A"].contains(&text.as_str()) {
-            "-".to_string()
-        } else {
-            text
+        self.compare_key().to_owned()
+    }
+
+    fn compare_key(&self) -> &str {
+        normalized(self.representative().unwrap_or("-"))
+    }
+
+    pub(super) fn backends_agree(&self) -> bool {
+        match self {
+            CellValue::Scalar(_) => true,
+            CellValue::Nested(items) => items.split_first().is_some_and(|(first, rest)| {
+                let key = normalized(first);
+                rest.iter().all(|s| normalized(s) == key)
+            }),
         }
     }
 
@@ -71,6 +79,44 @@ impl CellValue {
             CellValue::Nested(items) => Some(items),
             CellValue::Scalar(_) => None,
         }
+    }
+}
+
+fn normalized(text: &str) -> &str {
+    match text.trim() {
+        "" | "-" | "N/A" => "-",
+        other => other,
+    }
+}
+
+/// Stores each row's distance to the start and end of its merge group.
+#[derive(Default)]
+pub(super) struct MergeRuns(Vec<(usize, usize)>);
+
+impl MergeRuns {
+    pub(super) fn display(cells: &[CellValue]) -> Self {
+        Self::from_keys(cells.iter().map(CellValue::display_text))
+    }
+
+    pub(super) fn grouped(cells: &[CellValue]) -> Self {
+        Self::from_keys(cells.iter().map(CellValue::compare_key))
+    }
+
+    fn from_keys<T: PartialEq>(keys: impl ExactSizeIterator<Item = T>) -> Self {
+        let mut rows = Vec::with_capacity(keys.len());
+        let mut keys = keys.peekable();
+        while let Some(key) = keys.next() {
+            let mut last = 0;
+            while keys.next_if_eq(&key).is_some() {
+                last += 1;
+            }
+            rows.extend((0..=last).map(|left| (left, last - left)));
+        }
+        Self(rows)
+    }
+
+    pub(super) fn at(&self, row: usize) -> (usize, usize) {
+        self.0.get(row).or_else(|| self.0.last()).copied().unwrap_or_default()
     }
 }
 
@@ -108,6 +154,10 @@ impl InfoTable {
 
     pub fn iter(&self) -> impl Iterator<Item = &(String, Vec<CellValue>)> {
         self.entries.iter()
+    }
+
+    pub(super) fn into_entries(self) -> Vec<(String, Vec<CellValue>)> {
+        self.entries
     }
 
     pub fn len(&self) -> usize {
@@ -157,6 +207,33 @@ mod tests {
     fn pick_compare_normalizes_placeholders() {
         assert_eq!(CellValue::scalar("N/A").pick_compare(), "-");
         assert_eq!(CellValue::scalar("ok").pick_compare(), "ok");
+    }
+
+    #[test]
+    fn merge_runs_match_adjacent_counts() {
+        use crate::export::helper::count_continuous_elements;
+        let cells = [
+            CellValue::scalar(""),
+            CellValue::scalar("N/A"),
+            CellValue::nested(["-", " "]),
+            CellValue::scalar("a"),
+            CellValue::nested(["N/A", " a "]),
+            CellValue::scalar("b"),
+            CellValue::scalar("a"),
+            CellValue::scalar("a"),
+            CellValue::scalar("a"),
+        ];
+        let display = MergeRuns::display(&cells);
+        let grouped = MergeRuns::grouped(&cells);
+        let printed = ["", "N/A", "['-', ' ']", "a", "['N/A', ' a ']", "b", "a", "a", "a"];
+        let compared = ["-", "-", "-", "a", "a", "b", "a", "a", "a"];
+        for i in 0..=cells.len() {
+            assert_eq!(display.at(i), count_continuous_elements(&printed, i));
+            assert_eq!(grouped.at(i), count_continuous_elements(&compared, i));
+        }
+        assert_eq!(MergeRuns::grouped(&[]).at(0), (0, 0));
+        assert!(cells[2].backends_agree());
+        assert!(!cells[4].backends_agree());
     }
 
     #[test]

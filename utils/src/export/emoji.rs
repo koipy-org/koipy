@@ -21,16 +21,7 @@ fn emoji_first_chars() -> &'static HashSet<char> {
 }
 
 fn emoji_table() -> &'static HashSet<&'static str> {
-    EMOJI_TABLE.get_or_init(|| {
-        EMOJI_LIST
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(|l| {
-                // 泄漏成 'static：进程级常量表，只初始化一次。
-                Box::leak(l.to_string().into_boxed_str()) as &'static str
-            })
-            .collect()
-    })
+    EMOJI_TABLE.get_or_init(|| EMOJI_LIST.lines().filter(|line| !line.is_empty()).collect())
 }
 
 fn emoji_max_len() -> usize {
@@ -424,6 +415,7 @@ mod tests {
     fn emoji_table_loaded() {
         assert!(emoji_table().len() > 3000, "emoji 表过小");
         assert!(emoji_max_len() >= 8);
+        assert!(!emoji_table().iter().any(|entry| entry.is_ascii()));
     }
 
     #[test]

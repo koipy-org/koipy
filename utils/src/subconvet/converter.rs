@@ -3,7 +3,7 @@
 use serde_yaml::{Mapping, Value};
 
 use super::parsers::{ParseError, SubscriptionParser};
-use super::producers::{produce, produce_clashmeta, produce_json};
+use super::producers::{produce, produce_clashmeta, produce_json, produce_owned};
 use super::util::Proxy;
 use crate::subconvet::SubConvertError;
 
@@ -42,14 +42,14 @@ impl SubscriptionConverter {
                 "No valid proxy found in subscription content".to_string(),
             ));
         }
-        let mut metadata = document.metadata.clone();
+        let mut metadata = document.metadata;
         if !document.comments.is_empty() {
             metadata.insert(
                 Value::String("_comments".to_string()),
-                Value::Sequence(document.comments.iter().map(|c| Value::String(c.clone())).collect()),
+                Value::Sequence(document.comments.into_iter().map(Value::String).collect()),
             );
         }
-        self.produce(&document.proxies, Some(&metadata))
+        produce_owned(document.proxies.into_iter(), Some(&self.target), metadata)
     }
 }
 

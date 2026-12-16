@@ -73,22 +73,19 @@ impl ProDraw {
     }
 }
 
-/// Determines the next export timestamp.
+/// Allocates a unique millisecond label without blocking concurrent exports.
 pub fn next_export_time() -> String {
+    use chrono::{Local, NaiveDateTime, TimeDelta};
     use std::sync::Mutex;
-    static LAST: Mutex<Option<String>> = Mutex::new(None);
-    let now_label = || {
-        let s = chrono::Local::now().format("%Y-%m-%dT%H-%M-%S.%6f").to_string();
-        s[..23].to_string()
+
+    static LAST: Mutex<NaiveDateTime> = Mutex::new(NaiveDateTime::MIN);
+    let now = Local::now().naive_local();
+    let label = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        *last = now.max(*last + TimeDelta::milliseconds(1));
+        *last
     };
-    let mut guard = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let mut label = now_label();
-    while Some(label.as_str()) == guard.as_deref() {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        label = now_label();
-    }
-    *guard = Some(label.clone());
-    label
+    label.format("%Y-%m-%dT%H-%M-%S%.3f").to_string()
 }
 
 /// 清洗文件名片段：把 Windows 非法字符替换为 `-`，并去掉末尾空格与点。
@@ -130,7 +127,19 @@ pub fn sanitize_file_stem(input: &str) -> String {
 mod tests {
     #![allow(clippy::panic)]
 
-    use super::sanitize_file_stem;
+    use super::{next_export_time, sanitize_file_stem};
+
+    #[test]
+    fn concurrent_exports_have_unique_millisecond_labels() {
+        let labels: std::collections::HashSet<_> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| (0..8).map(|_| next_export_time()).collect::<Vec<_>>()))
+                .collect();
+            workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect()
+        });
+        assert_eq!(labels.len(), 32);
+        assert!(labels.iter().all(|s| s.len() == 23 && s.as_bytes()[19] == b'.'));
+    }
 
     #[test]
     fn sanitize_replaces_windows_illegal_chars() {

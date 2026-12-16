@@ -4,20 +4,11 @@ use ab_glyph::ScaleFont;
 
 use crate::export::color::getrgb;
 use crate::export::config::{DrawConfig, ExportLang};
-use crate::export::data::{CellValue, InfoTable};
+use crate::export::data::{CellValue, InfoTable, MergeRuns};
 use crate::export::font::{KoiFont, TextMeter};
-use crate::export::helper::count_continuous_elements;
 use crate::export::koi_draw::{KoiDraw, KoiVariant, pro_speed_samples, style_map_of};
 use crate::export::{Canvas, ColorResolver, TextOpts};
 use crate::{Error, Result};
-
-fn pick_representative(value: &CellValue, default: &str) -> String {
-    value.pick_representative().unwrap_or_else(|| default.to_string())
-}
-
-fn pick_compare(value: &CellValue) -> String {
-    value.pick_compare()
-}
 
 /// Pro 变体。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,21 +115,17 @@ impl ProDraw {
         self.inner.lang.Export_Backend.clone()
     }
 
-    fn cell(&self, key: &str, t: usize) -> CellValue {
-        self.inner
-            .info
-            .get(key)
-            .and_then(|col| col.get(t))
-            .cloned()
-            .unwrap_or(CellValue::Scalar(String::new()))
+    fn cell(&self, key: &str, t: usize) -> &CellValue {
+        static EMPTY: CellValue = CellValue::Scalar(String::new());
+        self.inner.info.get(key).and_then(|col| col.get(t)).unwrap_or(&EMPTY)
     }
 
-    fn as_list(&self, content: &CellValue) -> Vec<String> {
-        match content {
-            CellValue::Nested(items) if !items.is_empty() => items.clone(),
-            CellValue::Nested(_) => Vec::new(),
-            CellValue::Scalar(s) => vec![s.clone(); self.slave_count],
-        }
+    fn backend_values<'a>(&self, content: &'a CellValue) -> impl Iterator<Item = &'a str> {
+        let count = content.as_nested().map_or(self.slave_count, <[String]>::len);
+        (0..count).map(move |i| match content {
+            CellValue::Scalar(s) => s.as_str(),
+            CellValue::Nested(items) => items[i].as_str(),
+        })
     }
 
     fn draw_content(&self, img: &mut Canvas, x: i64, y: i64, content: &str) -> Result<()> {
@@ -199,8 +186,10 @@ impl ProDraw {
 
     /// Calculates positions for merged cells.
     pub fn merge_pos(&self, value_list: &[CellValue], idx: usize) -> (f64, bool, bool) {
-        let display: Vec<String> = value_list.iter().map(|c| c.display()).collect();
-        let (left, right) = count_continuous_elements(&display, idx);
+        self.koi_position(MergeRuns::display(value_list).at(idx))
+    }
+
+    fn koi_position(&self, (left, right): (usize, usize)) -> (f64, bool, bool) {
         if left == 0 && right == 0 {
             return (0.0, true, true);
         }
@@ -218,8 +207,10 @@ impl ProDraw {
 
     /// Calculates merged cell positions for Pro topology tables.
     pub fn merge_pos_pro(&self, value_list: &[CellValue], idx: usize) -> (f64, bool, bool) {
-        let compare: Vec<String> = value_list.iter().map(pick_compare).collect();
-        let (left, right) = count_continuous_elements(&compare, idx);
+        self.topo_position(MergeRuns::grouped(value_list).at(idx))
+    }
+
+    fn topo_position(&self, (left, right): (usize, usize)) -> (f64, bool, bool) {
         let total_nodes = left + right + 1;
         let mut is_draw_text = false;
         let mut offset_y = 0.0f64;
@@ -295,7 +286,14 @@ impl ProDraw {
     }
 
     /// Draws a block of measurements in the Pro report.
-    fn draw_block_koi_pro(&self, img: &mut Canvas, t: usize, key_list: &[String], width_list: &[i64]) -> Result<()> {
+    fn draw_block_koi_pro(
+        &self,
+        img: &mut Canvas,
+        t: usize,
+        key_list: &[String],
+        width_list: &[i64],
+        style_map: &serde_json::Value,
+    ) -> Result<()> {
         let inner = &self.inner;
         let ls = inner.cfg.linespace;
         if key_list.len() < 3 {
@@ -305,20 +303,18 @@ impl ProDraw {
         let width_list = &width_list[2..];
         let key_list = &key_list[2..];
         let lang = &inner.lang;
-        let style_map = style_map_of(&inner.allinfo);
         let base_y = ls * (t as i64 * self.slave_count as i64 + 2);
 
         for (i, key) in key_list.iter().enumerate() {
             let content = self.cell(key, t);
-            let list = self.as_list(&content);
-            for (s_idx, content) in list.iter().enumerate() {
+            for (s_idx, content) in self.backend_values(content).enumerate() {
                 let current_y = base_y + s_idx as i64 * ls;
                 if key == &lang.Export_SpeedPerSecond || key == &lang.Export_UpSpeedPerSecond {
                     let speeds: Vec<f64> = pro_speed_samples(content).collect();
                     inner.draw_speed_block(img, width, current_y, &speeds)?;
                 } else {
                     let c = inner.hit_color(key, content);
-                    let c = ColorResolver::resolve_background_color(&style_map, key, t, &c, Some(s_idx));
+                    let c = ColorResolver::resolve_background_color(style_map, key, t, &c, Some(s_idx));
                     img.draw_block(
                         width,
                         current_y,
@@ -359,9 +355,11 @@ impl ProDraw {
         inner.draw_info(&mut img, None)?;
         inner.draw_label(&mut img)?;
 
+        let styles = style_map_of(&inner.allinfo);
+        let primary = inner.cfg.contain_geo().then(|| MergeRuns::display(&inner.basedata));
         // 提前绘制颜色相关块，防止覆盖文字
         for t in 0..inner.cfg.basedata_num {
-            self.draw_block_koi_pro(&mut img, t, &key_list, width_list)?;
+            self.draw_block_koi_pro(&mut img, t, &key_list, width_list, &styles)?;
         }
 
         let xline = getrgb(&inner.cfg.xline_c)?;
@@ -375,11 +373,11 @@ impl ProDraw {
             let line_y = ls * ((t as i64 + 1) * self.slave_count as i64 + 2);
             img.line(0, line_y, width_list[0], line_y, 2, xline);
 
-            let node_name = inner.basedata[t].display();
-            if inner.cfg.contain_geo() {
-                let (ofs_y, is_draw_text, is_draw_line) = self.merge_pos(&inner.basedata, t);
-                let geo_x = inner.get_mid(width_list[0] + 100, width_list[1], &node_name) + 20;
+            let node_name = inner.basedata[t].display_text();
+            if let Some(primary) = &primary {
+                let (ofs_y, is_draw_text, is_draw_line) = self.koi_position(primary.at(t));
                 if is_draw_text {
+                    let geo_x = inner.get_mid(width_list[0] + 100, width_list[1], &node_name) + 20;
                     self.draw_content(&mut img, geo_x, ls * base_y_idx + ctofs + ofs_y as i64, &node_name)?;
                 }
                 if is_draw_line {
@@ -402,8 +400,7 @@ impl ProDraw {
                 let content = self.cell(t2, t);
 
                 if t2 == &backend_key {
-                    let list = self.as_list(&content);
-                    for (s_idx, alias) in list.iter().enumerate() {
+                    for (s_idx, alias) in self.backend_values(content).enumerate() {
                         let current_y = ls * (base_y_idx + s_idx as i64);
                         let x = inner.get_mid(width, width + width_list[i2], alias);
                         self.draw_content(&mut img, x, current_y + ctofs, alias)?;
@@ -414,8 +411,7 @@ impl ProDraw {
                     continue;
                 }
 
-                let list = self.as_list(&content);
-                for (s_idx, ct) in list.iter().enumerate() {
+                for (s_idx, ct) in self.backend_values(content).enumerate() {
                     let current_y = ls * (base_y_idx + s_idx as i64);
                     if t2 == &inner.lang.Export_Type {
                         self.draw_type(&mut img, width, width_list[i2], (base_y_idx + s_idx as i64) as f64, ct)?;
@@ -456,6 +452,23 @@ impl ProDraw {
 
         let xline = getrgb(&inner.cfg.xline_c)?;
 
+        let primary = MergeRuns::grouped(&inner.basedata);
+        let runs: Vec<_> = inner
+            .info
+            .iter()
+            .enumerate()
+            .map(|(i, (key, col))| {
+                let is_metric = ["Delay", "RTT", "Speed", "速度", "延迟", "HTTP"]
+                    .iter()
+                    .any(|x| key.contains(x));
+                let merge = if key == &lang.Export_Cluster {
+                    outbound
+                } else {
+                    key != &backend_key && !is_metric && !(key == &lang.Export_Stack && inner.emoji_enable)
+                };
+                (i >= 2 && merge).then(|| MergeRuns::grouped(col))
+            })
+            .collect();
         for t in 0..inner.cfg.basedata_num {
             let base_y_idx = t as i64 * self.slave_count as i64 + 2;
 
@@ -469,13 +482,12 @@ impl ProDraw {
             img.line(0, node_bottom_y, width_list[0], node_bottom_y, 3, xline);
 
             // --- 主键列（合并） ---
-            let basedata_val = inner.basedata[t].clone();
-            let (ofs_y, is_draw_text, is_draw_line) = self.merge_pos_pro(&inner.basedata, t);
-            let display_val = pick_representative(&basedata_val, "-");
-            let anchor = if outbound { 140 } else { 135 };
-            let geo_x = inner.get_mid(width_list[0] + anchor, width_list[1], &display_val);
+            let (ofs_y, is_draw_text, is_draw_line) = self.topo_position(primary.at(t));
             if is_draw_text {
-                self.draw_content(&mut img, geo_x, ls * base_y_idx + ctofs + ofs_y as i64, &display_val)?;
+                let display_val = inner.basedata[t].representative().unwrap_or("-");
+                let anchor = if outbound { 140 } else { 135 };
+                let geo_x = inner.get_mid(width_list[0] + anchor, width_list[1], display_val);
+                self.draw_content(&mut img, geo_x, ls * base_y_idx + ctofs + ofs_y as i64, display_val)?;
             }
             if is_draw_line {
                 img.line(
@@ -497,22 +509,15 @@ impl ProDraw {
 
                 // 栈列
                 if col_key == &lang.Export_Stack && inner.emoji_enable {
-                    let list = self.as_list(&content);
-                    let is_node_consistent = if matches!(&content, CellValue::Nested(items) if items.is_empty()) {
-                        false
-                    } else {
-                        list.iter().all(|x| x == &list[0])
-                    };
-
-                    if is_node_consistent {
-                        let val = list[0].clone();
+                    let mut values = self.backend_values(content);
+                    if let Some(val) = values.next().filter(|first| values.all(|other| other == *first)) {
                         let block_center_y = (ls * base_y_idx) as f64 + (self.slave_count as f64 * ls as f64 / 2.0);
                         if val == "46" {
                             let py = (block_center_y - 25.0 / 2.0) as i64;
                             img.paste(&stack4, width + (col_width - 40) / 2 - 10, py);
                             img.paste(&stack6, width + (col_width - 40) / 2 + 20, py);
                         } else {
-                            let s_img = match val.as_str() {
+                            let s_img = match val {
                                 "4" => &stack4,
                                 "6" => &stack6,
                                 _ => &stack_no,
@@ -522,12 +527,12 @@ impl ProDraw {
                             img.paste(s_img, px, py);
                         }
                     } else {
-                        for (s_idx, val) in list.iter().enumerate() {
+                        for (s_idx, val) in self.backend_values(content).enumerate() {
                             let cy = ls * (base_y_idx + s_idx as i64);
                             if val == "46" {
                                 continue;
                             }
-                            let s_img = match val.as_str() {
+                            let s_img = match val {
                                 "4" => &stack4,
                                 "6" => &stack6,
                                 _ => &stack_no,
@@ -540,87 +545,35 @@ impl ProDraw {
                     continue;
                 }
 
-                // 簇列：OutboundPro 走合并计数；InboundPro 逐后端绘制
-                if col_key == &lang.Export_Cluster {
-                    if !outbound {
-                        let list = self.as_list(&content);
-                        for (s_idx, val) in list.iter().enumerate() {
-                            let cy = ls * (base_y_idx + s_idx as i64);
-                            let cx = inner.get_mid(width, width + col_width, val);
-                            self.draw_content(&mut img, cx, cy + ctofs, val)?;
-                            img.line(width, cy + ls, width + col_width, cy + ls, 3, xline);
-                        }
-                    } else {
-                        let (ofs_y, is_draw_text, is_draw_line) =
-                            self.merge_pos_pro(inner.info.get(col_key).map(Vec::as_slice).unwrap_or(&[]), t);
-                        if is_draw_text {
-                            let raw: Vec<String> = inner
-                                .info
-                                .get(col_key)
-                                .map(|c| c.iter().map(pick_compare).collect())
-                                .unwrap_or_default();
-                            let (left, right) = count_continuous_elements(&raw, t);
-                            let count_val = (left + right + 1).to_string();
-                            let cx = inner.get_mid(width, width + col_width, &count_val);
-                            self.draw_content(&mut img, cx, ls * base_y_idx + ctofs + ofs_y as i64, &count_val)?;
-                        }
-                        if is_draw_line {
-                            img.line(width, node_bottom_y, width + col_width, node_bottom_y, 3, xline);
-                        }
-                    }
-                    width += col_width;
-                    continue;
-                }
-
-                let is_backend_col = col_key == &backend_key;
-                let is_metric = ["Delay", "RTT", "Speed", "速度", "延迟", "HTTP"]
-                    .iter()
-                    .any(|x| col_key.contains(x));
-
-                let has_slaves_same = match &content {
-                    CellValue::Nested(items) if !items.is_empty() => {
-                        let normalized: Vec<String> = items
-                            .iter()
-                            .map(|v| pick_compare(&CellValue::Scalar(v.clone())))
-                            .collect();
-                        normalized.iter().all(|x| x == &normalized[0])
-                    }
-                    CellValue::Nested(_) => false,
-                    CellValue::Scalar(_) => true,
-                };
-
-                let should_merge =
-                    !is_backend_col && !is_metric && (outbound || col_key != &lang.Export_Cluster) && has_slaves_same;
-
-                if is_backend_col {
-                    let list = self.as_list(&content);
-                    for (s_idx, val) in list.iter().enumerate() {
-                        let cy = ls * (base_y_idx + s_idx as i64);
-                        let cx = inner.get_mid(width, width + col_width, val);
-                        self.draw_content(&mut img, cx, cy + ctofs, val)?;
-                        img.line(width, cy + ls, width + col_width, cy + ls, 3, xline);
-                    }
-                } else if should_merge {
-                    let merged_val = pick_representative(&content, "-");
-                    let (ofs_y, is_draw_text, is_draw_line) =
-                        self.merge_pos_pro(inner.info.get(col_key).map(Vec::as_slice).unwrap_or(&[]), t);
+                let cluster = col_key == &lang.Export_Cluster;
+                if let Some(runs) = &runs[i]
+                    && (cluster || content.backends_agree())
+                {
+                    let (left, right) = runs.at(t);
+                    let (ofs_y, is_draw_text, is_draw_line) = self.topo_position((left, right));
                     if is_draw_text {
-                        if col_key == &lang.Export_Type {
-                            let y_idx = base_y_idx as f64 + ofs_y / ls as f64;
-                            self.draw_type(&mut img, width, col_width, y_idx, &merged_val)?;
+                        let count;
+                        let text = if cluster {
+                            count = (left + right + 1).to_string();
+                            count.as_str()
                         } else {
-                            let cx = inner.get_mid(width, width + col_width, &merged_val);
-                            self.draw_content(&mut img, cx, ls * base_y_idx + ctofs + ofs_y as i64, &merged_val)?;
+                            content.representative().unwrap_or("-")
+                        };
+                        if !cluster && col_key == &lang.Export_Type {
+                            let y_idx = base_y_idx as f64 + ofs_y / ls as f64;
+                            self.draw_type(&mut img, width, col_width, y_idx, text)?;
+                        } else {
+                            let cx = inner.get_mid(width, width + col_width, text);
+                            self.draw_content(&mut img, cx, ls * base_y_idx + ctofs + ofs_y as i64, text)?;
                         }
                     }
                     if is_draw_line {
                         img.line(width, node_bottom_y, width + col_width, node_bottom_y, 3, xline);
                     }
                 } else {
-                    let list = self.as_list(&content);
-                    for (s_idx, val) in list.iter().enumerate() {
+                    for (s_idx, val) in self.backend_values(content).enumerate() {
                         let cy = ls * (base_y_idx + s_idx as i64);
-                        if col_key == &lang.Export_Type {
+                        if !cluster && col_key != &backend_key && col_key == &lang.Export_Type {
                             self.draw_type(&mut img, width, col_width, (base_y_idx + s_idx as i64) as f64, val)?;
                         } else {
                             let cx = inner.get_mid(width, width + col_width, val);
@@ -641,54 +594,42 @@ impl ProDraw {
 
 // ---------------- TopoDraw / TopoDrawPro ----------------
 
-fn rebuild_koi(
-    variant: KoiVariant,
-    key: &str,
-    data: &InfoTable,
-    mut cfg: DrawConfig,
-    lang: &ExportLang,
-    font: &KoiFont,
-    compensation: i64,
-) -> Result<KoiDraw> {
-    cfg.last_index_compensation = compensation;
-    KoiDraw::new(variant, key, data.clone(), cfg, lang.clone(), font_from(font)?)
-}
-
-fn rebuild_pro(
-    variant: ProVariant,
-    key: &str,
-    data: &InfoTable,
-    mut cfg: DrawConfig,
-    lang: &ExportLang,
-    font: &KoiFont,
-    slave_names: Vec<String>,
-    compensation: i64,
-) -> Result<ProDraw> {
-    cfg.last_index_compensation = compensation;
-    ProDraw::new(
-        variant,
-        key,
-        data.clone(),
-        cfg,
-        lang.clone(),
-        font_from(font)?,
-        slave_names,
-    )
-}
-
-fn font_from(font: &KoiFont) -> Result<KoiFont> {
-    KoiFont::from_bytes(font.raw_bytes().to_vec(), font.size())
+fn align_widths(inbound: &mut KoiDraw, outbound: &mut KoiDraw) {
+    let (small, large) = if inbound.width < outbound.width {
+        (inbound, outbound)
+    } else {
+        (outbound, inbound)
+    };
+    let compensation = large.width - small.width;
+    if small.cfg.last_index_compensation != compensation {
+        small.cfg.last_index_compensation = compensation;
+        (small.width, small.width_list) = small.get_width(compensation);
+    }
 }
 
 fn compose_images(img1: Canvas, img2: Canvas, linespace: i64) -> Result<(Canvas, (u32, u32))> {
     let (w1, h1) = img1.size();
-    let (w2, _h2) = img2.size();
+    let (w2, h2) = img2.size();
     let out_w = w1.max(w2);
-    let out_h = h1 + _h2 - linespace as u32 * 2;
-    let mut out = Canvas::new(out_w, out_h.max(1), [255, 255, 255, 255]);
+    let y = i64::from(h1) - linespace * 2;
+    let out_h = u32::try_from(y + i64::from(h2))
+        .map_err(|_| Error::draw("Invalid topology height"))?
+        .max(1);
+    if w1 == w2 && (0..=i64::from(h1)).contains(&y) {
+        // Append the outbound rows over the unused inbound footer.
+        let mut pixels = img1.into_image().into_raw();
+        pixels.truncate(y as usize * w1 as usize * 4);
+        let tail = img2.into_image();
+        pixels.reserve_exact(tail.as_raw().len());
+        pixels.extend_from_slice(tail.as_raw());
+        let image = image::RgbaImage::from_raw(out_w, out_h, pixels)
+            .ok_or_else(|| Error::draw("Invalid topology dimensions"))?;
+        return Ok((Canvas::from_image(image), (out_w, out_h)));
+    }
+    let mut out = Canvas::new(out_w, out_h, [255; 4]);
     out.paste(&img1.into_image(), 0, 0);
-    out.paste(&img2.into_image(), 0, h1 as i64 - linespace * 2);
-    Ok((out, (out_w, out_h.max(1))))
+    out.paste(&img2.into_image(), 0, y);
+    Ok((out, (out_w, out_h)))
 }
 
 /// Renderer for network topology tables.
@@ -714,39 +655,19 @@ impl TopoDraw {
             KoiVariant::TopoInbound,
             &lang.Export_Region,
             inbound.clone(),
-            cfg1.clone(),
+            cfg1,
             lang.clone(),
-            font_from(font)?,
+            font.clone(),
         )?;
         let mut topo_out = KoiDraw::new(
             KoiVariant::TopoOutbound,
             &lang.Export_Entrance,
             outbound.clone(),
-            cfg2.clone(),
+            cfg2,
             lang.clone(),
-            font_from(font)?,
+            font.clone(),
         )?;
-        if topo_in.width < topo_out.width {
-            topo_in = rebuild_koi(
-                KoiVariant::TopoInbound,
-                &lang.Export_Region,
-                inbound,
-                cfg1,
-                lang,
-                font,
-                topo_out.width - topo_in.width,
-            )?;
-        } else {
-            topo_out = rebuild_koi(
-                KoiVariant::TopoOutbound,
-                &lang.Export_Entrance,
-                outbound,
-                cfg2,
-                lang,
-                font,
-                topo_in.width - topo_out.width,
-            )?;
-        }
+        align_widths(&mut topo_in, &mut topo_out);
 
         let img1 = topo_in.render()?;
         let img2 = topo_out.render()?;
@@ -796,82 +717,40 @@ impl TopoDrawPro {
                 KoiVariant::TopoInbound,
                 &key_in,
                 inbound.clone(),
-                cfg1.clone(),
+                cfg1,
                 lang.clone(),
-                font_from(font)?,
+                font.clone(),
             )?;
             let mut topo_out = KoiDraw::new(
                 KoiVariant::TopoOutbound,
                 &key_out,
                 outbound.clone(),
-                cfg2.clone(),
+                cfg2,
                 lang.clone(),
-                font_from(font)?,
+                font.clone(),
             )?;
-            if topo_in.width < topo_out.width {
-                topo_in = rebuild_koi(
-                    KoiVariant::TopoInbound,
-                    &key_in,
-                    inbound,
-                    cfg1,
-                    lang,
-                    font,
-                    topo_out.width - topo_in.width,
-                )?;
-            } else {
-                topo_out = rebuild_koi(
-                    KoiVariant::TopoOutbound,
-                    &key_out,
-                    outbound,
-                    cfg2,
-                    lang,
-                    font,
-                    topo_in.width - topo_out.width,
-                )?;
-            }
+            align_widths(&mut topo_in, &mut topo_out);
             (topo_in.render()?, topo_out.render()?)
         } else {
             let mut topo_in = ProDraw::new(
                 ProVariant::TopoInboundPro,
                 &key_in,
                 inbound.clone(),
-                cfg1.clone(),
+                cfg1,
                 lang.clone(),
-                font_from(font)?,
+                font.clone(),
                 slave_names.clone(),
             )?;
             let mut topo_out = ProDraw::new(
                 ProVariant::TopoOutboundPro,
                 &key_out,
                 outbound.clone(),
-                cfg2.clone(),
+                cfg2,
                 lang.clone(),
-                font_from(font)?,
-                slave_names.clone(),
+                font.clone(),
+                slave_names,
             )?;
-            if topo_in.width < topo_out.width {
-                topo_in = rebuild_pro(
-                    ProVariant::TopoInboundPro,
-                    &key_in,
-                    inbound,
-                    cfg1,
-                    lang,
-                    font,
-                    slave_names,
-                    topo_out.width - topo_in.width,
-                )?;
-            } else {
-                topo_out = rebuild_pro(
-                    ProVariant::TopoOutboundPro,
-                    &key_out,
-                    outbound,
-                    cfg2,
-                    lang,
-                    font,
-                    slave_names,
-                    topo_in.width - topo_out.width,
-                )?;
-            }
+            align_widths(&mut topo_in.inner, &mut topo_out.inner);
             (topo_in.render()?, topo_out.render()?)
         };
 
@@ -888,4 +767,32 @@ fn topo_multi_flat(t: &InfoTable) -> bool {
             CellValue::Nested(items) => !items.is_empty(),
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composition_matches_two_pastes() -> Result<()> {
+        for (w1, w2) in [(4, 4), (4, 6), (6, 4)] {
+            let a = Canvas::new(w1, 10, [10, 20, 30, 40]);
+            let b = Canvas::new(w2, 8, [50, 60, 70, 80]);
+            let mut expected = Canvas::new(w1.max(w2), 14, [255; 4]);
+            expected.paste(
+                &image::RgbaImage::from_pixel(w1, 10, image::Rgba([10, 20, 30, 40])),
+                0,
+                0,
+            );
+            expected.paste(
+                &image::RgbaImage::from_pixel(w2, 8, image::Rgba([50, 60, 70, 80])),
+                0,
+                6,
+            );
+            let (actual, size) = compose_images(a, b, 2)?;
+            assert_eq!(size, expected.size());
+            assert_eq!(actual.into_image(), expected.into_image());
+        }
+        Ok(())
+    }
 }

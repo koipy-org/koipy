@@ -66,7 +66,7 @@ impl<'a> TaskSubmissionService<'a> {
             request.error = Some(self.lang("regex_err", "❌节点过滤正则表达式无效，已取消测试。"));
             return;
         }
-        let nodes = cleaner.get_proxies();
+        let nodes = cleaner.proxies();
         request.proxies = nodes.iter().filter_map(|p| serde_json::to_value(p).ok()).collect();
         request.extra = cleaner.extras();
 

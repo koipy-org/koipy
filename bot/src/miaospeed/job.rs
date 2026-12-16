@@ -344,7 +344,7 @@ pub fn cleaner_from_raw(raw: &str) -> koipy_core::cleaner::clash::ClashCleaner {
     let mut cleaner = ClashCleaner::new(None, false);
     cleaner.load(raw);
     cleaner.check();
-    if !cleaner.get_proxies().is_empty() {
+    if !cleaner.proxies().is_empty() {
         return cleaner;
     }
 
@@ -366,7 +366,7 @@ pub fn cleaner_from_raw(raw: &str) -> koipy_core::cleaner::clash::ClashCleaner {
 /// 订阅拉取 + 清洗并直接返回节点（无过滤）。保留给演练/自检使用。
 pub async fn load_proxies(config: &koipy_core::config::model::KoiConfig, url: &str) -> Result<Vec<Value>, String> {
     let cleaner = load_cleaner(config, url).await?;
-    Ok(yaml_proxies_to_json(&cleaner.get_proxies()))
+    Ok(yaml_proxies_to_json(cleaner.proxies()))
 }
 
 fn yaml_proxies_to_json(proxies: &[serde_yaml::Value]) -> Vec<Value> {

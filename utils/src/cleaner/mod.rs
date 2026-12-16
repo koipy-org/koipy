@@ -149,12 +149,17 @@ pub fn parse_site(suburl: &str) -> String {
 
     let suburl_matched = m.as_str();
     let netloc_full = netloc_of(suburl_matched);
+    static IPV6_PORT: OnceLock<Option<Regex>> = OnceLock::new();
     let netloc_list: Vec<&str> = netloc_full.split('.').collect();
     if netloc_list.len() > 1 {
         let mut site = "*.".repeat(netloc_list.len() - 1);
         site.push_str(netloc_list[netloc_list.len() - 1]);
         site
-    } else if Regex::new(r"^\[.*\]:\d+$").is_ok_and(|re| re.is_match(&netloc_full)) {
+    } else if IPV6_PORT
+        .get_or_init(|| Regex::new(r"^\[.*\]:\d+$").ok())
+        .as_ref()
+        .is_some_and(|re| re.is_match(&netloc_full))
+    {
         let digest = sha1_hex(&netloc_full);
         format!("ID-{}", &digest[..8])
     } else {
@@ -399,20 +404,22 @@ fn register_placeholder(placeholders: &mut Vec<(String, String)>, key: &str, val
         capitalize(key),
         uncapitalize(key),
     ];
-    let parts: Vec<String> = regex::Regex::new(r"[_\-]+")
-        .map(|re| re.split(key).filter(|p| !p.is_empty()).map(str::to_string).collect())
-        .unwrap_or_default();
-    if !parts.is_empty() {
-        let pascal: String = parts.iter().map(|p| capitalize(p)).collect();
+    let pascal: String = key
+        .split(['_', '-'])
+        .filter(|p| !p.is_empty())
+        .map(capitalize)
+        .collect();
+    if !pascal.is_empty() {
         variants.push(pascal.clone());
         variants.push(uncapitalize(&pascal));
     }
 
+    let encoded = percent_encode_utf8(&value_str);
     let mut seen = std::collections::HashSet::new();
     for k in variants {
         if seen.insert(k.clone()) {
             placeholders.push((k.clone(), value_str.clone()));
-            placeholders.push((format!("Encoded{k}"), percent_encode_utf8(&value_str)));
+            placeholders.push((format!("Encoded{k}"), encoded.clone()));
         }
     }
 }
@@ -477,7 +484,10 @@ fn render_backend_template(suburl: &str, subcvtconf: &SubConverterCfg) -> String
 
     let mut rendered = template.to_string();
     for (key, value) in build_placeholders(suburl, subcvtconf) {
-        rendered = rendered.replace(&format!("${key}"), &value);
+        let placeholder = format!("${key}");
+        if rendered.contains(&placeholder) {
+            rendered = rendered.replace(&placeholder, &value);
+        }
     }
     rendered
 }

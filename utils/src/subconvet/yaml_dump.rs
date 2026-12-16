@@ -1,5 +1,8 @@
 //! Emits YAML for exported subscriptions.
 
+use std::borrow::Cow;
+use std::sync::LazyLock;
+
 use serde_yaml::{Mapping, Sequence, Value};
 
 #[derive(Debug, Clone, Copy)]
@@ -29,7 +32,7 @@ pub fn dump(value: &Value, options: YamlDumpOptions) -> String {
         allow_unicode: options.allow_unicode,
         sort_keys: options.sort_keys,
     };
-    emitter.emit_node(value, false, false, false, false);
+    emitter.emit_node(value, false);
     emitter.write_indent();
     emitter.out
 }
@@ -54,14 +57,12 @@ struct Emitter {
 
 impl Emitter {
     fn write_indicator(&mut self, indicator: &str, need_whitespace: bool, whitespace: bool, indention: bool) {
-        if self.whitespace || !need_whitespace {
-            self.out.push_str(indicator);
-            self.column += indicator.chars().count();
-        } else {
-            let data = format!(" {indicator}");
-            self.out.push_str(&data);
-            self.column += data.chars().count();
+        if !self.whitespace && need_whitespace {
+            self.out.push(' ');
+            self.column += 1;
         }
+        self.out.push_str(indicator);
+        self.column += indicator.chars().count();
         self.whitespace = whitespace;
         self.indention = self.indention && indention;
     }
@@ -109,7 +110,7 @@ impl Emitter {
         self.indent = self.indents.pop().flatten();
     }
 
-    fn emit_node(&mut self, value: &Value, _sequence: bool, mapping: bool, simple_key: bool, root: bool) {
+    fn emit_node(&mut self, value: &Value, mapping: bool) {
         match value {
             Value::Mapping(map) if map.is_empty() => {
                 self.write_indicator("{", true, true, false);
@@ -124,44 +125,41 @@ impl Emitter {
                 let indentless = mapping && !self.indention;
                 self.emit_block_sequence(seq, indentless);
             }
-            scalar => self.emit_scalar(scalar, simple_key, root),
+            scalar => self.emit_scalar(scalar),
         }
     }
 
     fn emit_block_mapping(&mut self, map: &Mapping) {
         self.increase_indent(false, false);
-        let items: Vec<(Value, Value)> = if self.sort_keys {
-            let mut items: Vec<(Value, Value)> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            if items.iter().all(|(k, _)| matches!(k, Value::String(_))) {
-                items.sort_by(|a, b| {
-                    let ak = a.0.as_str().unwrap_or_default();
-                    let bk = b.0.as_str().unwrap_or_default();
-                    ak.cmp(bk)
-                });
+        if self.sort_keys && map.keys().all(|k| matches!(k, Value::String(_))) {
+            let mut items: Vec<_> = map.iter().collect();
+            items.sort_unstable_by(|(a, _), (b, _)| a.as_str().cmp(&b.as_str()));
+            for (key, value) in items {
+                self.emit_entry(key, value);
             }
-            items
         } else {
-            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-        };
-
-        for (key, value) in items {
-            self.write_indent();
-            let key_text = scalar_text(&key);
-            let analysis = analyze_scalar(&key_text, self.allow_unicode);
-            let simple = matches!(key, Value::Mapping(_) | Value::Sequence(_))
-                || (key_text.chars().count() < 128 && !analysis.empty && !analysis.multiline);
-            if simple {
-                self.emit_scalar(&key, true, false);
-                self.write_indicator(":", false, false, false);
-            } else {
-                self.write_indicator("?", true, false, true);
-                self.emit_scalar(&key, false, false);
-                self.write_indent();
-                self.write_indicator(":", true, false, true);
+            for (key, value) in map {
+                self.emit_entry(key, value);
             }
-            self.emit_node(&value, false, true, false, false);
         }
         self.pop_indent();
+    }
+
+    fn emit_entry(&mut self, key: &Value, value: &Value) {
+        self.write_indent();
+        let text = scalar_repr(key);
+        let analysis = analyze_scalar(&text, self.allow_unicode);
+        let simple = matches!(key, Value::Mapping(_) | Value::Sequence(_))
+            || (text.chars().count() < 128 && !analysis.empty && !analysis.multiline);
+        if !simple {
+            self.write_indicator("?", true, false, true);
+        }
+        self.write_scalar(&text, &analysis, is_string(key), simple);
+        if !simple {
+            self.write_indent();
+        }
+        self.write_indicator(":", !simple, false, !simple);
+        self.emit_node(value, true);
     }
 
     fn emit_block_sequence(&mut self, seq: &Sequence, indentless: bool) {
@@ -169,27 +167,30 @@ impl Emitter {
         for item in seq {
             self.write_indent();
             self.write_indicator("-", true, false, true);
-            self.emit_node(item, true, false, false, false);
+            self.emit_node(item, false);
         }
         self.pop_indent();
     }
 
-    fn emit_scalar(&mut self, value: &Value, simple_key: bool, root: bool) {
-        self.increase_indent(true, false);
-        let text = scalar_text(value);
+    fn emit_scalar(&mut self, value: &Value) {
+        let text = scalar_repr(value);
         let analysis = analyze_scalar(&text, self.allow_unicode);
-        let style = choose_scalar_style(&text, &analysis, simple_key, is_string(value));
+        self.write_scalar(&text, &analysis, is_string(value), false);
+    }
+
+    fn write_scalar(&mut self, text: &str, analysis: &ScalarAnalysis, is_str: bool, simple_key: bool) {
+        self.increase_indent(true, false);
+        let style = choose_scalar_style(text, analysis, simple_key, is_str);
         let split = !simple_key;
         match style {
-            '\'' => self.write_single_quoted(&text, split),
-            '"' => self.write_double_quoted(&text, split),
-            _ => self.write_plain(&text, split, root),
+            '\'' => self.write_single_quoted(text, split),
+            '"' => self.write_double_quoted(text, split),
+            _ => self.write_plain(text, split),
         }
         self.pop_indent();
     }
 
-    fn write_plain(&mut self, text: &str, split: bool, root: bool) {
-        let _ = root;
+    fn write_plain(&mut self, text: &str, split: bool) {
         if text.is_empty() {
             return;
         }
@@ -200,59 +201,34 @@ impl Emitter {
         self.whitespace = false;
         self.indention = false;
 
-        let chars: Vec<char> = text.chars().collect();
-        let (mut start, mut end) = (0usize, 0usize);
-        let mut spaces = false;
-        let mut _breaks = false;
-        while end <= chars.len() {
-            let ch = if end < chars.len() { Some(chars[end]) } else { None };
-            if spaces {
-                if ch != Some(' ') {
-                    if start + 1 == end && self.column > BEST_WIDTH && split {
-                        self.write_indent();
-                        self.whitespace = false;
-                        self.indention = false;
-                    } else {
-                        self.write_run(&chars[start..end]);
-                    }
-                    start = end;
-                }
-            } else if _breaks {
-                if ch.is_none_or(|c| !is_break(c)) {
-                    if chars[start] == '\n' {
-                        self.write_line_break();
-                    }
-                    for br in &chars[start..end] {
-                        if *br == '\n' {
-                            self.write_line_break();
-                        } else {
-                            self.out.push(*br);
-                            self.whitespace = true;
-                            self.indention = true;
-                            self.column = 0;
-                        }
-                    }
-                    self.write_indent();
-                    self.whitespace = false;
-                    self.indention = false;
-                    start = end;
-                }
-            } else if ch.is_none() || ch == Some(' ') || ch.is_some_and(is_break) {
-                self.write_run(&chars[start..end]);
-                start = end;
-            }
-            if let Some(c) = ch {
-                spaces = c == ' ';
-                _breaks = is_break(c);
-            }
-            end += 1;
+        // Plain scalars have no line breaks and only spaces can trigger wrapping.
+        if !split || self.column + text.len() <= BEST_WIDTH || !text.contains(' ') {
+            self.out.push_str(text);
+            self.column += text.chars().count();
+            return;
         }
+        let mut rest = text;
+        while let Some((word, tail)) = rest.split_once(' ') {
+            self.out.push_str(word);
+            self.column += word.chars().count();
+            rest = tail.trim_start_matches(' ');
+            let spaces = tail.len() - rest.len() + 1;
+            if spaces == 1 && self.column > BEST_WIDTH {
+                self.write_indent();
+                self.whitespace = false;
+                self.indention = false;
+            } else {
+                self.out.extend(std::iter::repeat_n(' ', spaces));
+                self.column += spaces;
+            }
+        }
+        self.out.push_str(rest);
+        self.column += rest.chars().count();
     }
 
     fn write_run(&mut self, run: &[char]) {
-        let data: String = run.iter().collect();
-        self.column += data.chars().count();
-        self.out.push_str(&data);
+        self.column += run.len();
+        self.out.extend(run);
     }
 
     fn write_single_quoted(&mut self, text: &str, split: bool) {
@@ -338,13 +314,12 @@ impl Emitter {
             if 0 < end && end < chars.len() - 1 && (ch == Some(' ') || start >= end) {
                 let run_len = end.saturating_sub(start);
                 if self.column + run_len > BEST_WIDTH && split {
-                    let data: String = chars[start..end].iter().collect();
-                    self.out.push_str(&data);
-                    self.out.push('\\');
-                    self.column += data.chars().count() + 1;
                     if start < end {
+                        self.write_run(&chars[start..end]);
                         start = end;
                     }
+                    self.out.push('\\');
+                    self.column += 1;
                     self.write_indent();
                     self.whitespace = false;
                     self.indention = false;
@@ -416,7 +391,7 @@ fn analyze_scalar(scalar: &str, allow_unicode: bool) -> ScalarAnalysis {
         };
     }
 
-    let chars: Vec<char> = scalar.chars().collect();
+    let mut chars = scalar.chars().peekable();
     let mut block_indicators = false;
     let mut flow_indicators = false;
     let mut line_breaks = false;
@@ -435,17 +410,14 @@ fn analyze_scalar(scalar: &str, allow_unicode: bool) -> ScalarAnalysis {
     }
 
     let mut preceded_by_whitespace = true;
-    let mut followed_by_whitespace = chars.len() == 1
-        || matches!(
-            chars[1],
-            '\0' | ' ' | '\t' | '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}'
-        );
+    let is_whitespace = |c| matches!(c, '\0' | ' ' | '\t' | '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}');
+    let mut followed_by_whitespace = scalar.chars().nth(1).is_none_or(is_whitespace);
     let mut previous_space = false;
     let mut previous_break = false;
 
-    let len = chars.len();
-    for (index, &ch) in chars.iter().enumerate() {
-        if index == 0 {
+    let mut first = true;
+    while let Some(ch) = chars.next() {
+        if first {
             if matches!(
                 ch,
                 '#' | ',' | '[' | ']' | '{' | '}' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`'
@@ -497,10 +469,10 @@ fn analyze_scalar(scalar: &str, allow_unicode: bool) -> ScalarAnalysis {
         }
 
         if ch == ' ' {
-            if index == 0 {
+            if first {
                 leading_space = true;
             }
-            if index == len - 1 {
+            if chars.peek().is_none() {
                 trailing_space = true;
             }
             if previous_break {
@@ -509,10 +481,10 @@ fn analyze_scalar(scalar: &str, allow_unicode: bool) -> ScalarAnalysis {
             previous_space = true;
             previous_break = false;
         } else if is_break(ch) {
-            if index == 0 {
+            if first {
                 leading_break = true;
             }
-            if index == len - 1 {
+            if chars.peek().is_none() {
                 trailing_break = true;
             }
             if previous_space {
@@ -525,12 +497,9 @@ fn analyze_scalar(scalar: &str, allow_unicode: bool) -> ScalarAnalysis {
             previous_break = false;
         }
 
-        preceded_by_whitespace = matches!(ch, '\0' | ' ' | '\t' | '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}');
-        let next = chars.get(index + 1).copied();
-        followed_by_whitespace = match next {
-            None => true,
-            Some(c) => matches!(c, '\0' | ' ' | '\t' | '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}'),
-        };
+        first = false;
+        preceded_by_whitespace = is_whitespace(ch);
+        followed_by_whitespace = chars.peek().copied().is_none_or(is_whitespace);
     }
 
     let mut allow_flow_plain = true;
@@ -573,8 +542,10 @@ fn analyze_scalar(scalar: &str, allow_unicode: bool) -> ScalarAnalysis {
 
 /// Selects quoting for a YAML scalar.
 fn choose_scalar_style(text: &str, analysis: &ScalarAnalysis, simple_key_context: bool, is_str: bool) -> char {
-    let implicit0 = !is_str || resolves_to_str(text);
-    if implicit0 && !(simple_key_context && (analysis.empty || analysis.multiline)) && analysis.allow_block_plain {
+    if analysis.allow_block_plain
+        && !(simple_key_context && (analysis.empty || analysis.multiline))
+        && (!is_str || resolves_to_str(text))
+    {
         return ' ';
     }
     if analysis.allow_single_quoted && !(simple_key_context && analysis.multiline) {
@@ -591,11 +562,15 @@ fn is_string(value: &Value) -> bool {
 
 /// Formats a scalar value as YAML text.
 pub fn scalar_text(value: &Value) -> String {
+    scalar_repr(value).into_owned()
+}
+
+fn scalar_repr(value: &Value) -> Cow<'_, str> {
     match value {
-        Value::Null => "null".to_string(),
-        Value::Bool(true) => "true".to_string(),
-        Value::Bool(false) => "false".to_string(),
-        Value::Number(n) => {
+        Value::Null => Cow::Borrowed("null"),
+        Value::Bool(true) => Cow::Borrowed("true"),
+        Value::Bool(false) => Cow::Borrowed("false"),
+        Value::Number(n) => Cow::Owned({
             if let Some(i) = n.as_i64() {
                 i.to_string()
             } else if let Some(u) = n.as_u64() {
@@ -603,9 +578,9 @@ pub fn scalar_text(value: &Value) -> String {
             } else {
                 py_float_repr(n.as_f64().unwrap_or(f64::NAN))
             }
-        }
-        Value::String(s) => s.clone(),
-        other => serde_yaml::to_string(other).unwrap_or_default().trim_end().to_string(),
+        }),
+        Value::String(s) => Cow::Borrowed(s),
+        other => Cow::Owned(serde_yaml::to_string(other).unwrap_or_default().trim_end().to_string()),
     }
 }
 
@@ -654,37 +629,14 @@ const INT_RE: &str = r"^(?:[-+]?0b[0-1_]+|[-+]?0[0-7_]+|[-+]?(?:0|[1-9][0-9_]*)|
 const NULL_RE: &str = r"^(?:~|null|Null|NULL| )$";
 const TIMESTAMP_RE: &str = r"^(?:[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]|[0-9][0-9][0-9][0-9]-[0-9][0-9]?-[0-9][0-9]?(?:[Tt]|[ \t]+)[0-9][0-9]?:[0-9][0-9]:[0-9][0-9](?:\.[0-9]*)?(?:[ \t]*(?:Z|[-+][0-9][0-9]?(?::[0-9][0-9])?))?)$";
 
-/// Infers the implicit YAML type of a scalar.
-fn resolve_implicit_tag(text: &str) -> &'static str {
-    if text.is_empty() {
-        return "null";
-    }
-    if regex::Regex::new(BOOL_RE).is_ok_and(|re| re.is_match(text)) {
-        return "bool";
-    }
-    if regex::Regex::new(FLOAT_RE).is_ok_and(|re| re.is_match(text)) {
-        return "float";
-    }
-    if regex::Regex::new(INT_RE).is_ok_and(|re| re.is_match(text)) {
-        return "int";
-    }
-    if text == "<<" {
-        return "merge";
-    }
-    if regex::Regex::new(NULL_RE).is_ok_and(|re| re.is_match(text)) {
-        return "null";
-    }
-    if regex::Regex::new(TIMESTAMP_RE).is_ok_and(|re| re.is_match(text)) {
-        return "timestamp";
-    }
-    if text == "=" {
-        return "value";
-    }
-    "str"
-}
-
+/// Checks implicit YAML types without recompiling the rules for each scalar.
+#[allow(clippy::expect_used)]
 fn resolves_to_str(text: &str) -> bool {
-    resolve_implicit_tag(text) == "str"
+    static IMPLICIT: LazyLock<regex::RegexSet> = LazyLock::new(|| {
+        regex::RegexSet::new([BOOL_RE, FLOAT_RE, INT_RE, NULL_RE, TIMESTAMP_RE])
+            .expect("YAML scalar patterns must compile")
+    });
+    !matches!(text, "" | "<<" | "=") && !IMPLICIT.is_match(text)
 }
 
 #[cfg(test)]
@@ -695,6 +647,49 @@ mod tests {
 
     fn dump_str(value: &Value) -> String {
         dump(value, YamlDumpOptions::default())
+    }
+
+    #[test]
+    fn implicit_scalars_stay_quoted() {
+        for text in [
+            "",
+            "<<",
+            "=",
+            "~",
+            "Null",
+            "YES",
+            "Off",
+            "-0xF",
+            "12:30",
+            ".NaN",
+            "1.5",
+            "2020-01-01",
+        ] {
+            assert!(!resolves_to_str(text), "{text}");
+        }
+        for text in ["001.example", "yes123", "2001:db8::1", "NOPE", "正常"] {
+            assert!(resolves_to_str(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn wrap_plain_text_by_characters_and_preserve_spaces() {
+        let wide = "中".repeat(81);
+        let text = format!("{wide}  next value");
+        assert_eq!(dump_str(&Value::String(text)), format!("{wide}  next\n  value\n"));
+    }
+
+    #[test]
+    fn long_escaped_values_round_trip() {
+        let value = Value::String("中".repeat(50));
+        let out = dump(
+            &value,
+            YamlDumpOptions {
+                allow_unicode: false,
+                sort_keys: true,
+            },
+        );
+        assert_eq!(serde_yaml::from_str::<Value>(&out).unwrap(), value);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Lays out and renders task results and topology reports.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -8,7 +9,7 @@ use crate::config::model::{Color, ColorCfg};
 use crate::export::color::color_eq;
 use crate::export::color::{ColorResolver, STYLE_KEY, getrgb};
 use crate::export::config::{DrawConfig, ExportLang};
-use crate::export::data::{CellValue, InfoTable};
+use crate::export::data::{CellValue, InfoTable, MergeRuns};
 use crate::export::font::{KoiFont, TextMeter};
 use crate::export::helper::atof;
 use crate::export::{Canvas, EmojiSource, TextOpts};
@@ -67,27 +68,28 @@ pub fn unlock_stats(info: &InfoTable) -> Vec<(String, Vec<(String, i64)>)> {
             continue;
         };
         let mut pairs: Vec<(String, i64)> = Vec::new();
+        let mut positions = HashMap::new();
         for cell in col {
             let CellValue::Scalar(v) = cell else { continue };
-            let key = if v.contains("待解") {
-                "待解"
-            } else if v.contains("解锁") || v.contains("允许") || v.contains("Low") {
-                "解锁"
-            } else {
-                v.as_str()
-            };
-            counter_bump(&mut pairs, key, 1);
+            let key = unlock_category(v);
+            let index = *positions.entry(key).or_insert_with(|| {
+                pairs.push((key.to_owned(), 0));
+                pairs.len() - 1
+            });
+            pairs[index].1 += 1;
         }
         out.push((k.clone(), pairs));
     }
     out
 }
 
-fn counter_bump(pairs: &mut Vec<(String, i64)>, key: &str, by: i64) {
-    if let Some(slot) = pairs.iter_mut().find(|(k, _)| k == key) {
-        slot.1 += by;
+fn unlock_category(value: &str) -> &str {
+    if value.contains("待解") {
+        "待解"
+    } else if value.contains("解锁") || value.contains("允许") || value.contains("Low") {
+        "解锁"
     } else {
-        pairs.push((key.to_string(), by));
+        value
     }
 }
 
@@ -228,14 +230,14 @@ impl KoiDraw {
             ("测速劫持", &lang.Export_Hijack),
             ("TLS RTT", &lang.Export_TlsRtt),
         ];
-        for (k, v) in info.iter() {
+        for (k, v) in info.into_entries() {
+            let is_primary = k == primarykey && k == "节点名称";
             let new_key = key_map
                 .iter()
                 .find(|(old, _)| *old == k)
                 .map(|(_, new)| (*new).clone())
-                .unwrap_or_else(|| k.clone());
-            let is_primary = k == &primarykey && k == "节点名称";
-            new_info.insert(new_key, v.clone());
+                .unwrap_or(k);
+            new_info.insert(new_key, v);
             if is_primary {
                 primarykey = lang.Export_NodeName.clone();
             }
@@ -279,7 +281,6 @@ impl KoiDraw {
 
         let emoji_enable = cfg.image.emoji.enable;
         let emoji_source = EmojiSource::from_config_name(&cfg.image.emoji.source, &cfg.resources_dir);
-        let compensation = cfg.last_index_compensation;
         let end_color_flag = cfg.image.endColorsSwitch;
 
         let mut draw = Self {
@@ -320,7 +321,6 @@ impl KoiDraw {
         draw.width = width;
         draw.width_list = width_list;
         draw.height = draw.get_height();
-        let _ = compensation;
         Ok(draw)
     }
 
@@ -387,8 +387,8 @@ impl KoiDraw {
             } else if *key == self.lang.Export_Cluster {
                 108
             } else {
-                let col = self.info.get(key).cloned().unwrap_or_default();
-                let mut value_width = self.matrix_width_cells(&col);
+                let col = self.info.get(key).map(Vec::as_slice).unwrap_or_default();
+                let mut value_width = self.matrix_width_cells(col);
                 if *key == self.lang.Export_Type {
                     value_width += self.cfg.logosize / 2;
                 }
@@ -423,7 +423,7 @@ impl KoiDraw {
                     }
                 }
                 other => {
-                    max_w = max_w.max(self.text_width(&other.display()));
+                    max_w = max_w.max(self.text_width(&other.display_text()));
                 }
             }
         }
@@ -626,14 +626,12 @@ impl KoiDraw {
     /// Selects the color for a measurement range.
     pub fn hit_color(&self, key: &str, content: &str) -> Color {
         let lang = &self.lang;
-        let interval: Vec<f64> = self.color.delay.iter().map(|c| c.label).collect();
-        let speed_interval: Vec<f64> = self.color.speed.iter().map(|c| c.label).collect();
 
         let has_delay_key = key.contains(lang.Export_Delay_key.as_str()) || key.contains("RTT") || key.contains("rtt");
         let not_stddev = !key.contains(lang.Export_StdDevRtt.as_str());
         if has_delay_key && not_stddev {
             let rtt = atof(content);
-            let j = bisect_right(&interval, rtt).saturating_sub(1);
+            let j = self.color.delay.partition_point(|c| c.label <= rtt).saturating_sub(1);
             self.color.delay[j].clone()
         } else if key.contains(lang.Export_Speed_key.as_str()) {
             let content_lower = content.to_lowercase();
@@ -652,7 +650,11 @@ impl KoiDraw {
             } else {
                 speed_v = 0.0;
             }
-            let j = bisect_right(&speed_interval, speed_v).saturating_sub(1);
+            let j = self
+                .color
+                .speed
+                .partition_point(|c| c.label <= speed_v)
+                .saturating_sub(1);
             self.color.speed[j].clone()
         } else if content.contains("国创") || content.contains("海外") {
             self.color.ipriskMedium.clone()
@@ -708,14 +710,16 @@ impl KoiDraw {
             [bg_rgb[0], bg_rgb[1], bg_rgb[2], alphas],
         );
         let title_rgb = getrgb(&self.color.background.scriptTitle.value)?;
-        let band_h = (self.cfg.linespace * 2).max(1) as u32;
-        let band = image::RgbaImage::from_pixel(
-            self.width.max(1) as u32,
+        let band_h = (self.cfg.linespace * 2).max(1);
+        img.fill_rect(0, 0, self.width.max(1), band_h, title_rgb, alphas);
+        img.fill_rect(
+            0,
+            self.height - self.cfg.linespace * 2,
+            self.width.max(1),
             band_h,
-            image::Rgba([title_rgb[0], title_rgb[1], title_rgb[2], alphas]),
+            title_rgb,
+            alphas,
         );
-        img.paste(&band, 0, 0);
-        img.paste(&band, 0, self.height - self.cfg.linespace * 2);
         Ok(img)
     }
 
@@ -874,7 +878,6 @@ impl KoiDraw {
         }
         let max_speed = speed_v_list.iter().cloned().fold(0.0f64, f64::max);
         let plain_speed = 50.0 * resize;
-        let speed_interval: Vec<f64> = self.color.speed.iter().map(|c| c.label).collect();
         let mut speedblock_x = start_x;
         for speed_v in speed_v_list {
             let mut ratio_height = if max_speed < plain_speed {
@@ -886,7 +889,11 @@ impl KoiDraw {
                 ratio_height = self.cfg.linespace;
             }
             let speedblock_y = start_y + (self.cfg.linespace - ratio_height);
-            let j = bisect_right(&speed_interval, *speed_v).saturating_sub(1);
+            let j = self
+                .color
+                .speed
+                .partition_point(|c| c.label <= *speed_v)
+                .saturating_sub(1);
             let c = &self.color.speed[j];
             img.draw_block(
                 speedblock_x,
@@ -904,8 +911,14 @@ impl KoiDraw {
     }
 
     /// Draws a result cell with its background.
-    fn draw_block(&self, img: &mut Canvas, index: i64, key_list: &[String], width_list: &[i64]) -> Result<()> {
-        let t = index;
+    fn draw_block(
+        &self,
+        img: &mut Canvas,
+        t: i64,
+        key_list: &[String],
+        width_list: &[i64],
+        style_map: &serde_json::Value,
+    ) -> Result<()> {
         let ls = self.cfg.linespace;
         if key_list.len() < 3 {
             return Ok(());
@@ -913,26 +926,17 @@ impl KoiDraw {
         let mut width = width_list[0] + width_list[1];
         let width_list = &width_list[2..];
         let key_list = &key_list[2..];
-        let style_map = style_map_of(&self.allinfo);
         for (i, key) in key_list.iter().enumerate() {
-            let content = self
-                .info
-                .get(key)
-                .and_then(|col| col.get(t as usize))
-                .cloned()
-                .unwrap_or(CellValue::Scalar(String::new()));
-            let content_str = content.display();
-            if key.contains(self.lang.Export_Delay_key.as_str()) || key.contains("RTT") || key.contains("rtt") {
-                let _ = atof(&content_str);
-            }
+            let content = self.info.get(key).and_then(|col| col.get(t as usize));
             if *key == self.lang.Export_SpeedPerSecond || *key == self.lang.Export_UpSpeedPerSecond {
-                if let Some(list) = content.as_nested() {
+                if let Some(list) = content.and_then(CellValue::as_nested) {
                     let speeds: Vec<f64> = list.iter().filter_map(|s| safe_atof(s)).collect();
                     self.draw_speed_block(img, width, ls * (t + 2), &speeds)?;
                 }
             } else {
+                let content_str = content.map(CellValue::display_text).unwrap_or_default();
                 let color_obj = self.hit_color(key, &content_str);
-                let color_obj = ColorResolver::resolve_background_color(&style_map, key, t as usize, &color_obj, None);
+                let color_obj = ColorResolver::resolve_background_color(style_map, key, t as usize, &color_obj, None);
                 img.draw_block(
                     width,
                     ls * (t + 2),
@@ -976,7 +980,6 @@ impl KoiDraw {
             .unwrap_or_else(|| default_ignore.iter().map(|s| (*s).clone()).collect());
 
         let key_list = self.get_key_list();
-        let stats = unlock_stats(&self.info);
         let height = self.get_height();
         let ls = self.cfg.linespace;
         let y = height - (ls - 2) * 3;
@@ -987,11 +990,15 @@ impl KoiDraw {
                 start += wis[i];
                 continue;
             }
-            let unlocked = stats
-                .iter()
-                .find(|(k, _)| k == key)
-                .and_then(|(_, pairs)| pairs.iter().find(|(k0, _)| k0 == "解锁"))
-                .map(|(_, n)| *n)
+            let unlocked = self
+                .info
+                .get(key)
+                .filter(|col| matches!(col.first(), Some(CellValue::Scalar(_))))
+                .map(|col| {
+                    col.iter()
+                        .filter(|cell| matches!(cell, CellValue::Scalar(v) if unlock_category(v) == "解锁"))
+                        .count()
+                })
                 .unwrap_or(0);
             let raw_percent = if self.cfg.basedata_num > 0 {
                 unlocked as f64 / self.cfg.basedata_num as f64
@@ -1024,16 +1031,11 @@ impl KoiDraw {
     /// Draws the IP stack indicator.
     fn draw_stack(&self, img: &mut Canvas, width: i64, t: i64, key: &str) -> Result<()> {
         let ls = self.cfg.linespace;
-        let content = self
-            .info
-            .get(key)
-            .and_then(|col| col.get(t as usize))
-            .map(|c| c.display())
-            .unwrap_or_default();
+        let content = self.cell_str(key, t);
         let stack4 = self.load_stack_image("4.png")?;
         let stack6 = self.load_stack_image("6.png")?;
         let stack_no = self.load_stack_image("no.png")?;
-        let (img_to_paste, paste_x_off) = match content.as_str() {
+        let (img_to_paste, paste_x_off) = match content.as_ref() {
             "4" => (stack4, 30),
             "6" => (stack6, 30),
             "46" => {
@@ -1050,7 +1052,7 @@ impl KoiDraw {
         Ok(())
     }
 
-    pub(crate) fn load_stack_image(&self, name: &str) -> Result<image::RgbaImage> {
+    pub(crate) fn load_stack_image(&self, name: &str) -> Result<Arc<image::RgbaImage>> {
         let path = self.cfg.resources_dir.join("image").join(name);
         // Reuse resized stack icons across nodes.
         let asset = crate::export::canvas::image_asset(&path).ok_or_else(|| {
@@ -1059,8 +1061,7 @@ impl KoiDraw {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "栈图标解码失败"),
             )
         })?;
-        let bitmap = crate::export::canvas::resized_asset(&asset, 25, 25);
-        Ok(bitmap.as_ref().clone())
+        Ok(crate::export::canvas::resized_asset(&asset, 25, 25))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1107,7 +1108,6 @@ impl KoiDraw {
         let ls = self.cfg.linespace;
         let mut logosize = self.cfg.logosize;
         let ctofs = self.cfg.ctofs as i64 - 7;
-        let display_text = content.to_string();
         let content_lower = content.to_lowercase();
         let col_width = self.width_list.get(i2).copied().unwrap_or(0);
 
@@ -1129,23 +1129,16 @@ impl KoiDraw {
         let x = if let Some(logo) = logo_img.as_ref() {
             let paste_y = (y_idx * ls as f64 + (ls - logosize) as f64 / 2.0) as i64;
             // logo 粘贴在文字前面，预留一些间距
-            let logo_x = self.get_mid(width, width + col_width, &display_text);
+            let logo_x = self.get_mid(width, width + col_width, content);
             img.alpha_composite(logo.as_ref(), logo_x - logosize / 2, paste_y);
             // 文字绘制位置向右偏移
-            self.get_mid(width + logosize + 10, width + col_width, &display_text)
+            self.get_mid(width + logosize + 10, width + col_width, content)
         } else {
-            self.get_mid(width, width + col_width, &display_text)
+            self.get_mid(width, width + col_width, content)
         };
         let _ = (key, t);
 
-        self.draw_content(
-            img,
-            x,
-            (ls as f64 * y_idx) as i64 + ctofs,
-            &display_text,
-            None,
-            frame_index,
-        )
+        self.draw_content(img, x, (ls as f64 * y_idx) as i64 + ctofs, content, None, frame_index)
     }
 
     // ---------------- 主渲染 ----------------
@@ -1173,30 +1166,23 @@ impl KoiDraw {
         self.draw_info(&mut img, None)?;
         self.draw_label(&mut img)?;
 
+        let styles = (!self.cfg.contain_geo()).then(|| style_map_of(&self.allinfo));
         for t in 0..self.cfg.basedata_num as i64 {
-            if !self.cfg.contain_geo() {
-                self.draw_block(&mut img, t, &key_list, width_list)?;
+            if let Some(styles) = &styles {
+                self.draw_block(&mut img, t, &key_list, width_list, styles)?;
             }
             // 序号
             let idx_str = (t + 1).to_string();
             let x = self.get_mid(0, width_list[0], &idx_str);
             self.draw_content_plain(&mut img, x, ls * (t + 2) + ctofs, &idx_str)?;
             // 主键内容
-            if self.cfg.contain_geo() {
-                let geo_x = width_list[0] + 40;
-                let text = self.basedata[t as usize].display();
-                self.draw_content(&mut img, geo_x, ls * (t + 2) + ctofs, &text, None, -1)?;
+            let text = self.basedata[t as usize].display_text();
+            let (x, frame) = if self.cfg.contain_geo() {
+                (width_list[0] + 40, -1)
             } else {
-                let text = self.basedata[t as usize].display();
-                self.draw_content(
-                    &mut img,
-                    width_list[0] + 10,
-                    ls * (t + 2) + ctofs,
-                    &text,
-                    None,
-                    frame_index,
-                )?;
-            }
+                (width_list[0] + 10, frame_index)
+            };
+            self.draw_content(&mut img, x, ls * (t + 2) + ctofs, &text, None, frame)?;
 
             // 其他文本内容（长度检查先行，避免索引越界 panic）
             if key_list.len() < 3 || width_list.len() < 2 {
@@ -1232,16 +1218,14 @@ impl KoiDraw {
 
     /// Calculates the vertical offset and divider for merged topology rows.
     pub fn merge_info_public(&self, value_list: &[CellValue], idx: usize) -> (f64, bool, bool) {
-        self.merge_info(value_list, idx)
+        let run = MergeRuns::display(value_list).at(idx);
+        let visible = value_list.get(idx).is_some_and(|cell| !cell.display_text().is_empty());
+        self.merge_info(run, visible)
     }
 
-    fn merge_info(&self, value_list: &[CellValue], idx: usize) -> (f64, bool, bool) {
-        let display: Vec<String> = value_list.iter().map(|c| c.display()).collect();
-        let (left, right) = count_continuous(&display, idx);
+    fn merge_info(&self, (left, right): (usize, usize), visible: bool) -> (f64, bool, bool) {
         if left == 0 && right == 0 {
-            // ok_v = value_list[idx]（truthy 即绘制文本）
-            let ok = value_list.get(idx).map(|c| c.display()).unwrap_or_default();
-            (0.0, !ok.is_empty(), true)
+            (0.0, visible, true)
         } else if left == right {
             (0.0, true, false)
         } else if left + 1 == right {
@@ -1282,6 +1266,19 @@ impl KoiDraw {
         img.line(0, ls * 2, self.width, ls * 2, 3, xline);
         img.line(0, self.height - ls, self.width, self.height - ls, 3, xline);
 
+        let primary = self.cfg.contain_geo().then(|| MergeRuns::display(&self.basedata));
+        let runs: Vec<_> = self
+            .info
+            .iter()
+            .enumerate()
+            .map(|(i, (key, col))| {
+                (i >= 2
+                    && !no_merge_cols.contains(key)
+                    && key != &self.lang.Export_SpeedPerSecond
+                    && !(key == &self.lang.Export_Stack && self.emoji_enable))
+                    .then(|| MergeRuns::display(col))
+            })
+            .collect();
         for t in 0..self.cfg.basedata_num as i64 {
             // 序号
             let idx_str = (t + 1).to_string();
@@ -1289,18 +1286,17 @@ impl KoiDraw {
             self.draw_content_plain(&mut img, x, ls * (t + 2) + ctofs, &idx_str)?;
             img.line(0, ls * (t + 3), 140, ls * (t + 3), 3, xline);
             // 主键内容
-            if self.cfg.contain_geo() {
-                let (ofs_y, ok, is_draw_line) = self.merge_info(&self.basedata, t as usize);
-                let geo_x = self.get_mid(width_list[0] + 100, width_list[1], &self.basedata[t as usize].display()) + 20;
+            let text = self.basedata[t as usize].display_text();
+            if let Some(primary) = &primary {
+                let (ofs_y, ok, is_draw_line) = self.merge_info(primary.at(t as usize), !text.is_empty());
                 if ok {
-                    let text = self.basedata[t as usize].display();
+                    let geo_x = self.get_mid(width_list[0] + 100, width_list[1], &text) + 20;
                     self.draw_content(&mut img, geo_x, ls * (t + 2) + ctofs + ofs_y as i64, &text, None, -1)?;
                 }
                 if is_draw_line {
                     img.line(140, ls * (t + 3), width_list[0] + 140, ls * (t + 3), 3, xline);
                 }
             } else {
-                let text = self.basedata[t as usize].display();
                 self.draw_content(&mut img, width_list[0] + 10, ls * (t + 2) + ctofs, &text, None, -1)?;
             }
 
@@ -1315,7 +1311,7 @@ impl KoiDraw {
                     continue;
                 } else if t2 == &self.lang.Export_Stack && self.emoji_enable {
                     let content = self.cell_str(t2, t);
-                    match content.as_str() {
+                    match content.as_ref() {
                         "4" => {
                             let px = width + (40 - 25) / 2 + 35;
                             let py = (t + 2) * ls + (ls - 25) / 2;
@@ -1340,28 +1336,16 @@ impl KoiDraw {
                     img.line(width, ls * (t + 3), width + width_list[i2], ls * (t + 3), 3, xline);
                 } else {
                     let mut ct = self.cell_str(t2, t);
-                    if no_merge_cols.contains(t2) {
-                        let x = if t2 != &self.lang.Export_NodeName {
-                            self.get_mid(width, width + width_list[i2], &ct)
-                        } else {
-                            width + 20
-                        };
-                        self.draw_content(&mut img, x, ls * (t + 2) + ctofs, &ct, None, -1)?;
-                        img.line(width, ls * (t + 3), width + width_list[i2], ls * (t + 3), 3, xline);
-                        width += width_list[i2];
-                        continue;
-                    }
-                    let (ofs_y, ok, is_draw_line) =
-                        self.merge_info(self.info.get(t2).map(Vec::as_slice).unwrap_or(&[]), t as usize);
-                    if t2 == &self.lang.Export_Cluster {
-                        let col: Vec<String> = self
-                            .info
-                            .get(t2)
-                            .map(|c| c.iter().map(|v| v.display()).collect())
-                            .unwrap_or_default();
-                        let (left, right) = count_continuous(&col, t as usize);
-                        ct = (left + right + 1).to_string();
-                    }
+                    let (ofs_y, ok, is_draw_line) = if let Some(runs) = &runs[i] {
+                        let (left, right) = runs.at(t as usize);
+                        let placement = self.merge_info((left, right), !ct.is_empty());
+                        if placement.1 && t2 == &self.lang.Export_Cluster {
+                            ct = Cow::Owned((left + right + 1).to_string());
+                        }
+                        placement
+                    } else {
+                        (0.0, true, true)
+                    };
                     if ok {
                         let x = if t2 != &self.lang.Export_NodeName {
                             self.get_mid(width, width + width_list[i2], &ct)
@@ -1397,11 +1381,11 @@ impl KoiDraw {
         Ok(())
     }
 
-    fn cell_str(&self, key: &str, t: i64) -> String {
+    fn cell_str(&self, key: &str, t: i64) -> Cow<'_, str> {
         self.info
             .get(key)
             .and_then(|col| col.get(t as usize))
-            .map(|c| c.display())
+            .map(CellValue::display_text)
             .unwrap_or_default()
     }
 
@@ -1443,25 +1427,13 @@ impl KoiDraw {
         text_image = tc.into_image();
         let rotated = rotate_bilinear(&text_image, watermark.angle as f32, image::Rgba([0, 0, 0, 0]));
 
-        let mut marks = Canvas::new(self.width.max(1) as u32, self.height.max(1) as u32, [255, 255, 255, 0]);
         let x = self.width / 2 - rotated.width() as i64 / 2;
-        let mut row_spacing = watermark.row_spacing;
-        if row_spacing < 0 {
-            row_spacing = 0;
-        }
+        let step = i64::from(rotated.height()) + watermark.row_spacing.max(0);
         let mut y = watermark.start_y;
-        loop {
-            marks.paste(&rotated, x, y);
-            y += rotated.height() as i64 + row_spacing;
-            if y >= self.height {
-                break;
-            }
+        while y < self.height {
+            img.alpha_composite(&rotated, x, y);
+            y += step;
         }
-        // Composite the watermark over the finished report.
-        let img2 = std::mem::replace(img, Canvas::new(1, 1, [0, 0, 0, 0]));
-        let mut base = img2.into_image();
-        image::imageops::overlay(&mut base, &marks.into_image(), 0, 0);
-        *img = Canvas::from_image(base);
         Ok(())
     }
 }
@@ -1531,10 +1503,6 @@ pub(super) fn pro_speed_samples(s: &str) -> impl Iterator<Item = f64> + '_ {
         .filter_map(|v| safe_atof(v.trim().trim_matches(['\'', '"'])))
 }
 
-fn count_continuous(display: &[String], idx: usize) -> (usize, usize) {
-    crate::export::helper::count_continuous_elements(display, idx)
-}
-
 /// Finds the insertion point after equal values.
 pub fn bisect_right(sorted: &[f64], x: f64) -> usize {
     sorted.partition_point(|v| *v <= x)
@@ -1572,7 +1540,7 @@ pub(crate) fn style_map_of(allinfo: &InfoTable) -> serde_json::Value {
         .get(STYLE_KEY)
         .and_then(|col| col.first())
         .map(|cell| {
-            let text = cell.display();
+            let text = cell.display_text();
             serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
         })
         .unwrap_or(serde_json::Value::Null)

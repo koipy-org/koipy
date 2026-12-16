@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use ab_glyph::ScaleFont;
 use image::{Rgba, RgbaImage};
@@ -38,7 +38,7 @@ pub(crate) fn image_asset(path: &Path) -> Option<Arc<ImageAsset>> {
         })
         .ok()?;
     let asset = Arc::new(ImageAsset {
-        original: decoded.to_rgba8(),
+        original: decoded.into_rgba8(),
         variants: Mutex::new(HashMap::new()),
     });
     let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -96,6 +96,42 @@ impl Default for TextOpts<'_> {
 #[derive(Debug)]
 pub struct Canvas {
     img: RgbaImage,
+    glyphs: GlyphCache,
+}
+
+/// Reuses exact subpixel coverage for recurring glyphs within one report.
+#[derive(Debug, Default)]
+struct GlyphCache {
+    face: Weak<ab_glyph::FontVec>,
+    size: i64,
+    masks: HashMap<(ab_glyph::GlyphId, u32, u32), GlyphMask>,
+    bytes: usize,
+}
+
+#[derive(Debug)]
+struct GlyphMask {
+    dx: i64,
+    dy: i64,
+    pixels: Vec<(u16, u16, f32)>,
+}
+
+impl GlyphCache {
+    const MAX_BYTES: usize = 1024 * 1024;
+    const MAX_ENTRIES: usize = 256;
+
+    fn select_font(&mut self, font: &KoiFont) {
+        if self.size != font.size() || self.face.as_ptr() != Arc::as_ptr(font.face()) {
+            self.masks.clear();
+            self.bytes = 0;
+            self.size = font.size();
+            self.face = Arc::downgrade(font.face());
+        }
+    }
+}
+
+fn gradient_row(start: [u8; 3], end: [u8; 3], y: u32, h: u32) -> [u8; 3] {
+    let t = y as f32 / h as f32;
+    std::array::from_fn(|i| (start[i] as f32 + (end[i] as f32 - start[i] as f32) * t) as i64 as u8)
 }
 
 fn blend_channel(dst: u8, src: u8, cov: f32) -> u8 {
@@ -154,13 +190,22 @@ pub fn frame_color(frame_idx: i64, chr_idx: usize) -> [u8; 3] {
 
 impl Canvas {
     pub fn new(width: u32, height: u32, rgba: [u8; 4]) -> Self {
-        Self {
-            img: RgbaImage::from_pixel(width.max(1), height.max(1), Rgba(rgba)),
+        let mut img = RgbaImage::new(width.max(1), height.max(1));
+        if rgba == [rgba[0]; 4] {
+            if rgba[0] != 0 {
+                img.as_mut().fill(rgba[0]);
+            }
+        } else {
+            img.as_mut().as_chunks_mut::<4>().0.fill(rgba);
         }
+        Self::from_image(img)
     }
 
     pub fn from_image(img: RgbaImage) -> Self {
-        Self { img }
+        Self {
+            img,
+            glyphs: GlyphCache::default(),
+        }
     }
 
     pub fn width(&self) -> u32 {
@@ -380,15 +425,7 @@ impl Canvas {
         let px = [rgb[0], rgb[1], rgb[2], alpha];
         for dy in y0..y1 {
             let d = row_mut(&mut self.img, dy as u32, x0 as usize, x1 as usize);
-            // 先放一个像素，再按倍增复制铺满整行：O(log n) 次大块 memcpy，
-            // 既不逐像素写，也无需为每行分配模板缓冲。
-            d[..4].copy_from_slice(&px);
-            let mut filled = 4;
-            while filled < d.len() {
-                let n = filled.min(d.len() - filled);
-                d.copy_within(0..n, filled);
-                filled += n;
-            }
+            d.as_chunks_mut::<4>().0.fill(px);
         }
     }
 
@@ -455,7 +492,14 @@ impl Canvas {
         alpha: u8,
         enable_grad: bool,
     ) {
-        if enable_grad {
+        if enable_grad && alpha == 255 {
+            let from = y.saturating_neg().clamp(0, h.max(0));
+            let to = h.min(i64::from(self.height()).saturating_sub(y));
+            for row in from..to {
+                let rgb = gradient_row(start, end, row as u32, h as u32);
+                self.fill_rect(x, y + row, w, 1, rgb, 255);
+            }
+        } else if enable_grad {
             let block = Self::gradient_block(w, h, start, end, alpha);
             self.alpha_composite(&block, x, y);
         } else {
@@ -472,11 +516,7 @@ impl Canvas {
             return img;
         }
         for y in 0..h {
-            let t = y as f32 / h as f32;
-            let r = (start[0] as f32 + (end[0] as f32 - start[0] as f32) * t) as i64 as u8;
-            let g = (start[1] as f32 + (end[1] as f32 - start[1] as f32) * t) as i64 as u8;
-            let b = (start[2] as f32 + (end[2] as f32 - start[2] as f32) * t) as i64 as u8;
-            // 渐变只随 y 变化：算一次颜色，整行批量写。
+            let [r, g, b] = gradient_row(start, end, y, h);
             let px = [r, g, b, alpha];
             let row = row_mut(&mut img, y, 0, w as usize);
             for p in row.as_chunks_mut::<4>().0 {
@@ -492,7 +532,10 @@ impl Canvas {
         let ascent = scaled.ascent();
         let font_size = font.size();
         let animated = opts.frame_index >= 0;
-        let node_spacing = 0i64;
+        if !animated && text.is_ascii() && !text.contains('\n') {
+            self.draw_str(x, y, text.strip_suffix('\r').unwrap_or(text), fill, font, ascent);
+            return;
+        }
 
         let mut pen_y = y;
         for line in to_nodes(text) {
@@ -504,11 +547,11 @@ impl Canvas {
                         for (idx, ch) in node.content.chars().enumerate() {
                             let rgb = frame_color(opts.frame_index, idx);
                             self.draw_char(pen_x, pen_y, ch, rgb, font, ascent);
-                            pen_x += font.text_width(&ch.to_string());
+                            pen_x += scaled.h_advance(scaled.glyph_id(ch)) as i64;
                         }
                     } else {
                         self.draw_str(pen_x, pen_y, &node.content, fill, font, ascent);
-                        pen_x += node_spacing + text_width;
+                        pen_x += text_width;
                     }
                     continue;
                 }
@@ -521,13 +564,13 @@ impl Canvas {
 
                 let Some(path) = stream_path else {
                     self.draw_str(pen_x, pen_y, &node.content, fill, font, ascent);
-                    pen_x += node_spacing + text_width;
+                    pen_x += text_width;
                     continue;
                 };
 
                 let Some(asset) = image_asset(&path) else {
                     self.draw_str(pen_x, pen_y, &node.content, fill, font, ascent);
-                    pen_x += node_spacing + text_width;
+                    pen_x += text_width;
                     continue;
                 };
 
@@ -550,7 +593,7 @@ impl Canvas {
                 } else {
                     self.paste_masked(bitmap.as_ref(), pen_x + ox, pen_y + oy);
                 }
-                pen_x += node_spacing + width;
+                pen_x += width;
             }
             pen_y += opts.spacing + font_size;
         }
@@ -558,34 +601,68 @@ impl Canvas {
 
     /// Draws the entire string without splitting out emoji.
     pub fn draw_str(&mut self, x: i64, y: i64, text: &str, fill: [u8; 3], font: &KoiFont, ascent: f32) {
+        self.glyphs.select_font(font);
         let scaled = font.scaled();
         let mut pen_x = x as f32;
         let baseline = y as f32 + ascent;
+        let (w, h) = (i64::from(self.width()), i64::from(self.height()));
+        let mut blend = |x: i64, y: i64, c: f32| {
+            if x < 0 || y < 0 || x >= w || y >= h {
+                return;
+            }
+            let d = self.img.get_pixel_mut(x as u32, y as u32);
+            if c == 1.0 {
+                d.0[..3].copy_from_slice(&fill);
+            } else {
+                for (dc, fc) in d.0.iter_mut().zip(fill) {
+                    *dc = blend_channel(*dc, fc, c);
+                }
+            }
+        };
         for ch in text.chars() {
-            let gid = scaled.glyph_id(ch);
             let mut glyph = scaled.scaled_glyph(ch);
+            let gid = glyph.id;
             glyph.position = ab_glyph::point(pen_x, baseline);
-            if let Some(outlined) = scaled.outline_glyph(glyph) {
-                // ab_glyph 的 draw 闭包坐标是字形局部像素坐标，需换算到画布绝对坐标。
+            let key = (gid, pen_x.fract().to_bits(), baseline.fract().to_bits());
+            // Avoid translating masks beyond the exact integer range of f32.
+            const LIMIT: f32 = (1 << 23) as f32;
+            let position_ok = pen_x.abs() < LIMIT && baseline.abs() < LIMIT;
+            if position_ok && let Some(mask) = self.glyphs.masks.get(&key) {
+                let ox = pen_x as i64 + mask.dx;
+                let oy = baseline as i64 + mask.dy;
+                for &(gx, gy, c) in &mask.pixels {
+                    blend(ox + i64::from(gx), oy + i64::from(gy), c);
+                }
+            } else if let Some(outlined) = scaled.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
                 let ox = bounds.min.x as i64;
                 let oy = bounds.min.y as i64;
-                let (w, h) = (self.img.width() as i64, self.img.height() as i64);
-                outlined.draw(|gx: u32, gy: u32, c: f32| {
-                    if c <= 0.0 {
-                        return;
+                let cache = position_ok
+                    && self.glyphs.bytes < GlyphCache::MAX_BYTES
+                    && self.glyphs.masks.len() < GlyphCache::MAX_ENTRIES
+                    && bounds.width() <= 96.0
+                    && bounds.height() <= 96.0;
+                let mut pixels = Vec::new();
+                outlined.draw(|gx, gy, c| {
+                    if c > 0.0 {
+                        if cache {
+                            pixels.push((gx as u16, gy as u16, c));
+                        }
+                        blend(ox + i64::from(gx), oy + i64::from(gy), c);
                     }
-                    let (x, y) = (ox + gx as i64, oy + gy as i64);
-                    if x < 0 || y < 0 || x >= w || y >= h {
-                        return;
-                    }
-                    let d = self.img.get_pixel_mut(x as u32, y as u32);
-                    let cov = c;
-                    for (dc, fc) in d.0.iter_mut().take(3).zip(fill.iter()) {
-                        *dc = blend_channel(*dc, *fc, cov);
-                    }
-                    // Preserve the destination alpha while blending glyphs.
                 });
+                let bytes = pixels.capacity() * size_of::<(u16, u16, f32)>();
+                if cache && self.glyphs.bytes + bytes <= GlyphCache::MAX_BYTES {
+                    self.glyphs.bytes += bytes;
+                    self.glyphs.masks.insert(
+                        key,
+                        GlyphMask {
+                            dx: ox - pen_x as i64,
+                            dy: oy - baseline as i64,
+                            pixels,
+                        },
+                    );
+                }
             }
             pen_x += scaled.h_advance(gid);
         }
@@ -597,8 +674,8 @@ impl Canvas {
         let mut pen_x = x as f32;
         let baseline = y as f32 + ascent;
         for ch in text.chars() {
-            let gid = scaled.glyph_id(ch);
             let mut glyph = scaled.scaled_glyph(ch);
+            let gid = glyph.id;
             glyph.position = ab_glyph::point(pen_x, baseline);
             if let Some(outlined) = scaled.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
@@ -636,7 +713,7 @@ impl Canvas {
     }
 
     fn draw_char(&mut self, x: i64, y: i64, ch: char, fill: [u8; 3], font: &KoiFont, ascent: f32) {
-        self.draw_str(x, y, &ch.to_string(), fill, font, ascent);
+        self.draw_str(x, y, ch.encode_utf8(&mut [0; 4]), fill, font, ascent);
     }
 
     /// Converts the canvas to RGB pixels.
@@ -668,20 +745,17 @@ impl Canvas {
 
     /// Reduces the image palette to 256 colors.
     pub fn quantize_256(&mut self) {
-        let mut rgba = std::mem::take(&mut self.img);
-        let (w, h) = rgba.dimensions();
-        let nq = color_quant::NeuQuant::new(10, 256, rgba.as_mut());
-        let cmap = nq.color_map_rgba();
-        let mut out = RgbaImage::new(w, h);
-        for (x, y, p) in rgba.enumerate_pixels() {
-            let idx = nq.index_of(&p.0);
-            out.put_pixel(
-                x,
-                y,
-                Rgba([cmap[idx * 4], cmap[idx * 4 + 1], cmap[idx * 4 + 2], cmap[idx * 4 + 3]]),
-            );
+        let palette = color_quant::NeuQuant::new(10, 256, self.img.as_raw());
+        let mut last = None;
+        let mut mapped = [0; 4];
+        for pixel in self.img.pixels_mut() {
+            if last != Some(pixel.0) {
+                last = Some(pixel.0);
+                mapped = pixel.0;
+                palette.map_pixel(&mut mapped);
+            }
+            pixel.0 = mapped;
         }
-        self.img = out;
     }
 
     /// Apply an antialiased mask without changing the original RGB channels.
@@ -735,6 +809,56 @@ mod tests {
 
     fn font() -> KoiFont {
         KoiFont::from_bytes(FONT.to_vec(), 38).unwrap()
+    }
+
+    #[test]
+    fn glyph_cache_preserves_subpixel_coverage_and_clipping() {
+        let face = font();
+        let mut cached = Canvas::new(326, 164, [31, 48, 92, 128]);
+        let mut direct = Canvas::new(326, 164, [31, 48, 92, 128]);
+        for font in [face.clone(), face.with_size(25), font().with_size(25)] {
+            direct.glyphs.select_font(&font);
+            direct.glyphs.bytes = GlyphCache::MAX_BYTES;
+            for (x, y, ascent, color) in [
+                (10, 0, 33.5, [255, 25, 100]),
+                (60, 55, 33.5, [63, 90, 255]),
+                (-30, 114, 33.25, [20, 60, 50]),
+                (180, 139, 33.25, [254; 3]),
+            ] {
+                let text = "HK-0123 测试!";
+                direct.draw_str(x, y, text, color, &font, ascent);
+                cached.draw_str(x, y, text, color, &font, ascent);
+            }
+            assert!(direct.glyphs.masks.is_empty());
+            assert!(!cached.glyphs.masks.is_empty());
+            assert_eq!(cached.img, direct.img);
+        }
+    }
+
+    #[test]
+    fn quantization_matches_full_palette_lookup() {
+        let mut canvas = Canvas::new(64, 64, [255; 4]);
+        canvas.draw_block(0, 0, 50, 60, [20, 30, 10], [200, 10, 20], 255, true);
+        canvas.fill_rect(13, 5, 25, 25, [0; 3], 0);
+        let mut expected = canvas.img.clone();
+        let palette = color_quant::NeuQuant::new(10, 256, expected.as_raw());
+        for pixel in expected.pixels_mut() {
+            pixel.0 = palette.lookup(palette.index_of(&pixel.0)).unwrap();
+        }
+        canvas.quantize_256();
+        assert_eq!(canvas.img, expected);
+    }
+
+    #[test]
+    fn clipped_gradient_matches_overlay() {
+        for alpha in [0, 128, 255] {
+            let mut expected = Canvas::new(20, 16, [110; 4]);
+            let mut actual = Canvas::new(20, 16, [110; 4]);
+            let block = Canvas::gradient_block(17, 25, [240, 30, 20], [100, 80, 150], alpha);
+            expected.alpha_composite(&block, -1, -4);
+            actual.draw_block(-1, -4, 17, 25, [240, 30, 20], [100, 80, 150], alpha, true);
+            assert_eq!(actual.img, expected.img);
+        }
     }
 
     #[test]

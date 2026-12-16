@@ -1,9 +1,11 @@
 //! Parses structured subscriptions and individual proxy links.
 
+use std::borrow::Cow;
+
 use serde_yaml::{Mapping, Value};
 
 use super::util::{
-    Proxy, b64decode_component, b64decode_text, default_name, get, get_str, int_or_none, name, normalize_proxy,
+    Proxy, b64decode_component, b64decode_text, default_name, get, get_str, int_or_none, name, normalize_in_place,
     parse_query, set, split_fragment, split_host_port, split_userinfo_hostport, to_bool, unquote, urlsplit,
     value_to_bool,
 };
@@ -82,17 +84,17 @@ fn as_py_str(value: &Value) -> String {
 }
 
 fn query_str<'a>(query: &'a Mapping, key: &str) -> Option<&'a str> {
-    query.get(Value::String(key.to_string())).and_then(Value::as_str)
+    query.get(key).and_then(Value::as_str)
 }
 
 /// `query.get(a) or query.get(b) or ...` 后取字符串。
-fn query_first<'a>(query: &'a Mapping, keys: &[&str]) -> Option<&'a str> {
+fn query_first<'a>(query: &'a Mapping, keys: &[&str]) -> Option<Cow<'a, str>> {
     keys.iter()
-        .filter_map(|key| query.get(Value::String((*key).to_string())))
+        .filter_map(|key| query.get(*key))
         .find(|value| truthy(value))
         .map(|value| match value {
-            Value::String(s) => s.as_str(),
-            other => Box::leak(as_py_str(other).into_boxed_str()),
+            Value::String(s) => Cow::Borrowed(s.as_str()),
+            other => Cow::Owned(as_py_str(other)),
         })
 }
 
@@ -114,8 +116,8 @@ fn ensure_map<'a>(proxy: &'a mut Proxy, key: &str) -> &'a mut Mapping {
 /// Applies transport settings to a proxy.
 fn set_transport(proxy: &mut Proxy, query: &Mapping, network: Option<&str>) {
     let raw = network
-        .map(str::to_string)
-        .or_else(|| query_first(query, &["type", "network", "net"]).map(str::to_string));
+        .map(Cow::Borrowed)
+        .or_else(|| query_first(query, &["type", "network", "net"]));
     let Some(net) = raw else { return };
     if net.is_empty() || net == "tcp" || net == "none" {
         return;
@@ -125,32 +127,26 @@ fn set_transport(proxy: &mut Proxy, query: &Mapping, network: Option<&str>) {
         set(proxy, "network", "ws");
         ensure_map(proxy, "ws-opts").insert(Value::String("v2ray-http-upgrade".to_string()), Value::Bool(true));
     } else {
-        set(proxy, "network", net.as_str());
+        set(proxy, "network", net.as_ref());
     }
 
-    let path = unquote(query_first(query, &["path", "wspath", "ws-path"]).unwrap_or(""));
-    let host = unquote(query_first(query, &["host", "wsHost", "ws-host"]).unwrap_or(""));
-    let service_name = unquote(query_first(query, &["serviceName", "service-name"]).unwrap_or(""));
-
-    let network_now = get_str(proxy, "network").unwrap_or_default().to_string();
-    match network_now.as_str() {
-        "ws" => {
+    let decoded = |keys: &[&str]| unquote(query_first(query, keys).as_deref().unwrap_or(""));
+    let path = || decoded(&["path", "wspath", "ws-path"]);
+    let host = || decoded(&["host", "wsHost", "ws-host"]);
+    match net.as_ref() {
+        "ws" | "httpupgrade" => {
             let opts = ensure_map(proxy, "ws-opts");
+            let (path, host) = (path(), host());
             if !path.is_empty() {
                 opts.insert(Value::String("path".to_string()), Value::String(path));
             }
             if !host.is_empty() {
-                let headers_key = Value::String("headers".to_string());
-                if !matches!(opts.get(&headers_key), Some(Value::Mapping(_))) {
-                    opts.insert(headers_key.clone(), Value::Mapping(Mapping::new()));
-                }
-                if let Some(Value::Mapping(headers)) = opts.get_mut(&headers_key) {
-                    headers.insert(Value::String("Host".to_string()), Value::String(host));
-                }
+                set(ensure_map(opts, "headers"), "Host", host);
             }
         }
         "grpc" => {
             let opts = ensure_map(proxy, "grpc-opts");
+            let service_name = decoded(&["serviceName", "service-name"]);
             if !service_name.is_empty() {
                 opts.insert(
                     Value::String("grpc-service-name".to_string()),
@@ -166,6 +162,7 @@ fn set_transport(proxy: &mut Proxy, query: &Mapping, network: Option<&str>) {
         }
         "h2" | "http" => {
             let opts = ensure_map(proxy, "h2-opts");
+            let (path, host) = (path(), host());
             if !path.is_empty() {
                 opts.insert(Value::String("path".to_string()), Value::String(path));
             }
@@ -182,33 +179,25 @@ fn set_transport(proxy: &mut Proxy, query: &Mapping, network: Option<&str>) {
 
 /// Applies TLS settings to a proxy.
 fn apply_tls(proxy: &mut Proxy, query: &Mapping, security: Option<&str>) {
-    let sec_raw = security
-        .map(str::to_string)
-        .or_else(|| query_first(query, &["security", "tls"]).map(str::to_string));
-    let sec = sec_raw.unwrap_or_default().to_lowercase();
-
-    if sec == "tls" || sec == "reality" {
-        set(proxy, "tls", true);
-    }
-    if let Some(tls) = query.get(Value::String("tls".to_string()))
-        && value_to_bool(tls)
+    let sec = security
+        .map(Cow::Borrowed)
+        .or_else(|| query_first(query, &["security", "tls"]));
+    if sec.is_some_and(|s| s.eq_ignore_ascii_case("tls") || s.eq_ignore_ascii_case("reality"))
+        || query.get("tls").is_some_and(value_to_bool)
     {
-        set(proxy, "tls", true);
-    }
-    if sec == "reality" {
         set(proxy, "tls", true);
     }
 
     if let Some(sni) = query_first(query, &["sni", "peer", "servername"]) {
-        let decoded = unquote(sni);
+        let decoded = unquote(&sni);
         set(proxy, "servername", decoded.clone());
         set(proxy, "sni", decoded);
     }
     if let Some(fp) = query_first(query, &["fp"]) {
-        set(proxy, "client-fingerprint", fp.to_string());
+        set(proxy, "client-fingerprint", fp.into_owned());
     }
     if let Some(alpn) = query_first(query, &["alpn"]) {
-        let parts: Vec<Value> = unquote(alpn)
+        let parts: Vec<Value> = unquote(&alpn)
             .split(',')
             .filter(|part| !part.is_empty())
             .map(|part| Value::String(part.to_string()))
@@ -216,9 +205,9 @@ fn apply_tls(proxy: &mut Proxy, query: &Mapping, security: Option<&str>) {
         set(proxy, "alpn", Value::Sequence(parts));
     }
     if let Some(insecure) = first_truthy(&[
-        query.get(Value::String("allowInsecure".to_string())),
-        query.get(Value::String("insecure".to_string())),
-        query.get(Value::String("skip-cert-verify".to_string())),
+        query.get("allowInsecure"),
+        query.get("insecure"),
+        query.get("skip-cert-verify"),
     ]) && value_to_bool(insecure)
     {
         set(proxy, "skip-cert-verify", true);
@@ -323,8 +312,8 @@ fn apply_ss_plugin(proxy: &mut Proxy, plugin_raw: Option<&str>) {
         "obfs-local" | "simple-obfs" | "obfs" => {
             set(proxy, "plugin", "obfs");
             let mut opts = Mapping::new();
-            let mode = query_first(&params, &["obfs", "mode"]).map(str::to_string);
-            let host = query_first(&params, &["obfs-host", "host"]).map(str::to_string);
+            let mode = query_first(&params, &["obfs", "mode"]).map(Cow::into_owned);
+            let host = query_first(&params, &["obfs-host", "host"]).map(Cow::into_owned);
             opts.insert(
                 Value::String("mode".to_string()),
                 mode.map_or(Value::Null, Value::String),
@@ -338,10 +327,10 @@ fn apply_ss_plugin(proxy: &mut Proxy, plugin_raw: Option<&str>) {
         "v2ray-plugin" => {
             set(proxy, "plugin", "v2ray-plugin");
             let mut opts = Mapping::new();
-            let mode = query_first(&params, &["mode"]).map(str::to_string);
-            let host = query_first(&params, &["host", "obfs-host"]).map(str::to_string);
-            let path = query_first(&params, &["path"]).map(str::to_string);
-            let tls = params.get(Value::String("tls".to_string())).is_some_and(value_to_bool);
+            let mode = query_first(&params, &["mode"]).map(Cow::into_owned);
+            let host = query_first(&params, &["host", "obfs-host"]).map(Cow::into_owned);
+            let path = query_first(&params, &["path"]).map(Cow::into_owned);
+            let tls = params.get("tls").is_some_and(value_to_bool);
             opts.insert(
                 Value::String("mode".to_string()),
                 Value::String(mode.unwrap_or_else(|| "websocket".to_string())),
@@ -439,7 +428,7 @@ fn parse_vmess_uri(line: &str) -> Result<Proxy> {
     let display = pick_str(&["ps", "name"]).unwrap_or_else(|| default_name("vmess", &server, port.map(|p| p as u16)));
     set(&mut proxy, "name", display);
     set(&mut proxy, "type", "vmess");
-    set(&mut proxy, "server", server.clone());
+    set(&mut proxy, "server", server);
     set(&mut proxy, "port", port.map_or(Value::Null, Value::from));
     set(
         &mut proxy,
@@ -470,10 +459,7 @@ fn parse_vmess_uri(line: &str) -> Result<Proxy> {
         if let Some(value) = obj.get(json_key) {
             query.insert(
                 Value::String(key.to_string()),
-                serde_json::to_value(value)
-                    .ok()
-                    .and_then(|v| serde_yaml::to_value(v).ok())
-                    .unwrap_or(Value::Null),
+                serde_yaml::to_value(value).unwrap_or(Value::Null),
             );
         }
     }
@@ -510,7 +496,7 @@ fn json_int(value: &serde_json::Value) -> Option<i64> {
 fn parse_vless_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
-    let (server, port) = (parsed.hostname.clone(), parsed.port);
+    let (server, port) = (parsed.hostname, parsed.port);
 
     let mut proxy = Proxy::new();
     set(
@@ -539,7 +525,7 @@ fn parse_vless_uri(line: &str) -> Result<Proxy> {
 fn parse_trojan_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
-    let (server, port) = (parsed.hostname.clone(), parsed.port);
+    let (server, port) = (parsed.hostname, parsed.port);
 
     let mut proxy = Proxy::new();
     set(
@@ -565,7 +551,7 @@ fn parse_trojan_uri(line: &str) -> Result<Proxy> {
 fn parse_hysteria2_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
-    let (server, port) = (parsed.hostname.clone(), parsed.port);
+    let (server, port) = (parsed.hostname, parsed.port);
 
     let mut proxy = Proxy::new();
     set(
@@ -592,17 +578,12 @@ fn parse_hysteria2_uri(line: &str) -> Result<Proxy> {
         set(&mut proxy, "obfs", obfs.to_string());
     }
     if let Some(obfs_password) = query_first(&query, &["obfs-password", "obfsParam"]) {
-        set(&mut proxy, "obfs-password", obfs_password.to_string());
+        set(&mut proxy, "obfs-password", obfs_password.into_owned());
     }
     if let Some(ports) = query_first(&query, &["mport", "ports"]) {
-        set(&mut proxy, "ports", ports.to_string());
+        set(&mut proxy, "ports", ports.into_owned());
     }
-    if first_truthy(&[
-        query.get(Value::String("insecure".to_string())),
-        query.get(Value::String("allowInsecure".to_string())),
-    ])
-    .is_some_and(value_to_bool)
-    {
+    if first_truthy(&[query.get("insecure"), query.get("allowInsecure")]).is_some_and(value_to_bool) {
         set(&mut proxy, "skip-cert-verify", true);
     }
     Ok(proxy)
@@ -622,7 +603,7 @@ fn split_list(raw: &str) -> Value {
 fn parse_hysteria_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
-    let (server, port) = (parsed.hostname.clone(), parsed.port);
+    let (server, port) = (parsed.hostname, parsed.port);
 
     let mut proxy = Proxy::new();
     set(
@@ -637,7 +618,7 @@ fn parse_hysteria_uri(line: &str) -> Result<Proxy> {
     let auth = {
         let from_user = unquote(parsed.username.as_deref().unwrap_or(""));
         if from_user.is_empty() {
-            query_first(&query, &["auth", "auth_str"]).map(str::to_string)
+            query_first(&query, &["auth", "auth_str"]).map(Cow::into_owned)
         } else {
             Some(from_user)
         }
@@ -649,10 +630,10 @@ fn parse_hysteria_uri(line: &str) -> Result<Proxy> {
         set(&mut proxy, "protocol", protocol.to_string());
     }
     if let Some(sni) = query_first(&query, &["sni", "peer"]) {
-        set(&mut proxy, "sni", unquote(sni));
+        set(&mut proxy, "sni", unquote(&sni));
     }
     if let Some(obfs) = query_first(&query, &["obfs", "obfsParam"]) {
-        set(&mut proxy, "obfs", obfs.to_string());
+        set(&mut proxy, "obfs", obfs.into_owned());
     }
     if let Some(up) = query_str(&query, "upmbps") {
         set(&mut proxy, "up", up.to_string());
@@ -660,12 +641,7 @@ fn parse_hysteria_uri(line: &str) -> Result<Proxy> {
     if let Some(down) = query_str(&query, "downmbps") {
         set(&mut proxy, "down", down.to_string());
     }
-    if first_truthy(&[
-        query.get(Value::String("insecure".to_string())),
-        query.get(Value::String("allowInsecure".to_string())),
-    ])
-    .is_some_and(value_to_bool)
-    {
+    if first_truthy(&[query.get("insecure"), query.get("allowInsecure")]).is_some_and(value_to_bool) {
         set(&mut proxy, "skip-cert-verify", true);
     }
     Ok(proxy)
@@ -675,7 +651,7 @@ fn parse_hysteria_uri(line: &str) -> Result<Proxy> {
 fn parse_tuic_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
-    let (server, port) = (parsed.hostname.clone(), parsed.port);
+    let (server, port) = (parsed.hostname, parsed.port);
 
     let mut proxy = Proxy::new();
     set(
@@ -695,10 +671,10 @@ fn parse_tuic_uri(line: &str) -> Result<Proxy> {
     set(&mut proxy, "udp", true);
 
     if let Some(value) = query_first(&query, &["congestion_control", "congestion-controller"]) {
-        set(&mut proxy, "congestion-controller", value.to_string());
+        set(&mut proxy, "congestion-controller", value.into_owned());
     }
     if let Some(value) = query_first(&query, &["udp_relay_mode", "udp-relay-mode"]) {
-        set(&mut proxy, "udp-relay-mode", value.to_string());
+        set(&mut proxy, "udp-relay-mode", value.into_owned());
     }
     if let Some(sni) = query_str(&query, "sni") {
         set(&mut proxy, "sni", unquote(sni));
@@ -706,20 +682,10 @@ fn parse_tuic_uri(line: &str) -> Result<Proxy> {
     if let Some(alpn) = query_str(&query, "alpn") {
         set(&mut proxy, "alpn", split_list(alpn));
     }
-    if first_truthy(&[
-        query.get(Value::String("allow_insecure".to_string())),
-        query.get(Value::String("insecure".to_string())),
-    ])
-    .is_some_and(value_to_bool)
-    {
+    if first_truthy(&[query.get("allow_insecure"), query.get("insecure")]).is_some_and(value_to_bool) {
         set(&mut proxy, "skip-cert-verify", true);
     }
-    if first_truthy(&[
-        query.get(Value::String("disable_sni".to_string())),
-        query.get(Value::String("disable-sni".to_string())),
-    ])
-    .is_some_and(value_to_bool)
-    {
+    if first_truthy(&[query.get("disable_sni"), query.get("disable-sni")]).is_some_and(value_to_bool) {
         set(&mut proxy, "disable-sni", true);
     }
     Ok(proxy)
@@ -729,7 +695,7 @@ fn parse_tuic_uri(line: &str) -> Result<Proxy> {
 fn parse_anytls_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
-    let (server, port) = (parsed.hostname.clone(), parsed.port);
+    let (server, port) = (parsed.hostname, parsed.port);
 
     let mut proxy = Proxy::new();
     set(
@@ -753,12 +719,15 @@ fn parse_anytls_uri(line: &str) -> Result<Proxy> {
 fn parse_x365_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
-    let (server, port) = (parsed.hostname.clone(), parsed.port);
+    let (server, port) = (parsed.hostname, parsed.port);
     if server.is_empty() || port.is_none() {
         return Err(ParseError::Invalid("invalid x365 uri".to_string()));
     }
 
-    let network = query_first(&query, &["type", "network"]).unwrap_or("").to_lowercase();
+    let network = query_first(&query, &["type", "network"])
+        .as_deref()
+        .unwrap_or("")
+        .to_lowercase();
     let alpn = match network.as_str() {
         "h1" | "http" => Some(vec![Value::String("http/1.1".to_string())]),
         "" | "xhttp" | "splithttp" => None,
@@ -767,12 +736,12 @@ fn parse_x365_uri(line: &str) -> Result<Proxy> {
         }
     };
 
-    let fingerprint = match query_first(&query, &["fp"]).unwrap_or("") {
+    let fingerprint = match query_first(&query, &["fp"]).as_deref().unwrap_or("") {
         "" | "chrome120" => "chrome".to_string(),
         other => other.to_string(),
     };
-    let host = unquote(query_first(&query, &["host"]).unwrap_or(""));
-    let sni = unquote(query_first(&query, &["sni"]).unwrap_or(""));
+    let host = unquote(query_first(&query, &["host"]).as_deref().unwrap_or(""));
+    let sni = unquote(query_first(&query, &["sni"]).as_deref().unwrap_or(""));
 
     let mut proxy = Proxy::new();
     set(
@@ -828,7 +797,7 @@ fn parse_x365_uri(line: &str) -> Result<Proxy> {
 fn parse_miu_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
-    let (server, port) = (parsed.hostname.clone(), parsed.port);
+    let (server, port) = (parsed.hostname, parsed.port);
     if server.is_empty() || port.is_none() {
         return Err(ParseError::Invalid("invalid miu uri".to_string()));
     }
@@ -847,14 +816,18 @@ fn parse_miu_uri(line: &str) -> Result<Proxy> {
     set(&mut proxy, "tls", true);
     set(&mut proxy, "network", "tcp");
     let insecure = first_truthy(&[
-        query.get(Value::String("allowInsecure".to_string())),
-        query.get(Value::String("insecure".to_string())),
-        query.get(Value::String("skip-cert-verify".to_string())),
+        query.get("allowInsecure"),
+        query.get("insecure"),
+        query.get("skip-cert-verify"),
     ])
     .is_some_and(value_to_bool);
     set(&mut proxy, "skip-cert-verify", insecure);
 
-    let sni = unquote(query_first(&query, &["sni", "servername", "peer"]).unwrap_or(""));
+    let sni = unquote(
+        query_first(&query, &["sni", "servername", "peer"])
+            .as_deref()
+            .unwrap_or(""),
+    );
     if !sni.is_empty() {
         set(&mut proxy, "sni", sni);
     }
@@ -870,7 +843,11 @@ fn parse_miu_uri(line: &str) -> Result<Proxy> {
         );
         set(&mut proxy, "reality-opts", Value::Mapping(opts));
     }
-    let pin = unquote(query_first(&query, &["tls-fingerprint", "fingerprint", "pin"]).unwrap_or(""));
+    let pin = unquote(
+        query_first(&query, &["tls-fingerprint", "fingerprint", "pin"])
+            .as_deref()
+            .unwrap_or(""),
+    );
     if !pin.is_empty() {
         set(&mut proxy, "tls-fingerprint", pin.clone());
         set(&mut proxy, "fingerprint", pin);
@@ -881,7 +858,7 @@ fn parse_miu_uri(line: &str) -> Result<Proxy> {
 /// Parses a SOCKS link into a proxy entry.
 fn parse_socks_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
-    let (server, port) = (parsed.hostname.clone(), parsed.port);
+    let (server, port) = (parsed.hostname, parsed.port);
 
     let mut proxy = Proxy::new();
     set(
@@ -912,7 +889,7 @@ fn parse_http_proxy_uri(line: &str) -> Result<Proxy> {
             "plain http url is not treated as a proxy node".to_string(),
         ));
     }
-    let server = parsed.hostname.clone();
+    let server = parsed.hostname;
     let default_port = if parsed.scheme == "https" { 443 } else { 80 };
     let port = parsed.port.unwrap_or(default_port);
 
@@ -939,7 +916,7 @@ fn parse_http_proxy_uri(line: &str) -> Result<Proxy> {
 fn parse_wireguard_uri(line: &str) -> Result<Proxy> {
     let parsed = urlsplit(line);
     let query = parse_query(&parsed.query);
-    let (server, port) = (parsed.hostname.clone(), parsed.port);
+    let (server, port) = (parsed.hostname, parsed.port);
 
     let mut proxy = Proxy::new();
     set(
@@ -953,17 +930,17 @@ fn parse_wireguard_uri(line: &str) -> Result<Proxy> {
     set(
         &mut proxy,
         "private-key",
-        query_first(&query, &["private-key", "privateKey"]).map_or(Value::Null, |v| Value::String(v.to_string())),
+        query_first(&query, &["private-key", "privateKey"]).map_or(Value::Null, |v| Value::String(v.into_owned())),
     );
     set(
         &mut proxy,
         "public-key",
-        query_first(&query, &["public-key", "publicKey"]).map_or(Value::Null, |v| Value::String(v.to_string())),
+        query_first(&query, &["public-key", "publicKey"]).map_or(Value::Null, |v| Value::String(v.into_owned())),
     );
     set(
         &mut proxy,
         "ip",
-        query_first(&query, &["ip", "address"]).map_or(Value::Null, |v| Value::String(v.to_string())),
+        query_first(&query, &["ip", "address"]).map_or(Value::Null, |v| Value::String(v.into_owned())),
     );
     set(&mut proxy, "udp", true);
     if let Some(reserved) = query_str(&query, "reserved") {
@@ -1090,7 +1067,7 @@ fn parse_named_platform(name: &str, ptype: &str, tokens: &[String]) -> Proxy {
     let server = positional
         .first()
         .map(|s| s.to_string())
-        .or_else(|| query_first(&options, &["server"]).map(str::to_string));
+        .or_else(|| query_first(&options, &["server"]).map(Cow::into_owned));
     let port = positional
         .get(1)
         .and_then(|s| s.trim().parse::<i64>().ok())
@@ -1116,7 +1093,7 @@ fn parse_qx_platform(ptype: &str, tokens: &[String]) -> Proxy {
     let host_port = positional
         .first()
         .map(|s| s.to_string())
-        .or_else(|| query_first(&options, &["server"]).map(str::to_string))
+        .or_else(|| query_first(&options, &["server"]).map(Cow::into_owned))
         .unwrap_or_default();
 
     let (server, port) = if host_port.contains(':') && query_first(&options, &["server"]).is_none() {
@@ -1124,14 +1101,14 @@ fn parse_qx_platform(ptype: &str, tokens: &[String]) -> Proxy {
         (host, port.map(i64::from))
     } else {
         let server = query_first(&options, &["server"])
-            .map(str::to_string)
+            .map(Cow::into_owned)
             .unwrap_or(host_port);
         let port = query_first(&options, &["port"]).and_then(|s| s.trim().parse::<i64>().ok());
         (server, port)
     };
 
     let display = query_first(&options, &["tag", "name"])
-        .map(str::to_string)
+        .map(Cow::into_owned)
         .unwrap_or_else(|| default_name(normalized_type, &server, port.map(|p| p as u16)));
 
     let mut proxy = Proxy::new();
@@ -1150,29 +1127,29 @@ fn apply_platform_options(proxy: &mut Proxy, options: &Mapping, positional: &[&S
     match ptype.as_str() {
         "ss" | "ssr" => {
             let cipher = query_first(options, &["encrypt-method", "method"])
-                .map(str::to_string)
+                .map(Cow::into_owned)
                 .or_else(|| positional_at(2));
             set(proxy, "cipher", cipher.map_or(Value::Null, Value::String));
             let password = query_first(options, &["password"])
-                .map(str::to_string)
+                .map(Cow::into_owned)
                 .or_else(|| positional_at(3));
             set(proxy, "password", password.map_or(Value::Null, Value::String));
             if ptype == "ssr" {
                 set(
                     proxy,
                     "protocol",
-                    query_first(options, &["protocol"]).map_or(Value::Null, |v| Value::String(v.to_string())),
+                    query_first(options, &["protocol"]).map_or(Value::Null, |v| Value::String(v.into_owned())),
                 );
                 set(
                     proxy,
                     "obfs",
-                    query_first(options, &["obfs"]).map_or(Value::Null, |v| Value::String(v.to_string())),
+                    query_first(options, &["obfs"]).map_or(Value::Null, |v| Value::String(v.into_owned())),
                 );
             }
         }
         "trojan" => {
             let password = query_first(options, &["password"])
-                .map(str::to_string)
+                .map(Cow::into_owned)
                 .or_else(|| positional_at(2));
             set(proxy, "password", password.map_or(Value::Null, Value::String));
             set(proxy, "udp", true);
@@ -1181,7 +1158,7 @@ fn apply_platform_options(proxy: &mut Proxy, options: &Mapping, positional: &[&S
             set(
                 proxy,
                 "uuid",
-                query_first(options, &["username", "uuid"]).map_or(Value::Null, |v| Value::String(v.to_string())),
+                query_first(options, &["username", "uuid"]).map_or(Value::Null, |v| Value::String(v.into_owned())),
             );
             set(
                 proxy,
@@ -1194,7 +1171,7 @@ fn apply_platform_options(proxy: &mut Proxy, options: &Mapping, positional: &[&S
                 proxy,
                 "cipher",
                 query_first(options, &["vmess-aead", "cipher"])
-                    .map(str::to_string)
+                    .map(Cow::into_owned)
                     .unwrap_or_else(|| "auto".to_string()),
             );
         }
@@ -1202,48 +1179,48 @@ fn apply_platform_options(proxy: &mut Proxy, options: &Mapping, positional: &[&S
             set(
                 proxy,
                 "uuid",
-                query_first(options, &["username", "uuid"]).map_or(Value::Null, |v| Value::String(v.to_string())),
+                query_first(options, &["username", "uuid"]).map_or(Value::Null, |v| Value::String(v.into_owned())),
             );
             set(proxy, "udp", true);
         }
         "http" | "socks5" => {
             if let Some(username) = query_first(options, &["username"]) {
-                set(proxy, "username", username.to_string());
+                set(proxy, "username", username.into_owned());
             }
             if let Some(password) = query_first(options, &["password"]) {
-                set(proxy, "password", password.to_string());
+                set(proxy, "password", password.into_owned());
             }
         }
         _ => {}
     }
 
-    if let Some(tls) = options.get(Value::String("tls".to_string()))
+    if let Some(tls) = options.get("tls")
         && value_to_bool(tls)
     {
         set(proxy, "tls", true);
     }
     if let Some(sni) = query_first(options, &["sni", "tls-name", "servername"]) {
-        set(proxy, "sni", sni.to_string());
+        set(proxy, "sni", sni.into_owned());
     }
-    if let Some(skip) = options.get(Value::String("skip-cert-verify".to_string()))
+    if let Some(skip) = options.get("skip-cert-verify")
         && value_to_bool(skip)
     {
         set(proxy, "skip-cert-verify", true);
     }
-    if let Some(udp) = options.get(Value::String("udp".to_string()))
+    if let Some(udp) = options.get("udp")
         && value_to_bool(udp)
     {
         set(proxy, "udp", true);
     }
 
-    let network = if options.get(Value::String("ws".to_string())).is_some_and(value_to_bool) {
+    let network = if options.get("ws").is_some_and(value_to_bool) {
         Some("ws".to_string())
     } else if let Some(network) = query_first(options, &["network"]) {
         Some(network.to_string())
     } else {
         query_first(options, &["type"])
-            .filter(|t| matches!(*t, "ws" | "grpc" | "h2" | "http"))
-            .map(str::to_string)
+            .filter(|t| matches!(t.as_ref(), "ws" | "grpc" | "h2" | "http"))
+            .map(Cow::into_owned)
     };
 
     let mut transport_query = Mapping::new();
@@ -1253,54 +1230,46 @@ fn apply_platform_options(proxy: &mut Proxy, options: &Mapping, positional: &[&S
     );
     transport_query.insert(
         Value::String("path".to_string()),
-        query_first(options, &["ws-path", "path"]).map_or(Value::Null, |v| Value::String(v.to_string())),
+        query_first(options, &["ws-path", "path"]).map_or(Value::Null, |v| Value::String(v.into_owned())),
     );
     transport_query.insert(
         Value::String("host".to_string()),
-        query_first(options, &["ws-host", "host"]).map_or(Value::Null, |v| Value::String(v.to_string())),
+        query_first(options, &["ws-host", "host"]).map_or(Value::Null, |v| Value::String(v.into_owned())),
     );
     transport_query.insert(
         Value::String("serviceName".to_string()),
-        query_first(options, &["grpc-service-name"]).map_or(Value::Null, |v| Value::String(v.to_string())),
+        query_first(options, &["grpc-service-name"]).map_or(Value::Null, |v| Value::String(v.into_owned())),
     );
     set_transport(proxy, &transport_query, network.as_deref());
 }
 
 // ---------------------------------------------------------------- 结构化文档
 
-/// Checks whether a mapping resembles a proxy entry.
-fn looks_like_proxy_dict(value: &Value) -> bool {
-    let Value::Mapping(map) = value else {
-        return false;
+/// Moves a supported proxy out of a structured subscription.
+fn structured_proxy(value: Value) -> Option<Proxy> {
+    let Value::Mapping(mut map) = value else { return None };
+    let Some(Value::String(ty)) = map.get("type") else {
+        return None;
     };
-    let Some(Value::String(ty)) = map.get(Value::String("type".to_string())) else {
-        return false;
-    };
-    map.contains_key(Value::String("server".to_string())) || ty.to_lowercase() == "direct"
+    if !map.contains_key("server") && !ty.eq_ignore_ascii_case("direct") {
+        return None;
+    }
+    normalize_in_place(&mut map);
+    Some(map)
 }
 
-/// Extracts proxy entries from structured data.
-fn extract_structured_proxies(data: &Value) -> Vec<Proxy> {
+fn extract_structured_proxies(mut data: Value) -> Vec<Proxy> {
+    if let Value::Mapping(map) = &mut data
+        && let Some(Value::Sequence(proxies)) = map.get_mut("proxies")
+    {
+        return std::mem::take(proxies)
+            .into_iter()
+            .filter_map(structured_proxy)
+            .collect();
+    }
     match data {
-        Value::Mapping(map) => {
-            if let Some(Value::Sequence(proxies)) = map.get(Value::String("proxies".to_string())) {
-                return proxies
-                    .iter()
-                    .filter(|p| looks_like_proxy_dict(p))
-                    .map(|p| normalize_proxy(p.as_mapping().unwrap_or(&Mapping::new())))
-                    .collect();
-            }
-            if looks_like_proxy_dict(data) {
-                return vec![normalize_proxy(map)];
-            }
-            Vec::new()
-        }
-        Value::Sequence(items) => items
-            .iter()
-            .filter(|p| looks_like_proxy_dict(p))
-            .map(|p| normalize_proxy(p.as_mapping().unwrap_or(&Mapping::new())))
-            .collect(),
-        _ => Vec::new(),
+        Value::Sequence(items) => items.into_iter().filter_map(structured_proxy).collect(),
+        single => structured_proxy(single).into_iter().collect(),
     }
 }
 
@@ -1354,17 +1323,16 @@ fn extract_comments(text: &str) -> Vec<String> {
 /// Parses a structured subscription document.
 fn parse_structured_document(text: &str) -> Option<SubscriptionDocument> {
     let data: Value = serde_yaml::from_str(text).ok()?;
-    let proxies = extract_structured_proxies(&data);
-    if proxies.is_empty() {
-        return None;
-    }
-
     let mut metadata = Mapping::new();
     if let Value::Mapping(map) = &data
-        && let Some(Value::Mapping(dns)) = map.get(Value::String("dns".to_string()))
+        && let Some(Value::Mapping(dns)) = map.get("dns")
         && !dns.is_empty()
     {
         metadata.insert(Value::String("dns".to_string()), Value::Mapping(dns.clone()));
+    }
+    let proxies = extract_structured_proxies(data);
+    if proxies.is_empty() {
+        return None;
     }
     Some(SubscriptionDocument {
         proxies,
@@ -1384,7 +1352,7 @@ fn parse_structured_line(line: &str) -> Option<Proxy> {
         line
     };
     let data: Value = serde_yaml::from_str(body).ok()?;
-    let proxies = extract_structured_proxies(&data);
+    let proxies = extract_structured_proxies(data);
     if proxies.len() == 1 {
         proxies.into_iter().next()
     } else {
@@ -1393,43 +1361,29 @@ fn parse_structured_line(line: &str) -> Option<Proxy> {
 }
 
 /// Decodes the subscription when its contents are base64 encoded.
-fn maybe_decode_subscription_base64(text: &str) -> String {
-    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.is_empty() || compact.contains("://") || compact.len() < 12 {
-        return text.to_string();
+fn maybe_decode_subscription_base64(text: &str) -> Option<String> {
+    if text.len() < 12 || text.contains("://") {
+        return None;
     }
-    if !compact
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '='))
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() < 12
+        || !compact
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'+' | b'/' | b'='))
     {
-        return text.to_string();
+        return None;
     }
     let decoded = b64decode_text(&compact);
-    if decoded.is_empty() || decoded == text {
-        return text.to_string();
-    }
-    if decoded.contains("://") || decoded.contains("proxies:") || decoded.contains('\n') {
-        return decoded;
-    }
-    text.to_string()
+    (decoded != text && (decoded.contains("://") || decoded.contains("proxies:") || decoded.contains('\n')))
+        .then_some(decoded)
 }
 
-/// Iterates over the lines of a subscription.
-fn iter_subscription_lines(text: &str) -> Vec<String> {
-    text.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .split('\n')
-        .filter_map(|raw| {
-            let mut line = raw.trim().to_string();
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                return None;
-            }
-            if let Some(rest) = line.strip_prefix("- ") {
-                line = rest.trim().to_string();
-            }
-            Some(line)
-        })
-        .collect()
+/// Borrows each non-comment line directly from the input.
+fn iter_subscription_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with(['#', ';']))
+        .map(|line| line.strip_prefix("- ").map(str::trim).unwrap_or(line))
 }
 
 // ---------------------------------------------------------------- 顶层解析器
@@ -1504,7 +1458,6 @@ impl SubscriptionParser {
         if line.is_empty() {
             return Err(ParseError::NotMatched("empty line".to_string()));
         }
-        let lower = line.to_lowercase();
 
         for (kind, _) in LINE_PARSERS {
             match kind {
@@ -1515,7 +1468,7 @@ impl SubscriptionParser {
                     }
                 }
                 LineKind::Prefix(prefix) => {
-                    if lower.starts_with(prefix) {
+                    if line.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix)) {
                         return dispatch_prefix(prefix, line);
                     }
                 }
@@ -1539,53 +1492,32 @@ impl SubscriptionParser {
 
     /// Parses a subscription and preserves structured comments.
     pub fn parse_document(&self, raw: &str) -> Result<SubscriptionDocument> {
-        let text = raw.strip_prefix('\u{feff}').unwrap_or(raw).to_string();
-
-        if let Some(document) = parse_structured_document(&text)
-            && !document.proxies.is_empty()
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        if let Some(document) = parse_structured_document(raw) {
+            return Ok(document);
+        }
+        let decoded = maybe_decode_subscription_base64(raw);
+        if let Some(text) = &decoded
+            && let Some(document) = parse_structured_document(text)
         {
             return Ok(document);
         }
 
-        let mut text = text;
-        let decoded = maybe_decode_subscription_base64(&text);
-        if decoded != text {
-            if let Some(document) = parse_structured_document(&decoded)
-                && !document.proxies.is_empty()
-            {
-                return Ok(document);
-            }
-            text = decoded;
-        }
-
         let mut proxies = Vec::new();
-        let mut errors: Vec<ParseError> = Vec::new();
-        for line in iter_subscription_lines(&text) {
-            match self.parse_line(&line) {
-                Ok(proxy) => proxies.push(normalize_proxy(&proxy)),
-                Err(error) => {
-                    if self.strict {
-                        return Err(error);
-                    }
-                    errors.push(error);
+        for line in iter_subscription_lines(decoded.as_deref().unwrap_or(raw)) {
+            match self.parse_line(line) {
+                Ok(mut proxy) => {
+                    normalize_in_place(&mut proxy);
+                    proxies.push(proxy);
                 }
+                Err(error) if self.strict => return Err(error),
+                Err(_) => continue,
             }
         }
-
-        if !proxies.is_empty() {
-            return Ok(SubscriptionDocument {
-                proxies,
-                metadata: Mapping::new(),
-                comments: Vec::new(),
-            });
-        }
-        if self.strict && !errors.is_empty() {
-            return Err(errors
-                .into_iter()
-                .next()
-                .unwrap_or(ParseError::NotMatched("unknown".to_string())));
-        }
-        Ok(SubscriptionDocument::default())
+        Ok(SubscriptionDocument {
+            proxies,
+            ..SubscriptionDocument::default()
+        })
     }
 }
 

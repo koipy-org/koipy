@@ -15,26 +15,23 @@ pub fn normalize_target(target: Option<&str>) -> String {
     target.unwrap_or("ClashMeta").trim().to_string()
 }
 
-fn matches(targets: &[&str], target: Option<&str>) -> bool {
-    let normalized = normalize_target(target);
-    targets.iter().any(|t| *t == normalized.to_lowercase())
-}
-
 /// Normalizes a proxy for export.
 pub fn producer_normalize_proxy(proxy: &Mapping) -> Mapping {
-    let mut item = proxy.clone();
+    normalize_owned(proxy.clone())
+}
 
-    if let Some(Value::String(t)) = get(&item, "type").cloned() {
-        let lowered = t.to_lowercase();
-        if lowered != t {
-            set(&mut item, "type", Value::String(lowered));
+fn normalize_owned(mut item: Mapping) -> Mapping {
+    if let Some(Value::String(t)) = item.get_mut("type") {
+        if t.is_ascii() {
+            t.make_ascii_lowercase();
+        } else {
+            *t = t.to_lowercase();
         }
     }
-
-    if let Some(port) = get(&item, "port").cloned()
-        && let Some(converted) = python_int(&port)
+    if let Some(port) = item.get_mut("port")
+        && let Some(converted) = python_int(port)
     {
-        set(&mut item, "port", Value::from(converted));
+        *port = Value::from(converted);
     }
 
     let name_empty = match get(&item, "name") {
@@ -63,7 +60,8 @@ pub fn producer_normalize_proxy(proxy: &Mapping) -> Mapping {
         );
     }
 
-    compact(&Value::Mapping(item)).as_mapping().cloned().unwrap_or_default()
+    compact_map(&mut item);
+    item
 }
 
 fn rstrip_colon(mut text: String) -> String {
@@ -140,27 +138,27 @@ fn py_repr(value: &Value) -> String {
 }
 
 /// Compacts a proxy entry for export.
-fn compact(value: &Value) -> Value {
+fn compact_map(map: &mut Mapping) {
+    map.retain(|_, value| {
+        if is_compact_falsy(value) {
+            return false;
+        }
+        compact(value);
+        true
+    });
+}
+
+fn compact(value: &mut Value) {
     match value {
-        Value::Mapping(map) => {
-            let mut out = Mapping::new();
-            for (k, v) in map {
-                if is_compact_falsy(v) {
-                    continue;
-                }
-                out.insert(k.clone(), compact(v));
+        Value::Mapping(map) => compact_map(map),
+        Value::Sequence(seq) => seq.retain_mut(|v| {
+            if matches!(v, Value::Null) || matches!(v, Value::String(s) if s.is_empty()) {
+                return false;
             }
-            Value::Mapping(out)
-        }
-        Value::Sequence(seq) => {
-            let out: Vec<Value> = seq
-                .iter()
-                .filter(|v| !matches!(v, Value::Null) && !matches!(v, Value::String(s) if s.is_empty()))
-                .map(compact)
-                .collect();
-            Value::Sequence(out)
-        }
-        other => other.clone(),
+            compact(v);
+            true
+        }),
+        _ => {}
     }
 }
 
@@ -172,10 +170,6 @@ fn is_compact_falsy(value: &Value) -> bool {
         Value::Mapping(map) => map.is_empty(),
         _ => false,
     }
-}
-
-fn normalize_proxies(proxies: &[Mapping]) -> Vec<Mapping> {
-    proxies.iter().map(producer_normalize_proxy).collect()
 }
 
 /// Formats the comments that precede exported proxies.
@@ -190,11 +184,14 @@ fn comment_lines(value: &Value) -> Vec<String> {
 
 /// Renders a Clash Meta subscription.
 pub fn produce_clashmeta(proxies: &[Mapping], metadata: Option<&Mapping>) -> String {
-    let mut payload = metadata.cloned().unwrap_or_default();
-    let comments = payload.remove(Value::String("_comments".to_string()));
+    render_clashmeta(proxies.iter().cloned(), metadata.cloned().unwrap_or_default())
+}
+
+fn render_clashmeta(proxies: impl Iterator<Item = Mapping>, mut payload: Mapping) -> String {
+    let comments = payload.remove("_comments");
     payload.insert(
         Value::String("proxies".to_string()),
-        Value::Sequence(normalize_proxies(proxies).into_iter().map(Value::Mapping).collect()),
+        Value::Sequence(proxies.map(normalize_owned).map(Value::Mapping).collect()),
     );
     let text = dump(
         &Value::Mapping(payload),
@@ -244,11 +241,15 @@ pub fn value_to_json(value: &Value) -> serde_json::Value {
 
 /// Renders a JSON subscription.
 pub fn produce_json(proxies: &[Mapping]) -> String {
-    let arr: Vec<serde_json::Value> = normalize_proxies(proxies)
-        .iter()
-        .map(|p| value_to_json(&Value::Mapping(p.clone())))
+    render_json(proxies.iter().cloned())
+}
+
+fn render_json(proxies: impl Iterator<Item = Mapping>) -> String {
+    let arr: Vec<_> = proxies
+        .map(normalize_owned)
+        .map(|p| value_to_json(&Value::Mapping(p)))
         .collect();
-    serde_json::to_string_pretty(&serde_json::Value::Array(arr)).unwrap_or_default()
+    serde_json::to_string_pretty(&arr).unwrap_or_default()
 }
 
 /// Selects the exporter for the requested target.
@@ -257,14 +258,23 @@ pub fn produce(
     target: Option<&str>,
     metadata: Option<&Mapping>,
 ) -> Result<String, SubConvertError> {
+    produce_owned(proxies.iter().cloned(), target, metadata.cloned().unwrap_or_default())
+}
+
+pub(super) fn produce_owned(
+    proxies: impl Iterator<Item = Mapping>,
+    target: Option<&str>,
+    metadata: Mapping,
+) -> Result<String, SubConvertError> {
     let normalized = normalize_target(target);
-    if matches(CLASHMETA_TARGETS, target) {
-        return Ok(produce_clashmeta(proxies, metadata));
+    let lower = normalized.to_lowercase();
+    if CLASHMETA_TARGETS.contains(&lower.as_str()) {
+        Ok(render_clashmeta(proxies, metadata))
+    } else if JSON_TARGETS.contains(&lower.as_str()) {
+        Ok(render_json(proxies))
+    } else {
+        Err(SubConvertError::UnsupportedTarget(normalized))
     }
-    if matches(JSON_TARGETS, target) {
-        return Ok(produce_json(proxies));
-    }
-    Err(SubConvertError::UnsupportedTarget(normalized))
 }
 
 #[cfg(test)]

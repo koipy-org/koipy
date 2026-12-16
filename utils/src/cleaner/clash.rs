@@ -86,21 +86,24 @@ impl ClashCleaner {
 
     /// Reads inline text or a file and strips the byte order mark.
     pub fn read_raw_text(data: &str) -> String {
-        let raw = if super::is_valid_path(data) {
-            std::fs::read_to_string(data).unwrap_or_default()
-        } else {
-            data.to_string()
-        };
-        Self::strip_bom(&raw)
+        if !super::is_valid_path(data) {
+            return Self::strip_bom(data).to_owned();
+        }
+        let mut raw = std::fs::read_to_string(data).unwrap_or_default();
+        if raw.starts_with('\u{FEFF}') {
+            raw.remove(0);
+        }
+        raw
     }
 
     /// Reads the subscription as bytes.
     pub fn read_raw_bytes(data: &[u8]) -> String {
-        Self::strip_bom(&String::from_utf8_lossy(data))
+        let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
+        String::from_utf8_lossy(data).into_owned()
     }
 
-    fn strip_bom(text: &str) -> String {
-        text.strip_prefix('\u{FEFF}').unwrap_or(text).to_string()
+    fn strip_bom(text: &str) -> &str {
+        text.strip_prefix('\u{FEFF}').unwrap_or(text)
     }
 
     /// Extracts pass parameters from subscription comments.
@@ -121,36 +124,27 @@ impl ClashCleaner {
 
     /// Loads the subscription into the cleaner.
     pub fn load(&mut self, data: &str) {
-        let raw = Self::read_raw_text(data);
-        self.pass_info = Self::extract_pass_info(&raw);
-        let is_path = super::is_valid_path(data);
-
-        let parsed: Option<Value> = if is_path {
+        let file = if super::is_valid_path(data) {
             match std::fs::read_to_string(data) {
-                Ok(text) => serde_yaml::from_str(&Self::strip_bom(&text)).ok(),
+                Ok(text) => Some(text),
                 Err(error) => {
+                    self.pass_info = None;
                     tracing::error!("{error}");
-                    None
+                    return;
                 }
             }
         } else {
-            match serde_yaml::from_str(&raw) {
-                Ok(value) => Some(value),
-                Err(_) => {
-                    // Retry with tabs expanded to spaces if YAML parsing fails.
-                    match serde_yaml::from_str(&Self::notag(&raw)) {
-                        Ok(value) => Some(value),
-                        Err(error) => {
-                            tracing::error!("{error}");
-                            None
-                        }
-                    }
-                }
-            }
+            None
         };
-
-        if let Some(value) = parsed {
-            self.yaml = value;
+        let raw = Self::strip_bom(file.as_deref().unwrap_or(data));
+        self.pass_info = Self::extract_pass_info(raw);
+        let mut parsed = serde_yaml::from_str(raw);
+        if parsed.is_err() && file.is_none() && raw.contains('\t') {
+            parsed = serde_yaml::from_str(&Self::notag(raw));
+        }
+        match parsed {
+            Ok(value) => self.yaml = value,
+            Err(error) => tracing::error!("{error}"),
         }
     }
 
@@ -171,72 +165,32 @@ impl ClashCleaner {
     }
 
     fn proxies_entry(&self) -> Option<&Value> {
-        self.yaml
-            .as_mapping()
-            .and_then(|map| map.get(Value::String("proxies".to_string())))
+        self.yaml.as_mapping().and_then(|map| map.get("proxies"))
     }
 
     /// Filters unsupported proxies and preserves the input if a node lacks a required field.
     pub fn check_proxy(&mut self) {
-        let mut items: Vec<Value> = match self.proxies_entry() {
-            Some(Value::Sequence(seq)) => seq.clone(),
-            Some(Value::Mapping(map)) => map.keys().cloned().collect(),
-            Some(Value::String(text)) => text.chars().map(|c| Value::String(c.to_string())).collect(),
-            Some(_) => {
-                tracing::warn!("Cannot read proxy information!");
-                return;
-            }
-            None => {
-                tracing::warn!("Cannot read proxy information!");
-                return;
-            }
+        let Some(entry) = self.yaml.as_mapping_mut().and_then(|map| map.get_mut("proxies")) else {
+            tracing::warn!("Cannot read proxy information!");
+            return;
         };
-
-        let mut newproxies: Vec<Value> = Vec::new();
-        for proxy in &mut items {
-            let Some(proxy_map) = proxy.as_mapping() else {
-                continue;
-            };
-
-            let Some(name_value) = proxy_map.get(Value::String("name".to_string())) else {
-                tracing::warn!("Cannot read proxy information!");
-                return;
-            };
-            let Some(ptype_value) = proxy_map.get(Value::String("type".to_string())) else {
-                tracing::warn!("Cannot read proxy information!");
-                return;
-            };
-            let ptype = crate::subconvet::producers::py_str(ptype_value).to_lowercase();
-
-            if !SUPPORT_PROXY_TYPE.contains(&ptype.as_str()) && !self.ignore_unsupport_proxy_type {
-                continue;
-            }
-
-            let mut name = match name_value {
-                Value::String(s) => s.clone(),
-                other => {
-                    // 将节点名称转为字符串
-                    let name = crate::subconvet::producers::py_str(other);
-                    if let Some(map) = proxy.as_mapping_mut() {
-                        map.insert(Value::String("name".to_string()), Value::String(name.clone()));
-                    }
-                    name
-                }
-            };
-
-            if name.chars().count() > MAX_NODE_NAME_LEN {
-                name = name.chars().take(MAX_NODE_NAME_LEN - 4).collect::<String>() + "...";
-                tracing::warn!("The node name is too long, it will be truncated to {MAX_NODE_NAME_LEN}.");
-                if let Some(map) = proxy.as_mapping_mut() {
-                    map.insert(Value::String("name".to_string()), Value::String(name.clone()));
-                }
-            }
-
-            newproxies.push(proxy.clone());
+        let valid = match entry {
+            Value::Sequence(nodes) => nodes.iter().all(has_required_fields),
+            Value::Mapping(map) => map.keys().all(has_required_fields),
+            Value::String(_) => true,
+            _ => false,
+        };
+        if !valid {
+            tracing::warn!("Cannot read proxy information!");
+            return;
         }
-
-        if let Some(map) = self.yaml.as_mapping_mut() {
-            map.insert(Value::String("proxies".to_string()), Value::Sequence(newproxies));
+        if let Value::Mapping(map) = entry {
+            *entry = Value::Sequence(std::mem::take(map).into_iter().map(|(key, _)| key).collect());
+        } else if matches!(entry, Value::String(_)) {
+            *entry = Value::Sequence(Vec::new());
+        }
+        if let Value::Sequence(nodes) = entry {
+            nodes.retain_mut(|node| clean_node(node, !self.ignore_unsupport_proxy_type));
         }
     }
 
@@ -244,7 +198,7 @@ impl ClashCleaner {
     pub fn dns(&self) -> Value {
         self.yaml
             .as_mapping()
-            .and_then(|map| map.get(Value::String("dns".to_string())))
+            .and_then(|map| map.get("dns"))
             .cloned()
             .unwrap_or_else(|| Value::Mapping(Mapping::new()))
     }
@@ -253,21 +207,26 @@ impl ClashCleaner {
     pub fn hosts(&self) -> Value {
         self.yaml
             .as_mapping()
-            .and_then(|map| map.get(Value::String("hosts".to_string())))
+            .and_then(|map| map.get("hosts"))
             .cloned()
             .unwrap_or_else(|| Value::Mapping(Mapping::new()))
     }
 
-    /// Returns the configured proxies.
-    pub fn get_proxies(&self) -> Vec<Value> {
+    /// Borrows the configured proxies without cloning their settings.
+    pub fn proxies(&self) -> &[Value] {
         match self.proxies_entry() {
-            Some(Value::Sequence(seq)) => seq.clone(),
-            Some(_) => Vec::new(),
+            Some(Value::Sequence(seq)) => seq,
+            Some(_) => &[],
             None => {
                 tracing::warn!("读取节点信息失败！");
-                Vec::new()
+                &[]
             }
         }
+    }
+
+    /// Returns an owned copy of the configured proxies.
+    pub fn get_proxies(&self) -> Vec<Value> {
+        self.proxies().to_vec()
     }
 
     /// Lists proxy names in subscription order.
@@ -275,11 +234,11 @@ impl ClashCleaner {
         let Some(Value::Sequence(seq)) = self.proxies_entry() else {
             return None;
         };
-        let mut lis = Vec::new();
+        let mut lis = Vec::with_capacity(seq.len());
         for item in seq {
             match item {
                 Value::Mapping(map) => {
-                    let name = map.get(Value::String("name".to_string()))?;
+                    let name = map.get("name")?;
                     lis.push(crate::subconvet::producers::py_str(name));
                 }
                 _ => return None,
@@ -300,43 +259,20 @@ impl ClashCleaner {
     /// Validates both filters before changing the node list.
     pub fn try_node_filter(&mut self, include: &str, exclude: &str, issave: bool) -> Result<(), regex::Error> {
         tracing::debug!("Node filter text>> included: {include}, excluded: {exclude}");
-        let pattern1 = compile_pattern(include)?;
-        let pattern2 = compile_pattern(exclude)?;
-        let nodelist = self.get_proxies();
-
-        let mut result: Vec<Value> = Vec::new();
-        match &pattern1 {
-            None => result = nodelist,
-            Some(pattern) => {
-                for node in &nodelist {
-                    match node_name_for_regex(node) {
-                        Some(name) => {
-                            if pattern.is_match(&name) {
-                                result.push(node.clone());
-                            }
-                        }
-                        None => result.push(node.clone()),
+        let include = compile_pattern(include)?;
+        let exclude = compile_pattern(exclude)?;
+        if let Some(Value::Sequence(nodes)) = self.yaml.as_mapping_mut().and_then(|map| map.get_mut("proxies")) {
+            if include.is_some() || exclude.is_some() {
+                nodes.retain(|node| match node_name_for_regex(node) {
+                    Some(name) => {
+                        include.as_ref().is_none_or(|p| p.is_match(name))
+                            && exclude.as_ref().is_none_or(|p| !p.is_match(name))
                     }
-                }
+                    None => exclude.is_none(),
+                });
             }
-        }
-
-        let mut result2: Vec<Value> = Vec::new();
-        match &pattern2 {
-            None => result2 = result,
-            Some(pattern) => {
-                for node in &result {
-                    if let Some(name) = node_name_for_regex(node)
-                        && !pattern.is_match(&name)
-                    {
-                        result2.push(node.clone());
-                    }
-                }
-            }
-        }
-
-        if let Some(map) = self.yaml.as_mapping_mut() {
-            map.insert(Value::String("proxies".to_string()), Value::Sequence(result2));
+        } else {
+            self.set_proxies(Vec::new());
         }
         if issave {
             let _ = self.save("./sub.yaml");
@@ -357,6 +293,42 @@ impl ClashCleaner {
     }
 }
 
+fn has_required_fields(node: &Value) -> bool {
+    node.as_mapping()
+        .is_none_or(|map| map.contains_key("name") && map.contains_key("type"))
+}
+
+fn clean_node(node: &mut Value, strict: bool) -> bool {
+    let Some(map) = node.as_mapping_mut() else { return false };
+    if strict {
+        let Some(kind) = map.get("type") else { return false };
+        let supported = match kind {
+            Value::String(kind) if kind.is_ascii() => SUPPORT_PROXY_TYPE.iter().any(|ty| ty.eq_ignore_ascii_case(kind)),
+            other => SUPPORT_PROXY_TYPE.contains(&crate::subconvet::producers::py_str(other).to_lowercase().as_str()),
+        };
+        if !supported {
+            return false;
+        }
+    }
+    let Some(value) = map.get_mut("name") else { return false };
+    if !matches!(value, Value::String(_)) {
+        *value = Value::String(crate::subconvet::producers::py_str(value));
+    }
+    if let Value::String(name) = value
+        && name.len() > MAX_NODE_NAME_LEN
+        && name.chars().nth(MAX_NODE_NAME_LEN).is_some()
+    {
+        let end = name
+            .char_indices()
+            .nth(MAX_NODE_NAME_LEN - 4)
+            .map_or(name.len(), |(i, _)| i);
+        name.truncate(end);
+        name.push_str("...");
+        tracing::warn!("The node name is too long, it will be truncated to {MAX_NODE_NAME_LEN}.");
+    }
+    true
+}
+
 fn compile_pattern(pattern: &str) -> Result<Option<regex::Regex>, regex::Error> {
     if pattern.is_empty() {
         Ok(None)
@@ -366,12 +338,12 @@ fn compile_pattern(pattern: &str) -> Result<Option<regex::Regex>, regex::Error> 
 }
 
 /// Extracts the node name used for pattern matching.
-fn node_name_for_regex(node: &Value) -> Option<String> {
+fn node_name_for_regex(node: &Value) -> Option<&str> {
     let map = node.as_mapping()?;
-    match map.get(Value::String("name".to_string())) {
-        Some(Value::String(name)) => Some(name.clone()),
+    match map.get("name") {
+        Some(Value::String(name)) => Some(name),
         Some(_) => None,
-        None => Some(String::new()),
+        None => Some(""),
     }
 }
 
@@ -439,6 +411,26 @@ mod tests {
         let out = cleaner.node_filter("(?P<x>a)\\1", "", false);
         assert_eq!(out, Some(vec!["HK-01".to_string()]));
         assert_eq!(cleaner.nodes_name().unwrap(), vec!["HK-01"]);
+    }
+
+    #[test]
+    fn validation_precedes_any_mutation() {
+        let yaml = "proxies: [{name: 42, type: ss}, {name: b, type: unknown}, {name: c}]";
+        let mut cleaner = ClashCleaner::new(Some(yaml), true);
+        let original: Value = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(cleaner.yaml, original);
+        assert!(cleaner.try_node_filter("absent", "[", false).is_err());
+        assert_eq!(cleaner.yaml, original);
+    }
+
+    #[test]
+    fn malformed_nodes_preserve_filter_semantics() {
+        let yaml = "proxies: [{name: 42}, {}, null, {name: keep}]";
+        let mut cleaner = ClashCleaner::new(Some(yaml), false);
+        cleaner.try_node_filter("^$", "", false).unwrap();
+        assert_eq!(cleaner.proxies().len(), 3);
+        cleaner.try_node_filter("", "keep", false).unwrap();
+        assert_eq!(cleaner.proxies(), &[Value::Mapping(Mapping::new())]);
     }
 
     #[test]

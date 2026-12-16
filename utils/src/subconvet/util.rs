@@ -9,7 +9,7 @@ use serde_yaml::{Mapping, Value};
 pub type Proxy = Mapping;
 
 pub fn get<'a>(proxy: &'a Proxy, key: &str) -> Option<&'a Value> {
-    proxy.get(Value::String(key.to_string()))
+    proxy.get(key)
 }
 
 pub fn get_str<'a>(proxy: &'a Proxy, key: &str) -> Option<&'a str> {
@@ -28,12 +28,16 @@ pub fn set_if_some<V: Into<Value>>(proxy: &mut Proxy, key: &str, value: Option<V
 
 /// Decodes percent escapes in a URL component.
 pub fn unquote(value: &str) -> String {
-    percent_decode_str(value).decode_utf8_lossy().to_string()
+    percent_decode_str(value).decode_utf8_lossy().into_owned()
 }
 
 /// Decodes percent escapes and converts plus signs to spaces.
 pub fn unquote_plus(value: &str) -> String {
-    unquote(&value.replace('+', " "))
+    if value.contains('+') {
+        unquote(&value.replace('+', " "))
+    } else {
+        unquote(value)
+    }
 }
 
 /// Parses a boolean option from text.
@@ -67,32 +71,24 @@ pub fn str_int_or_none(value: &str) -> Option<i64> {
 
 /// Decodes base64 data into bytes.
 pub fn b64decode_bytes(value: &str) -> Option<Vec<u8>> {
-    let cleaned: String = value
-        .trim()
-        .chars()
-        .filter(|c| !matches!(c, '\n' | '\r'))
-        .map(|c| match c {
-            '-' => '+',
-            '_' => '/',
-            other => other,
-        })
-        .collect();
-
-    let alphabet = |c: char| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=';
-    let mut filtered: String = cleaned.chars().filter(|c| alphabet(*c)).collect();
-    while !filtered.len().is_multiple_of(4) {
-        filtered.push('=');
+    let mut filtered = Vec::with_capacity(value.len() + 3);
+    for byte in value.bytes() {
+        match byte {
+            b'-' => filtered.push(b'+'),
+            b'_' => filtered.push(b'/'),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'=' => filtered.push(byte),
+            _ => {}
+        }
     }
-
-    STANDARD.decode(filtered.as_bytes()).ok()
+    filtered.resize(filtered.len().next_multiple_of(4), b'=');
+    STANDARD.decode(filtered).ok()
 }
 
 /// Decodes base64 data into text.
 pub fn b64decode_text(value: &str) -> String {
-    match b64decode_bytes(value) {
-        Some(bytes) => String::from_utf8_lossy(&bytes).to_string(),
-        None => String::new(),
-    }
+    b64decode_bytes(value)
+        .map(|bytes| String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+        .unwrap_or_default()
 }
 
 /// Decodes a base64 component of a proxy link.
@@ -207,24 +203,24 @@ fn split_netloc(netloc: &str) -> (Option<String>, Option<String>, String, Option
     let (host, port) = if let Some(inner) = host_port.strip_prefix('[') {
         match inner.find(']') {
             Some(idx) => {
-                let host = inner[..idx].to_string();
+                let host = &inner[..idx];
                 let tail = &inner[idx + 1..];
                 let port = tail.strip_prefix(':').and_then(parse_port);
                 (host, port)
             }
-            None => (host_port.to_string(), None),
+            None => (host_port, None),
         }
     } else {
         match host_port.rfind(':') {
             Some(idx) => {
                 let tail = &host_port[idx + 1..];
                 if tail.is_empty() {
-                    (host_port[..idx].to_string(), None)
+                    (&host_port[..idx], None)
                 } else {
-                    (host_port[..idx].to_string(), parse_port(tail))
+                    (&host_port[..idx], parse_port(tail))
                 }
             }
-            None => (host_port.to_string(), None),
+            None => (host_port, None),
         }
     };
 
@@ -273,42 +269,30 @@ pub fn name(fragment: &str, ptype: &str, server: &str, port: Option<u16>) -> Str
 
 /// Normalizes parsed fields for a proxy node.
 pub fn normalize_proxy(proxy: &Proxy) -> Proxy {
-    let mut normalized = Mapping::new();
-    for (key, value) in proxy {
-        let cleaned = match value {
-            Value::Null => None,
-            Value::String(s) if s.is_empty() => None,
-            Value::Sequence(seq) if seq.is_empty() => None,
-            Value::Mapping(map) if map.is_empty() => None,
-            Value::Mapping(map) => {
-                let inner = normalize_proxy(map);
-                if inner.is_empty() {
-                    None
-                } else {
-                    Some(Value::Mapping(inner))
-                }
-            }
-            other => Some(other.clone()),
-        };
-        if let Some(value) = cleaned {
-            normalized.insert(key.clone(), value);
-        }
-    }
-
-    if let Some(Value::String(t)) = normalized.get(Value::String("type".to_string()))
-        && t != &t.to_ascii_lowercase()
-    {
-        let lowered = t.to_ascii_lowercase();
-        normalized.insert(Value::String("type".to_string()), Value::String(lowered));
-    }
-
-    if let Some(port) = normalized.get(Value::String("port".to_string())).cloned()
-        && let Some(parsed) = int_or_none(&port)
-    {
-        normalized.insert(Value::String("port".to_string()), Value::from(parsed));
-    }
-
+    let mut normalized = proxy.clone();
+    normalize_in_place(&mut normalized);
     normalized
+}
+
+pub(super) fn normalize_in_place(proxy: &mut Proxy) {
+    proxy.retain(|_, value| match value {
+        Value::Null => false,
+        Value::String(s) => !s.is_empty(),
+        Value::Sequence(seq) => !seq.is_empty(),
+        Value::Mapping(map) => {
+            normalize_in_place(map);
+            !map.is_empty()
+        }
+        _ => true,
+    });
+    if let Some(Value::String(t)) = proxy.get_mut("type") {
+        t.make_ascii_lowercase();
+    }
+    if let Some(port) = proxy.get_mut("port")
+        && let Some(parsed) = int_or_none(port)
+    {
+        *port = Value::from(parsed);
+    }
 }
 
 #[cfg(test)]

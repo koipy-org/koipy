@@ -8,10 +8,7 @@ use ab_glyph::{Font, FontVec, GlyphId, PxScaleFont, ScaleFont};
 
 use crate::{Error, Result};
 
-/// 已解析字体 + 原始字节（供 `raw_bytes` / `with_size` 复用）。
-type FontEntry = (Arc<FontVec>, Arc<Vec<u8>>);
-/// 路径 → 已解析字体。
-type FontCache = HashMap<PathBuf, FontEntry>;
+type FontCache = HashMap<PathBuf, Arc<FontVec>>;
 
 /// Shares parsed fonts across report renders.
 static FONT_CACHE: OnceLock<Mutex<FontCache>> = OnceLock::new();
@@ -25,53 +22,44 @@ pub trait TextMeter {
     fn font_size(&self) -> i64;
 }
 
-/// ab_glyph 字体（OTF/TTF），持有完整字体数据。
-///
-/// `Clone` 只复制两个 `Arc` 和一个 `i64` —— 派生字号 / 复用度量器时不再重复
-/// 解析字体，也不再复制 7.3 MB 的原始字节。
+/// Shares a parsed font and its backing bytes across sizes.
 #[derive(Debug, Clone)]
 pub struct KoiFont {
     font: Arc<FontVec>,
-    data: Arc<Vec<u8>>,
     size: i64,
 }
 
 impl KoiFont {
-    fn from_font_vec(font: FontVec, data: Vec<u8>, size: i64) -> Self {
-        Self {
-            font: Arc::new(font),
-            data: Arc::new(data),
-            size,
-        }
-    }
-
     /// Loads the requested font.
     pub fn load(path: impl AsRef<Path>, size: i64) -> Result<Self> {
         let path = path.as_ref();
         let cache = FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         {
             let guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((font, data)) = guard.get(path) {
+            if let Some(font) = guard.get(path) {
                 return Ok(Self {
                     font: Arc::clone(font),
-                    data: Arc::clone(data),
                     size,
                 });
             }
         }
         let data = std::fs::read(path).map_err(|e| Error::io(path.to_path_buf(), e))?;
-        let font = FontVec::try_from_vec(data.clone()).map_err(|e| Error::draw(format!("字体加载失败: {e}")))?;
-        let font = Arc::new(font);
-        let data = Arc::new(data);
+        let loaded = Self::from_bytes(data, size)?;
         let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(path.to_path_buf(), (Arc::clone(&font), Arc::clone(&data)));
-        Ok(Self { font, data, size })
+        let font = guard.entry(path.to_path_buf()).or_insert(loaded.font);
+        Ok(Self {
+            font: Arc::clone(font),
+            size,
+        })
     }
 
-    /// 加载内存字体。
+    /// Loads a font from memory.
     pub fn from_bytes(data: Vec<u8>, size: i64) -> Result<Self> {
-        let font = FontVec::try_from_vec(data.clone()).map_err(|e| Error::draw(format!("字体加载失败: {e}")))?;
-        Ok(Self::from_font_vec(font, data, size))
+        let font = FontVec::try_from_vec(data).map_err(|e| Error::draw(format!("字体加载失败: {e}")))?;
+        Ok(Self {
+            font: Arc::new(font),
+            size,
+        })
     }
 
     /// Scales the font to the requested size.
@@ -122,16 +110,19 @@ impl KoiFont {
 
     /// 原始字体字节（供外部自行构造派生字体时使用；内部复用请走 [`Self::with_size`]）。
     pub fn raw_bytes(&self) -> &[u8] {
-        self.data.as_slice()
+        self.font.font_data()
     }
 
     /// 派生一个不同字号的视图，共享字体数据与解析结果（水印等场景）。
     pub fn with_size(&self, size: i64) -> Self {
         Self {
             font: Arc::clone(&self.font),
-            data: Arc::clone(&self.data),
             size,
         }
+    }
+
+    pub(super) fn face(&self) -> &Arc<FontVec> {
+        &self.font
     }
 
     pub fn size(&self) -> i64 {
@@ -179,6 +170,8 @@ mod tests {
     #[test]
     fn loads_and_measures() {
         let font = KoiFont::from_bytes(FONT.to_vec(), 38).unwrap();
+        assert_eq!(font.raw_bytes(), FONT);
+        assert!(std::ptr::eq(font.raw_bytes(), font.with_size(20).raw_bytes()));
         let w_cjk = font.text_width("节点名称");
         let w_ascii = font.text_width("HTTP");
         assert!(w_cjk > 100, "CJK width {w_cjk}");
