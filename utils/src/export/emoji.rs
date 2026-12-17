@@ -294,14 +294,15 @@ impl EmojiSource {
 /// Download location for the Twemoji archive.
 pub const TWEMOJI_DOWNLOAD_URL: &str = "https://github.com/twitter/twemoji/archive/refs/tags/v14.0.2.zip";
 
+const TWEMOJI_ARCHIVES: [&str; 3] = ["twemoji.zip", "twemoji-14.0.2.zip", "v14.0.2.zip"];
 const MIN_TWEMOJI_ASSETS: usize = 3600;
 const TWEMOJI_MAX_ATTEMPTS: u8 = 3;
 const TWEMOJI_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const TWEMOJI_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 const REQUIRED_TWEMOJI_ASSETS: [&str; 4] = ["1f600.png", "2705.png", "274c.png", "26a0.png"];
 
-fn twemoji_is_complete(resources_dir: &Path) -> bool {
-    let assets = resources_dir.join("emoji/twemoji/assets/72x72");
+fn twemoji_is_complete(emoji_dir: &Path) -> bool {
+    let assets = emoji_dir.join("twemoji/assets/72x72");
     let has_required = REQUIRED_TWEMOJI_ASSETS.iter().all(|name| assets.join(name).is_file());
     let png_count = std::fs::read_dir(&assets)
         .ok()
@@ -316,19 +317,27 @@ fn twemoji_is_complete(resources_dir: &Path) -> bool {
 
 /// Installs or repairs Twemoji assets with bounded retries.
 pub async fn ensure_twemoji(resources_dir: &Path, proxy: Option<&str>) -> bool {
-    if twemoji_is_complete(resources_dir) {
+    let emoji_dir = resources_dir.join("emoji");
+    if twemoji_is_complete(&emoji_dir) {
         return true;
     }
     for attempt in 1..=TWEMOJI_MAX_ATTEMPTS {
-        let error = match download_and_extract_twemoji(resources_dir, proxy).await {
-            Ok(()) if twemoji_is_complete(resources_dir) => {
-                tracing::info!(attempt, "emoji 资源包初始化完成");
-                return true;
-            }
-            Ok(()) => "下载后资源校验失败".to_string(),
-            Err(error) => error,
+        if install_local_twemoji(&emoji_dir) {
+            tracing::info!("已从本地压缩包初始化 emoji 资源，无需下载");
+            return true;
+        }
+        tracing::info!(attempt, "正在下载 emoji 资源包，下载地址：{TWEMOJI_DOWNLOAD_URL}");
+        let Err(error) = download_and_extract_twemoji(&emoji_dir, proxy).await else {
+            tracing::info!(attempt, "emoji 资源包初始化完成");
+            return true;
         };
-        tracing::warn!(attempt, error = %error, "初始化 emoji 资源包失败");
+        tracing::warn!(attempt, "初始化 emoji 资源包失败：{error}");
+        if attempt == 1 {
+            tracing::warn!(
+                "可在配置文件中设置 HTTP 代理 network.httpProxy，或手动下载 {TWEMOJI_DOWNLOAD_URL} 并保存为 {}。重启后自动解压。",
+                emoji_dir.join(TWEMOJI_ARCHIVES[0]).display()
+            );
+        }
         if attempt < TWEMOJI_MAX_ATTEMPTS {
             tokio::time::sleep(std::time::Duration::from_secs(attempt as u64)).await;
         }
@@ -337,11 +346,26 @@ pub async fn ensure_twemoji(resources_dir: &Path, proxy: Option<&str>) -> bool {
     false
 }
 
-async fn download_and_extract_twemoji(resources_dir: &Path, proxy: Option<&str>) -> Result<(), String> {
-    let emoji_dir = resources_dir.join("emoji");
-    std::fs::create_dir_all(&emoji_dir).map_err(|e| format!("创建 {} 失败: {e}", emoji_dir.display()))?;
-    let zip_path = emoji_dir.join("twemoji.zip");
+fn install_local_twemoji(emoji_dir: &Path) -> bool {
+    for name in TWEMOJI_ARCHIVES {
+        let path = emoji_dir.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        tracing::info!("正在解压本地 emoji 资源包：{}", path.display());
+        let result = std::fs::File::open(&path)
+            .map_err(|e| format!("打开压缩包失败：{e}"))
+            .and_then(|file| extract_twemoji_zip(file, emoji_dir));
+        match result {
+            Ok(()) => return true,
+            Err(error) => tracing::warn!("本地 emoji 资源包 {} 不可用，已跳过：{error}", path.display()),
+        }
+    }
+    false
+}
 
+async fn download_and_extract_twemoji(emoji_dir: &Path, proxy: Option<&str>) -> Result<(), String> {
+    std::fs::create_dir_all(emoji_dir).map_err(|e| format!("创建 {} 失败: {e}", emoji_dir.display()))?;
     let mut builder = reqwest::Client::builder()
         .tls_backend_preconfigured((*crate::tls::reqwest_tls_config()).clone())
         .user_agent("curl/8.0 koipy/1.0")
@@ -362,46 +386,31 @@ async fn download_and_extract_twemoji(resources_dir: &Path, proxy: Option<&str>)
         .bytes()
         .await
         .map_err(|e| format!("读取 emoji 资源包失败: {e}"))?;
-    std::fs::write(&zip_path, &bytes).map_err(|e| format!("写入 {} 失败: {e}", zip_path.display()))?;
-
-    let result = extract_twemoji_zip(&zip_path, &emoji_dir).and_then(|()| {
-        if twemoji_is_complete(resources_dir) {
-            Ok(())
-        } else {
-            Err("解压后的 Twemoji 资源不完整".to_string())
-        }
-    });
-    let _ = std::fs::remove_file(&zip_path);
-    result
+    // Keep manual downloads intact even if they arrive during a request.
+    extract_twemoji_zip(std::io::Cursor::new(bytes), emoji_dir)
 }
 
-/// Extracts emoji assets from the Twemoji archive.
-fn extract_twemoji_zip(zip_path: &Path, emoji_dir: &Path) -> Result<(), String> {
-    let file = std::fs::File::open(zip_path).map_err(|e| format!("打开 zip 失败: {e}"))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("读取 zip 失败: {e}"))?;
+/// Extracts Twemoji assets from a local file or downloaded bytes.
+fn extract_twemoji_zip(reader: impl std::io::Read + std::io::Seek, emoji_dir: &Path) -> Result<(), String> {
+    let mut archive = zip::ZipArchive::new(reader).map_err(|e| format!("读取 zip 失败: {e}"))?;
     let target_root = emoji_dir.join("twemoji");
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|e| format!("读取 zip 条目失败: {e}"))?;
-        let name = entry.name().to_string();
-        let Some((_top, rest)) = name.split_once('/') else {
+        let Some((_, rest)) = entry.name().split_once('/') else {
             continue;
         };
-        if rest.is_empty() || rest.split('/').any(|seg| seg == "..") {
+        if entry.is_dir() || rest.contains(['\\', ':']) || rest.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
             continue;
         }
         let out = target_root.join(rest);
-        if entry.is_dir() {
-            std::fs::create_dir_all(&out).map_err(|e| format!("创建目录 {} 失败: {e}", out.display()))?;
-            continue;
-        }
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("创建目录 {} 失败: {e}", parent.display()))?;
         }
         let mut out_file = std::fs::File::create(&out).map_err(|e| format!("创建 {} 失败: {e}", out.display()))?;
         std::io::copy(&mut entry, &mut out_file).map_err(|e| format!("写入 {} 失败: {e}", out.display()))?;
     }
-    if !target_root.is_dir() {
-        return Err("解压后未找到 twemoji 目录".to_string());
+    if !twemoji_is_complete(emoji_dir) {
+        return Err("解压后的 Twemoji 资源不完整".to_string());
     }
     Ok(())
 }
@@ -500,10 +509,10 @@ mod tests {
     fn incomplete_twemoji_directory_is_rejected() {
         let dir = std::env::temp_dir().join(format!("koipy-emoji-incomplete-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("emoji/twemoji")).unwrap();
-        assert!(!twemoji_is_complete(&dir));
+        assert!(!twemoji_is_complete(&dir.join("emoji")));
         assert!(twemoji_is_complete(Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../resources"
+            "/../resources/emoji"
         ))));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -521,9 +530,46 @@ mod tests {
         for index in 0..MIN_TWEMOJI_ASSETS {
             std::fs::write(assets.join(format!("{index}.png")), b"asset").unwrap();
         }
-        assert!(twemoji_is_complete(&dir));
+        assert!(twemoji_is_complete(&dir.join("emoji")));
         assert!(ensure_twemoji(&dir, None).await);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_twemoji_archives_work_offline_and_survive_installation() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("koipy-emoji-local-{}", std::process::id()));
+        let emoji_dir = dir.join("emoji");
+        std::fs::create_dir_all(&emoji_dir).unwrap();
+        let path = emoji_dir.join("twemoji.zip");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let names = REQUIRED_TWEMOJI_ASSETS
+            .into_iter()
+            .map(String::from)
+            .chain((0..MIN_TWEMOJI_ASSETS).map(|i| format!("1f{i:04x}.png")));
+        for name in names {
+            writer
+                .start_file(format!("twemoji-14.0.2/assets/72x72/{name}"), options)
+                .unwrap();
+            writer.write_all(b"PNG").unwrap();
+        }
+        writer.finish().unwrap();
+        assert!(ensure_twemoji(&dir, Some("http://[invalid")).await);
+        assert!(path.is_file());
+        assert!(twemoji_is_complete(&emoji_dir));
+
+        let github_path = emoji_dir.join("twemoji-14.0.2.zip");
+        std::fs::rename(&path, &github_path).unwrap();
+        std::fs::write(&path, b"incomplete download").unwrap();
+        std::fs::remove_file(emoji_dir.join("twemoji/assets/72x72/2705.png")).unwrap();
+        assert!(!twemoji_is_complete(&emoji_dir));
+        assert!(ensure_twemoji(&dir, Some("http://[invalid")).await);
+        assert!(github_path.is_file());
+        assert_eq!(std::fs::read(&path).unwrap(), b"incomplete download");
+        assert!(twemoji_is_complete(&emoji_dir));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Checks that extraction removes the archive's enclosing directory.
@@ -547,7 +593,8 @@ mod tests {
 
         let emoji_dir = dir.join("emoji");
         std::fs::create_dir_all(&emoji_dir).unwrap();
-        extract_twemoji_zip(&zip_path, &emoji_dir).unwrap();
+        let error = extract_twemoji_zip(std::fs::File::open(&zip_path).unwrap(), &emoji_dir).unwrap_err();
+        assert!(error.contains("不完整"));
         assert!(
             emoji_dir
                 .join("twemoji")
