@@ -1,3 +1,4 @@
+# 此配置模板面向中文用户，始终使用中文书写
 # 文档地址，有疑问先看文档：https://koipy.gitbook.io/koipy
 license: "YOUR_LICENSE_CODE" # 激活码，必填，否则无法使用。
 admin: # 管理员，可以不填，不填删掉。首次启动自动设置管理员。
@@ -56,7 +57,7 @@ bot:
       enable: true
       pin: false # 不固定指令时，相当于隐藏指令，只有你自己知道
 image:
-  cornerRadius: 24 # Set to zero for square corners.
+  cornerRadius: 24 # 图片圆角半径，单位为像素，设为 0 时使用直角。
   speedFormat: "byte/decimal" # 速度结果绘图格式，共有以下可用值： ["byte/binary", "byte/decimal", "bit/binary", "bit/decimal"] 具体解释请查看文档
   color: # 颜色配置
     background: # 背景颜色
@@ -221,8 +222,8 @@ image:
     source: TwemojiLocalSource
   endColorsSwitch: false
   font: ./resources/alibaba-Regular.otf #字体路径
-  fontOffsetY: 0 # Shift centered text in pixels, positive downward.
-  emojiOffsetY: 0 # Shift centered emoji independently in pixels, positive downward.
+  fontOffsetY: 0 # 文字居中后的垂直偏移量，单位为像素，正值向下，负值向上。
+  emojiOffsetY: 0 # 表情符号居中后的垂直偏移量，独立于文字，单位为像素，正值向下，负值向上。
   invert: false # 是否将图片取反色，与透明度模式不兼容，开启此项透明度将失效
   save: true # 是否保存图片到本地，设置为false时，图片将不会保存到本地，默认保存到本地备份(true)
   pixelThreshold: 2500x3500 # 图片像素阈值，超过阈值则发送原图，否则发送压缩图片，发送压缩图有助于让TG客户端自动下载图片以提升视觉体验。格式：宽的像素x高的像素，例如：2500x3500
@@ -336,15 +337,15 @@ scriptConfig:
 #      content: "YOUR_GEOIP_SCRIPT" # 默认的GEOIP脚本参见 https://github.com/AirportR/miaospeed/blob/master/engine/embeded/default_geoip.js
 slaveConfig: # 后端配置
   healthCheck: # checkslave 后端健康检查配置
-    numSamples: 10 # TCP samples per backend.
-    concurrency: 16 # Maximum number of concurrent checks.
-    sampleInterval: 100 # Time between TCP samples in milliseconds.
-    connectTimeout: 3000 # TCP and WebSocket connection timeout in milliseconds.
-    pingTimeout: 10000 # Ping response timeout in milliseconds.
-    pingRetries: 1 # Retry transient failures with reduced concurrency.
-    maxConsecutiveFailures: 3 # Stop TCP sampling after this many consecutive failures.
-    cacheTime: 60 # Cache lifetime in seconds, or zero to disable caching and hiding.
-    failureThreshold: 2 # Consecutive failed rounds before hiding a backend.
+    numSamples: 10 # 每个后端的 TCP 采样次数。
+    concurrency: 16 # 同时进行的健康检查数上限。
+    sampleInterval: 100 # 两次 TCP 采样之间的间隔，单位为毫秒。
+    connectTimeout: 3000 # TCP 和 WebSocket 的连接超时时间，单位为毫秒。
+    pingTimeout: 10000 # 等待 Ping 响应的超时时间，单位为毫秒。
+    pingRetries: 1 # 遇到临时故障时，降低并发数后重试的次数。
+    maxConsecutiveFailures: 3 # 连续失败达到此次数后，停止对该后端进行 TCP 采样。
+    cacheTime: 60 # 健康检查结果的缓存时间，单位为秒，设为 0 时禁用缓存和后端自动隐藏。
+    failureThreshold: 2 # 开启自动隐藏后，后端连续检查失败达到此轮数时将被隐藏。
     showStatusStyle: "default" # 在后端选择页面展示状态的样式，共有以下可用值： ["emoji", "number", "default"]，分别代表：展示emoji、展示延迟、不展示，默认default不展示
     autoHideOnFailure: false # 健康检查失败时是否自动隐藏后端，默认false。
   showID: true # 是否在选择后端页面展示slaveid
