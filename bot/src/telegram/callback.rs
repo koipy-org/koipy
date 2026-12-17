@@ -39,6 +39,13 @@ macro_rules! lang_or {
     };
 }
 
+fn panel_handler(route: &CallbackRoute) -> Option<crate::command::Handler> {
+    match route {
+        CallbackRoute::LicenseAbout => Some(crate::command::impls::info::about),
+        _ => None,
+    }
+}
+
 /// 处理一条 callback 更新。返回 `Ok(true)` 仅在要求进程退出时（当前无此路由）。
 pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: CallbackQuery) -> Result<bool> {
     let route = crate::query::router::route(query.data());
@@ -149,6 +156,14 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
                 warn!(%error,"Rule callback failed");
             }
         });
+        return Ok(false);
+    }
+    if let (Some(handler), Some(msg)) = (panel_handler(&route), message.as_ref()) {
+        let _ = query.answer().send().await;
+        let ops = super::ops::TelegramOps::new(client.clone(), super::resolve_parse_mode(&config));
+        for action in handler(&super::context_from_message(msg), state) {
+            super::send_action(&ops, state, client, msg, action).await?;
+        }
         return Ok(false);
     }
     let selection_key = message.as_ref().map(selection_cache_key);
@@ -334,7 +349,6 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
             apply_preset_and_submit(client, state, msg, key, None, &["TEST_HIJACK_DETECTION"], false).await
         }
         (CallbackRoute::ScriptOk, Some(msg), Some(key)) => submit_from_cache(client, state, msg, key).await,
-        (CallbackRoute::LicenseAbout, Some(_msg), _) => Ok(()),
         (CallbackRoute::SpeedRealtimeToggle, Some(msg), _) => {
             let sender_id = query.sender_id().bare_id().unwrap_or_default();
             if !crate::filters::is_user_actor(&state.config().user, sender_id, None) {
@@ -1221,6 +1235,34 @@ async fn edit_or_reply(
 mod tests {
     use super::*;
     use crate::miaospeed::task_types::{Task, TaskRequest};
+
+    #[test]
+    fn panel_about_button_matches_about_command() {
+        use crate::command::impls::info;
+        use crate::command::{Action, MessageContext};
+        let state = AppState::new(Default::default(), crate::state::builtin_language());
+        let mut ctx = MessageContext {
+            chat_id: 1,
+            sender_id: Some(1),
+            sender_username: None,
+            message_id: 2,
+            text: "/panel".into(),
+            chat_kind: ChatKind::Private,
+            reply_to_message_id: None,
+            reply_to_sender_id: None,
+            replies_to_bot: false,
+            reply_text: None,
+        };
+        let actions = info::panel(&ctx, &state);
+        let [Action::ReplyKeyboard { buttons, .. }] = actions.as_slice() else {
+            panic!("Expected a panel keyboard");
+        };
+        let route = crate::query::router::route(buttons[0][0].callback_data.as_bytes());
+        let handler = panel_handler(&route).expect("Missing panel about handler");
+        let reply = handler(&ctx, &state);
+        ctx.text = "/about".into();
+        assert_eq!(reply, info::about(&ctx, &state));
+    }
 
     #[test]
     fn rule_menu_requires_the_original_author_and_current_permissions() {
