@@ -459,3 +459,61 @@ async fn ping_rejects_empty_results_and_separates_deadlines() {
         .await;
     assert_eq!(result.error, "connect_timeout");
 }
+
+#[tokio::test]
+async fn consecutive_tasks_wait_for_the_peer_close_on_both_ip_families() {
+    use tokio::time::{Duration, timeout};
+    for bind in ["127.0.0.1:0", "[::1]:0"] {
+        let listener = match TcpListener::bind(bind).await {
+            Ok(listener) => listener,
+            Err(e) if bind.starts_with('[') && e.kind() == std::io::ErrorKind::AddrNotAvailable => continue,
+            Err(e) => panic!("loopback bind failed: {e}"),
+        };
+        let address = listener.local_addr().unwrap();
+        let registry = Arc::new(ConnectionRegistry::isolated());
+        for _ in 0..20 {
+            let mut slave = loopback_slave(address.port());
+            slave.address = Some(address.to_string());
+            let mut client = MiaoSpeedClient::new(
+                slave,
+                ping_request(),
+                vec![json!({"name":"n1"})],
+                BackendRunMetadata { index: 0, total: 1 },
+            )
+            .unwrap();
+            let task_registry = registry.clone();
+            let mut task = tokio::spawn(async move { client.start("repeat", &task_registry, None, &FakeLang).await });
+            timeout(Duration::from_secs(5), async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                assert!(matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+                socket.send(Message::text(result_frame("v1"))).await.unwrap();
+                assert!(matches!(socket.next().await, Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == 1001));
+                assert!(timeout(Duration::from_millis(5), &mut task).await.is_err());
+                socket.flush().await.unwrap();
+                let result = task.await.unwrap();
+                assert!(result.data.get("error").is_none(), "{:?}", result.data);
+                assert!(registry.is_empty());
+            }).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn stop_during_upgrade_cancels_all_attempts() {
+    use tokio::time::{Duration, timeout};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry = Arc::new(ConnectionRegistry::isolated());
+    let task_registry = registry.clone();
+    let mut client = make_client(listener.local_addr().unwrap().port());
+    let task = tokio::spawn(async move { client.start("stalled", &task_registry, None, &FakeLang).await });
+    let (_stream, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(registry.stop("stalled", 0).is_empty());
+    let result = timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    assert_eq!(result.data["error"], FakeLang.ws_conn_err5());
+    assert!(registry.is_empty());
+    assert!(timeout(Duration::from_secs(1), listener.accept()).await.is_err());
+}

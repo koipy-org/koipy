@@ -2,6 +2,13 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+
+use rand::Rng;
+use tokio::net::TcpStream;
+use tokio::time::Instant;
+use tokio_tungstenite::MaybeTlsStream;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, SignatureVerificationAlgorithm, UnixTime};
@@ -618,16 +625,34 @@ pub fn build_client_config(spec: &SslContextSpec) -> Result<ClientConfig> {
 // ---------------------------------------------------------------------------
 
 /// Direct WebSocket transport for Miaospeed requests.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MiaoSpeedWsTransport {
+    proxy: Option<String>,
     pub endpoint: MiaoSpeedEndpoint,
     pub tls_config: MiaoSpeedTlsConfig,
     pub ws_scheme: String,
     pub ssl_param: SslParam,
 }
 
+impl std::fmt::Debug for MiaoSpeedWsTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MiaoSpeedWsTransport")
+            .field("scheme", &self.ws_scheme)
+            .field("port", &self.endpoint.port)
+            .field("proxy_enabled", &self.proxy.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl MiaoSpeedWsTransport {
     pub fn from_slave(slave: &MiaoSpeedSlave) -> Result<Self> {
+        let proxy = slave
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .or_else(|| std::env::var("KOIPY_HTTP_PROXY").ok().filter(|v| !v.trim().is_empty()));
         let endpoint = MiaoSpeedEndpoint::from_slave(slave)?;
         let tls_config = MiaoSpeedTlsConfig::from_slave(slave);
         let factory = MiaoSpeedSslContextFactory {
@@ -637,6 +662,7 @@ impl MiaoSpeedWsTransport {
         let ws_scheme = factory.scheme().to_string();
         let ssl_param = factory.create_ssl_param()?;
         Ok(Self {
+            proxy,
             endpoint,
             tls_config,
             ws_scheme,
@@ -764,8 +790,11 @@ impl MiaoSpeedTransport {
 
     /// Opens a connection to the configured endpoint.
     pub async fn open(&self, headers: &[(String, String)]) -> Result<TaskSocket> {
-        self.open_with_timeout(headers, std::time::Duration::from_secs(15))
-            .await
+        let timeout = Duration::from_secs(15);
+        match self {
+            Self::Ws(t) => t.dial(headers, timeout, true).await,
+            Self::Reverse(_) => self.open_with_timeout(headers, timeout).await,
+        }
     }
 
     pub async fn open_with_timeout(
@@ -774,15 +803,7 @@ impl MiaoSpeedTransport {
         timeout: std::time::Duration,
     ) -> Result<TaskSocket> {
         match self {
-            MiaoSpeedTransport::Ws(t) => {
-                // 从配置获取 HTTP 代理
-                let proxy = std::env::var("KOIPY_HTTP_PROXY").ok();
-                let url = t.url();
-                let socket = tokio::time::timeout(timeout, dial_ws(&url, &t.ssl_param, headers, proxy.as_deref()))
-                    .await
-                    .map_err(|_| Error::Transport(format!("WebSocket connection timed out after {timeout:?}")))??;
-                Ok(TaskSocket::Dialed(Box::new(socket)))
-            }
+            MiaoSpeedTransport::Ws(t) => t.dial(headers, timeout, false).await,
             MiaoSpeedTransport::Reverse(t) => {
                 let lease = crate::miaospeed::reverse_pool::global_pool()
                     .acquire(&t.slave_id, crate::miaospeed::reverse_pool::ACQUIRE_TIMEOUT)
@@ -908,7 +929,7 @@ impl TaskSocket {
     pub async fn finish_clean(self) {
         match self {
             TaskSocket::Dialed(ws) => {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), close_dialed(*ws)).await;
+                close_dialed(*ws).await;
             }
             TaskSocket::Reverse(mut lease) => lease.release(),
         }
@@ -920,7 +941,7 @@ impl TaskSocket {
     pub async fn abort(self) {
         match self {
             TaskSocket::Dialed(ws) => {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), close_dialed(*ws)).await;
+                close_dialed(*ws).await;
             }
             TaskSocket::Reverse(mut lease) => {
                 lease
@@ -932,18 +953,27 @@ impl TaskSocket {
 }
 
 /// Closes an outgoing connection.
-async fn close_dialed(mut ws: WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>) {
-    use futures_util::SinkExt;
-    let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame {
-        code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away,
-        reason: "(EOF)The connection is closed by the peer.".into(),
+async fn close_dialed(mut ws: WebSocketStream<MaybeTlsStream<TcpStream>>) {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    let close = async {
+        ws.close(Some(CloseFrame {
+            code: CloseCode::Away,
+            reason: "(EOF)The connection is closed by the peer.".into(),
+        }))
+        .await?;
+        while let Some(frame) = ws.next().await {
+            if matches!(frame?, Message::Close(_)) {
+                break;
+            }
+        }
+        Ok::<_, WsError>(())
     };
-    if ws
-        .send(tokio_tungstenite::tungstenite::Message::Close(Some(frame)))
-        .await
-        .is_ok()
-    {
-        let _ = ws.close(None).await;
+    match tokio::time::timeout(Duration::from_secs(2), close).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::debug!(%error, "Backend WebSocket close failed"),
+        Err(_) => tracing::debug!("Backend WebSocket close timed out"),
     }
 }
 
@@ -960,212 +990,337 @@ pub fn create_miaospeed_transport(slave: &MiaoSpeedSlave) -> Result<MiaoSpeedTra
     }
 }
 
-async fn http_connect_tunnel(
-    proxy_addr: &str,
-    target_host: &str,
-    target_port: u16,
-    auth: Option<(&str, &str)>,
-) -> Result<tokio::net::TcpStream> {
+struct DialFailure {
+    error: Error,
+    transient: bool,
+}
+
+impl From<Error> for DialFailure {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            transient: false,
+        }
+    }
+}
+
+struct DialAttempt {
+    deadline: Instant,
+    timeout: Duration,
+    number: u8,
+}
+
+impl DialAttempt {
+    async fn stage<T, E: Into<WsError>>(
+        &self,
+        stage: &'static str,
+        operation: impl Future<Output = std::result::Result<T, E>>,
+    ) -> std::result::Result<T, DialFailure> {
+        use std::io::ErrorKind;
+        let start = Instant::now();
+        let result = tokio::time::timeout_at(self.deadline, operation).await;
+        tracing::debug!(
+            stage,
+            attempt = self.number,
+            elapsed_ms = start.elapsed().as_millis(),
+            success = matches!(&result, Ok(Ok(_))),
+            "Backend connection stage finished"
+        );
+        match result {
+            Ok(Ok(value)) => Ok(value),
+            Err(_) => Err(DialFailure {
+                error: Error::Transport(format!(
+                    "{stage} timed out after {:?} (total connection budget)",
+                    self.timeout
+                )),
+                transient: true,
+            }),
+            Ok(Err(err)) => {
+                let err = err.into();
+                let transient = match &err {
+                    WsError::Io(e) => matches!(
+                        e.kind(),
+                        ErrorKind::TimedOut
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                            | ErrorKind::UnexpectedEof
+                    ),
+                    WsError::Protocol(tokio_tungstenite::tungstenite::error::ProtocolError::HandshakeIncomplete) => {
+                        true
+                    }
+                    _ => false,
+                };
+                Err(DialFailure {
+                    error: Error::Transport(format!("{stage} failed: {err}")),
+                    transient,
+                })
+            }
+        }
+    }
+}
+
+impl MiaoSpeedWsTransport {
+    async fn dial(&self, headers: &[(String, String)], timeout: Duration, retry: bool) -> Result<TaskSocket> {
+        let mut number = 1;
+        loop {
+            let attempt = DialAttempt {
+                deadline: Instant::now() + timeout,
+                timeout,
+                number,
+            };
+            match self.dial_once(headers, &attempt).await {
+                Ok(socket) => return Ok(socket),
+                Err(failure) if retry && number == 1 && failure.transient => {
+                    let delay_ms = rand::thread_rng().gen_range(300..=800);
+                    tracing::warn!(error = %failure.error, port = self.port(), delay_ms, "Retrying backend connection");
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    number += 1;
+                }
+                Err(failure) => return Err(failure.error),
+            }
+        }
+    }
+
+    async fn dial_once(
+        &self,
+        headers: &[(String, String)],
+        attempt: &DialAttempt,
+    ) -> std::result::Result<TaskSocket, DialFailure> {
+        use tokio_tungstenite::tungstenite::{
+            client::IntoClientRequest,
+            http::{HeaderName, HeaderValue},
+        };
+
+        let mut request = self
+            .url()
+            .into_client_request()
+            .map_err(|e| Error::Transport(format!("invalid ws request: {e}")))?;
+        for (name, value) in headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|e| Error::Transport(format!("invalid header name: {e}")))?;
+            let value =
+                HeaderValue::from_str(value).map_err(|e| Error::Transport(format!("invalid header value: {e}")))?;
+            request.headers_mut().insert(name, value);
+        }
+        let port = u16::try_from(self.port())
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| Error::Transport("invalid backend port".into()))?;
+        let proxy = self
+            .proxy
+            .as_deref()
+            .map(|raw| {
+                url::Url::parse(raw.trim())
+                    .ok()
+                    .filter(|url| url.scheme() == "http" && url.host().is_some())
+                    .ok_or_else(|| Error::Transport("invalid HTTP proxy URL".into()))
+            })
+            .transpose()?;
+        let (host, dial_port) = match &proxy {
+            Some(url) => (
+                url.host_str().unwrap_or_default().trim_matches(['[', ']']),
+                url.port().unwrap_or(80),
+            ),
+            None => (self.endpoint.host.as_str(), port),
+        };
+        let addresses = attempt
+            .stage("DNS lookup", tokio::net::lookup_host((host, dial_port)))
+            .await?
+            .collect::<Vec<_>>();
+        tracing::debug!(
+            attempt = attempt.number,
+            port = dial_port,
+            proxy = proxy.is_some(),
+            ipv4 = addresses.iter().filter(|addr| addr.is_ipv4()).count(),
+            ipv6 = addresses.iter().filter(|addr| addr.is_ipv6()).count(),
+            "Connecting to backend endpoint"
+        );
+        let mut tcp = attempt
+            .stage("TCP connect", TcpStream::connect(addresses.as_slice()))
+            .await?;
+        if let Ok(peer) = tcp.peer_addr() {
+            tracing::debug!(
+                ipv4 = peer.is_ipv4(),
+                port = peer.port(),
+                proxy = proxy.is_some(),
+                attempt = attempt.number,
+                "Connected to backend endpoint"
+            );
+        }
+        if let Some(proxy) = proxy {
+            let target = format!("{}:{port}", self.host());
+            attempt
+                .stage("HTTP CONNECT", http_connect_tunnel(&mut tcp, &target, &proxy))
+                .await?;
+        }
+        let stream = if self.ws_scheme == "wss" {
+            let config = match &self.ssl_param {
+                SslParam::Off => build_client_config(&SslContextSpec {
+                    verify_disabled: true,
+                    ..Default::default()
+                })?,
+                SslParam::Context(spec) => build_client_config(spec)?,
+            };
+            let name = ServerName::try_from(self.endpoint.host.clone())
+                .map_err(|_| Error::Transport("invalid TLS server name".into()))?;
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+            MaybeTlsStream::Rustls(attempt.stage("TLS handshake", connector.connect(name, tcp)).await?)
+        } else {
+            MaybeTlsStream::Plain(tcp)
+        };
+        let (socket, _) = attempt
+            .stage("WebSocket handshake", tokio_tungstenite::client_async(request, stream))
+            .await?;
+        Ok(TaskSocket::Dialed(Box::new(socket)))
+    }
+}
+
+async fn http_connect_tunnel(stream: &mut TcpStream, target: &str, proxy: &url::Url) -> std::io::Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use percent_encoding::percent_decode_str;
+    use std::io::{Error, ErrorKind};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let mut stream = tokio::net::TcpStream::connect(proxy_addr)
-        .await
-        .map_err(|e| Error::Transport(format!("proxy connect failed: {}", e)))?;
-
-    let mut request = format!(
-        "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\nConnection: keep-alive\r\n",
-        target_host, target_port, target_host, target_port
-    );
-
-    if let Some((username, password)) = auth {
-        let auth_str = format!("{}:{}", username, password);
-        let encoded = base64_encode(&auth_str);
-        request.push_str(&format!("Proxy-Authorization: Basic {}\r\n", encoded));
+    let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
+    if !proxy.username().is_empty() {
+        let credentials = format!("{}:{}", proxy.username(), proxy.password().unwrap_or_default());
+        let encoded = STANDARD.encode(percent_decode_str(&credentials).collect::<Vec<_>>());
+        request.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
     }
-
     request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    let mut response = Vec::new();
+    let mut buf = [0; 1024];
+    while !response.ends_with(b"\r\n\r\n") {
+        if response.len() >= 16384 {
+            return Err(Error::new(ErrorKind::InvalidData, "proxy headers too large"));
+        }
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            return Err(Error::new(ErrorKind::UnexpectedEof, "proxy closed connection"));
+        }
+        response.extend_from_slice(&buf[..n]);
+    }
+    let response = String::from_utf8_lossy(&response);
+    let mut fields = response.lines().next().unwrap_or_default().split_ascii_whitespace();
+    if !matches!(fields.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+        return Err(Error::new(ErrorKind::InvalidData, "invalid proxy response"));
+    }
+    match fields.next().and_then(|s| s.parse::<u16>().ok()) {
+        Some(200..=299) => Ok(()),
+        Some(status) => Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!("proxy returned HTTP {status}"),
+        )),
+        None => Err(Error::new(ErrorKind::InvalidData, "invalid proxy status")),
+    }
+}
 
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|e| Error::Transport(format!("send CONNECT failed: {}", e)))?;
-    stream
-        .flush()
-        .await
-        .map_err(|e| Error::Transport(format!("flush failed: {}", e)))?;
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    let mut buf = vec![0u8; 1024];
-    let n = stream
-        .read(&mut buf)
-        .await
-        .map_err(|e| Error::Transport(format!("read response failed: {}", e)))?;
+    use super::*;
+    use tokio::net::TcpListener;
 
-    if n == 0 {
-        return Err(Error::Transport("proxy closed connection".to_string()));
+    #[tokio::test]
+    async fn retries_a_stalled_upgrade_once_before_sending() {
+        use futures_util::StreamExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = MiaoSpeedWsTransport::from_slave(&MiaoSpeedSlave {
+            address: Some(listener.local_addr().unwrap().to_string()),
+            tls: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let (_stalled, _) = listener.accept().await.unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("request"));
+            assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+        });
+        let mut socket = transport.dial(&[], Duration::from_millis(300), true).await.unwrap();
+        socket.send_text("request".into()).await.unwrap();
+        socket.finish_clean().await;
+        server.await.unwrap();
     }
 
-    let response = String::from_utf8_lossy(&buf[..n]);
-    let status_line = response.lines().next().unwrap_or("");
-
-    if !status_line.contains("200") && !status_line.contains("201") {
-        return Err(Error::Transport(format!("proxy rejected: {}", status_line)));
-    }
-
-    if !response.contains("\r\n\r\n") {
-        let mut temp_buf = [0u8; 512];
-        loop {
-            let n = stream
-                .read(&mut temp_buf)
+    #[tokio::test]
+    async fn identifies_stalled_tls_and_websocket_handshakes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for (tls, stage) in [(true, "TLS handshake"), (false, "WebSocket handshake")] {
+            let transport = create_miaospeed_transport(&MiaoSpeedSlave {
+                address: Some(listener.local_addr().unwrap().to_string()),
+                tls,
+                skipCertVerify: true,
+                ..Default::default()
+            })
+            .unwrap();
+            let error = transport
+                .open_with_timeout(&[], Duration::from_millis(250))
                 .await
-                .map_err(|e| Error::Transport(format!("read headers failed: {}", e)))?;
-            if n == 0 {
-                break;
-            }
-            if String::from_utf8_lossy(&temp_buf[..n]).contains("\r\n\r\n") {
-                break;
-            }
+                .unwrap_err();
+            assert!(error.to_string().contains(&format!("{stage} timed out")), "{error}");
         }
     }
 
-    Ok(stream)
-}
-
-/// Base64 编码（用于代理认证）
-fn base64_encode(input: &str) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let input = input.as_bytes();
-    let mut output = String::new();
-
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
-
-        let c0 = (b0 >> 2) & 0x3f;
-        let c1 = ((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0f);
-        let c2 = ((b1 & 0x0f) << 2) | ((b2 >> 6) & 0x03);
-        let c3 = b2 & 0x3f;
-
-        output.push(ALPHABET[c0 as usize] as char);
-        output.push(ALPHABET[c1 as usize] as char);
-
-        if chunk.len() > 1 {
-            output.push(ALPHABET[c2 as usize] as char);
-        } else {
-            output.push('=');
-        }
-
-        if chunk.len() > 2 {
-            output.push(ALPHABET[c3 as usize] as char);
-        } else {
-            output.push('=');
-        }
+    #[tokio::test]
+    async fn rejected_upgrade_does_not_retry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = create_miaospeed_transport(&MiaoSpeedSlave {
+            address: Some(listener.local_addr().unwrap().to_string()),
+            tls: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let (_, result) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(server, transport.open(&[]))
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().to_string().contains("403"));
     }
 
-    output
-}
-
-async fn dial_ws(
-    url: &str,
-    ssl_param: &SslParam,
-    headers: &[(String, String)],
-    proxy_url: Option<&str>,
-) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-
-    // 如果需要通过代理连接，先建立隧道
-    if let Some(proxy) = proxy_url {
-        // 解析 URL 获取目标主机和端口
-        let parsed = url::Url::parse(url).map_err(|e| Error::Transport(format!("invalid ws url: {}", e)))?;
-        let target_host = parsed
-            .host_str()
-            .ok_or_else(|| Error::Transport("missing host in ws url".to_string()))?;
-        let target_port = parsed
-            .port()
-            .unwrap_or(if url.starts_with("wss://") { 443 } else { 80 });
-
-        // 解析代理 URL 获取代理地址和认证信息
-        let proxy_parsed = url::Url::parse(proxy).map_err(|e| Error::Transport(format!("invalid proxy url: {}", e)))?;
-        let proxy_host = proxy_parsed
-            .host_str()
-            .ok_or_else(|| Error::Transport("missing host in proxy url".to_string()))?;
-        let proxy_port = proxy_parsed
-            .port()
-            .ok_or_else(|| Error::Transport("missing port in proxy url".to_string()))?;
-        let proxy_addr = format!("{}:{}", proxy_host, proxy_port);
-
-        let auth = if proxy_parsed.username().is_empty() {
-            None
-        } else {
-            Some((proxy_parsed.username(), proxy_parsed.password().unwrap_or("")))
-        };
-
-        // 建立 HTTP CONNECT 隧道
-        let _tcp_stream = http_connect_tunnel(&proxy_addr, target_host, target_port, auth).await?;
-
-        // The WebSocket handshake opens a separate connection instead of reusing the tunnel.
-        let mut request = url
-            .into_client_request()
-            .map_err(|e| Error::Transport(format!("invalid ws request: {e}")))?;
-        for (name, value) in headers {
-            let header_name = tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes())
-                .map_err(|e| Error::Transport(format!("invalid header name: {e}")))?;
-            let header_value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(value)
-                .map_err(|e| Error::Transport(format!("invalid header value: {e}")))?;
-            request.headers_mut().insert(header_name, header_value);
-        }
-
-        let connector = match (url.starts_with("wss://"), ssl_param) {
-            (false, _) => None,
-            (true, SslParam::Off) => {
-                let config = build_client_config(&SslContextSpec {
-                    verify_disabled: true,
-                    ..Default::default()
-                })?;
-                Some(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
+    #[tokio::test]
+    async fn websocket_uses_the_authenticated_connect_tunnel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = create_miaospeed_transport(&MiaoSpeedSlave {
+            address: Some("backend.invalid:443".into()),
+            proxy: Some(format!("http://user:pass@{}", proxy.local_addr().unwrap())),
+            tls: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
             }
-            (true, SslParam::Context(spec)) => {
-                let config = build_client_config(spec)?;
-                Some(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
-            }
-        };
-
-        // 使用已建立的 TCP 流进行 WebSocket 连接
-        let (stream, _response) = tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
-            .await
-            .map_err(|e| Error::Transport(format!("ws connect failed: {e}")))?;
-        Ok(stream)
-    } else {
-        // 无代理，直接连接
-        let mut request = url
-            .into_client_request()
-            .map_err(|e| Error::Transport(format!("invalid ws request: {e}")))?;
-        for (name, value) in headers {
-            let header_name = tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes())
-                .map_err(|e| Error::Transport(format!("invalid header name: {e}")))?;
-            let header_value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(value)
-                .map_err(|e| Error::Transport(format!("invalid header value: {e}")))?;
-            request.headers_mut().insert(header_name, header_value);
-        }
-
-        let connector = match (url.starts_with("wss://"), ssl_param) {
-            (false, _) => None,
-            (true, SslParam::Off) => {
-                let config = build_client_config(&SslContextSpec {
-                    verify_disabled: true,
-                    ..Default::default()
-                })?;
-                Some(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
-            }
-            (true, SslParam::Context(spec)) => {
-                let config = build_client_config(spec)?;
-                Some(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
-            }
-        };
-
-        let (stream, _response) = tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
-            .await
-            .map_err(|e| Error::Transport(format!("ws connect failed: {e}")))?;
-        Ok(stream)
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.starts_with("CONNECT backend.invalid:443 HTTP/1.1\r\n"));
+            assert!(request.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r").await.unwrap();
+            tokio::task::yield_now().await;
+            stream.write_all(b"\n").await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap();
+        });
+        let _socket = transport.open_with_timeout(&[], Duration::from_secs(2)).await.unwrap();
+        server.await.unwrap();
     }
 }
