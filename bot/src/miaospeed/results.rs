@@ -146,7 +146,7 @@ fn joined_values(value: &Value) -> String {
 }
 
 /// Collects partial results until the backend finishes.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ResultAccumulator {
     request: ProtocolRequest,
     nodes: Vec<Value>,

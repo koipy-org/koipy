@@ -790,10 +790,12 @@ impl MiaoSpeedTransport {
 
     /// Opens a connection to the configured endpoint.
     pub async fn open(&self, headers: &[(String, String)]) -> Result<TaskSocket> {
-        let timeout = Duration::from_secs(15);
         match self {
-            Self::Ws(t) => t.dial(headers, timeout, true).await,
-            Self::Reverse(_) => self.open_with_timeout(headers, timeout).await,
+            Self::Ws(t) => t.dial(headers, Duration::from_secs(15), true).await,
+            Self::Reverse(_) => {
+                self.open_with_timeout(headers, super::reverse_pool::ACQUIRE_TIMEOUT)
+                    .await
+            }
         }
     }
 
@@ -806,7 +808,7 @@ impl MiaoSpeedTransport {
             MiaoSpeedTransport::Ws(t) => t.dial(headers, timeout, false).await,
             MiaoSpeedTransport::Reverse(t) => {
                 let lease = crate::miaospeed::reverse_pool::global_pool()
-                    .acquire(&t.slave_id, crate::miaospeed::reverse_pool::ACQUIRE_TIMEOUT)
+                    .acquire(&t.slave_id, timeout)
                     .await
                     .map_err(|e| Error::Transport(e.to_string()))?;
                 Ok(TaskSocket::Reverse(Box::new(lease)))

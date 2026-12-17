@@ -253,3 +253,154 @@ async fn a_dropped_lease_does_not_return_the_connection_to_the_pool() {
 
     endpoint.stop().await;
 }
+
+#[tokio::test]
+async fn active_leases_count_towards_both_capacity_limits() {
+    let pool = std::sync::Arc::new(ReversePool::new(1, Some(1)));
+    let endpoint = ReverseEndpoint::new(pool.clone());
+    let port = endpoint.start(endpoint_config(1)).await.unwrap();
+    let (_ws, _) = dial_and_handshake(port, "capacity-first", TOKEN).await;
+    let mut lease = pool.acquire(BACKEND, Duration::from_secs(2)).await.unwrap();
+    pool.register("other");
+    assert_eq!(pool.connected_count(BACKEND), 1);
+    assert_eq!(pool.idle_count(BACKEND), 0);
+    assert!(!pool.can_accept(BACKEND));
+    assert!(!pool.can_accept("other"));
+    let (mut extra, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/"))
+        .await
+        .unwrap();
+    extra
+        .send(Message::text(hello_frame("capacity-extra", TOKEN).0.to_string()))
+        .await
+        .unwrap();
+    assert!(read_error(&mut extra).await.contains("too many"));
+    lease.release();
+    assert_eq!(pool.idle_count(BACKEND), 1);
+    endpoint.stop().await;
+}
+
+#[tokio::test]
+async fn replacement_invalidates_old_leases_and_pending_handshakes() {
+    let pool = std::sync::Arc::new(ReversePool::new(1, None));
+    let endpoint = ReverseEndpoint::new(pool.clone());
+    let port = endpoint.start(endpoint_config(1)).await.unwrap();
+    let (_ws, _) = dial_and_handshake(port, "reload-first", TOKEN).await;
+    let mut old = pool.acquire(BACKEND, Duration::from_secs(2)).await.unwrap();
+    let (mut pending, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/"))
+        .await
+        .unwrap();
+    endpoint.stop().await;
+    assert!(!old.session().alive());
+    assert!(!matches!(pending.next().await, Some(Ok(Message::Text(_)))));
+    let mut config = endpoint_config(2);
+    config.token = "rotated".into();
+    config.listen = format!("127.0.0.1:{port}");
+    endpoint.start(config).await.unwrap();
+    let (_current, _) = dial_and_handshake(port, "reload-second", "rotated").await;
+    let mut current = pool.acquire(BACKEND, Duration::from_secs(2)).await.unwrap();
+    old.release();
+    assert_eq!(pool.demand_of(BACKEND), 1);
+    assert_eq!(pool.idle_count(BACKEND), 0);
+    current.release();
+    assert_eq!(pool.connected_count(BACKEND), 1);
+    endpoint.stop().await;
+}
+
+async fn control(port: u16, nonce: &str) -> BackendSocket {
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/"))
+        .await
+        .unwrap();
+    let mut hello = hello_frame(nonce, TOKEN).0;
+    hello["Role"] = json!("control");
+    ws.send(Message::text(hello.to_string())).await.unwrap();
+    assert_eq!(read_ack(&mut ws).await.Pool, 0);
+    ws
+}
+
+async fn read_scale(ws: &mut BackendSocket) -> Value {
+    let frame = tokio::time::timeout(Duration::from_secs(7), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let value: Value = serde_json::from_str(&frame.into_text().unwrap()).unwrap();
+    assert_eq!(value["Type"], "scale");
+    value
+}
+
+#[tokio::test]
+async fn control_resyncs_and_retries_with_distinct_sequences() {
+    let pool = std::sync::Arc::new(ReversePool::new(1, None));
+    let endpoint = ReverseEndpoint::new(pool.clone());
+    let port = endpoint.start(endpoint_config(1)).await.unwrap();
+    pool.set_budget(BACKEND, 2);
+    let mut ws = control(port, "scale-first").await;
+    let mut first = read_scale(&mut ws).await;
+    assert_eq!(first["Pool"], 2);
+    first["Error"] = json!("retry");
+    ws.send(Message::text(first.to_string())).await.unwrap();
+    let mut retry = read_scale(&mut ws).await;
+    assert_ne!(first["Seq"], retry["Seq"]);
+    first["Pool"] = json!(7);
+    first["Error"] = json!("");
+    ws.send(Message::text(first.to_string())).await.unwrap();
+    retry["Pool"] = json!(3);
+    ws.send(Message::text(retry.to_string())).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while pool.budget_of(BACKEND) != 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    ws.close(None).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+    let mut next = control(port, "scale-reconnect").await;
+    assert_eq!(read_scale(&mut next).await["Pool"], 3);
+    assert_eq!(pool.connected_count(BACKEND), 0);
+    endpoint.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "Set REVERSE_TEST_CERT and REVERSE_TEST_KEY to a local certificate for 127.0.0.1"]
+async fn trusted_wss_listener_accepts_signed_sessions_and_times_out_silent_peers() {
+    use tokio::io::AsyncReadExt;
+    let mut config = endpoint_config(1);
+    config.tls = true;
+    config.cert_file = std::env::var("REVERSE_TEST_CERT").unwrap();
+    config.key_file = std::env::var("REVERSE_TEST_KEY").unwrap();
+    let pem = std::fs::read(&config.cert_file).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let client = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_tungstenite::Connector::Rustls(client.into());
+    let pool = std::sync::Arc::new(ReversePool::new(1, None));
+    let endpoint = ReverseEndpoint::new(pool.clone());
+    let port = endpoint.start(config).await.unwrap();
+    let mut silent = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+        format!("wss://127.0.0.1:{port}/reverse"),
+        None,
+        false,
+        Some(connector),
+    )
+    .await
+    .unwrap();
+    ws.send(Message::text(hello_frame("trusted-wss", TOKEN).0.to_string()))
+        .await
+        .unwrap();
+    let ack = read_ack(&mut ws).await;
+    let mut lease = pool.acquire(BACKEND, Duration::from_secs(1)).await.unwrap();
+    assert_eq!(lease.session().id, ack.SessionID);
+    lease.release();
+    let mut buf = [0];
+    let closed = tokio::time::timeout(Duration::from_secs(13), silent.read(&mut buf))
+        .await
+        .unwrap();
+    assert!(matches!(closed, Ok(0) | Err(_)));
+    endpoint.stop().await;
+}

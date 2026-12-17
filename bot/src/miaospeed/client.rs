@@ -52,7 +52,7 @@ enum FrameAction {
 }
 
 /// Communicates with a Miaospeed backend during a task.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MiaoSpeedClient {
     pub slave: MiaoSpeedSlave,
     /// 协议请求（`start` 内部签名）。
@@ -95,6 +95,7 @@ impl MiaoSpeedClient {
                 "SlaveRequest.Options.Matrices is empty".to_string(),
             ));
         }
+        request.Configs.patch_version();
         if !nodes.is_empty() && request.Nodes.is_empty() {
             request.Nodes = nodes
                 .iter()
@@ -278,25 +279,77 @@ impl MiaoSpeedClient {
         lang: &dyn LangTexts,
         watchdog: &mut ProgressWatchdog,
     ) -> Result<(), BackendError> {
+        let mut view = None;
+        let mut next_display = Instant::now();
+        let mut last_count = None;
+        loop {
+            let Some(response) = self.next_progress(socket, cancel_rx, lang, watchdog).await? else {
+                return Ok(());
+            };
+            let Some(observer) = observer else {
+                continue;
+            };
+            if !socket.is_reverse() {
+                tokio::select! {
+                    _ = cancel_rx.recv() => return Err(BackendError::Cancelled),
+                    () = tokio::time::sleep_until(watchdog.deadline) => return Err(watchdog.error(lang)),
+                    result = observer.on_progress(self, &response) => {
+                        if let Err(error) = result { tracing::warn!(?error, "Progress presentation failed"); }
+                    }
+                }
+                continue;
+            }
+
+            // Keep consuming protocol frames while a single presentation is pending.
+            let mut latest = Some(response);
+            while let Some(response) = latest.take() {
+                let completed = self.accumulator.completed_nodes();
+                let milestone = last_count != Some(completed) && (completed == 1 || completed == self.nodes.len());
+                if !milestone && Instant::now() < next_display {
+                    break;
+                }
+                last_count = Some(completed);
+                next_display = Instant::now() + Duration::from_millis(250);
+                let display = view.get_or_insert_with(|| Box::new(self.clone()));
+                display
+                    .accumulator
+                    .progress_data
+                    .clone_from(&self.accumulator.progress_data);
+                let presentation = observer.on_progress(display, &response);
+                tokio::pin!(presentation);
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut presentation => {
+                            if let Err(error) = result { tracing::warn!(?error, "Progress presentation failed"); }
+                            break;
+                        }
+                        action = self.next_progress(socket, cancel_rx, lang, watchdog) => {
+                            latest = action?;
+                            if latest.is_none() { return Ok(()); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn next_progress(
+        &mut self,
+        socket: &mut TaskSocket,
+        cancel_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+        lang: &dyn LangTexts,
+        watchdog: &mut ProgressWatchdog,
+    ) -> Result<Option<SlaveResponse>, BackendError> {
         loop {
             let remaining = watchdog.remaining().ok_or_else(|| watchdog.error(lang))?;
             match socket.recv(Some(remaining), Some(cancel_rx)).await {
                 SocketFrame::Text(text) => match self.handle_text(&text, lang)? {
-                    FrameAction::Complete => return Ok(()),
+                    FrameAction::Complete => return Ok(None),
                     FrameAction::Continue => {}
                     FrameAction::Progress(response) => {
                         watchdog.record(self.accumulator.completed_nodes());
-                        if let Some(observer) = observer {
-                            tokio::select! {
-                                _ = cancel_rx.recv() => return Err(BackendError::Cancelled),
-                                () = tokio::time::sleep_until(watchdog.deadline) => return Err(watchdog.error(lang)),
-                                result = observer.on_progress(self, &response) => {
-                                    if let Err(error) = result {
-                                        tracing::warn!(?error, "Progress presentation failed");
-                                    }
-                                }
-                            }
-                        }
+                        return Ok(Some(response));
                     }
                 },
                 SocketFrame::Cancelled => return Err(BackendError::Cancelled),
@@ -396,10 +449,10 @@ impl MiaoSpeedClient {
                     "connect_timeout"
                 } else if self.transport.is_reverse() {
                     let pool = koipy_core::miaospeed::reverse_pool::global_pool();
-                    let id = self.slave.id.as_deref().unwrap_or_default();
-                    if !pool.registered(id) {
+                    let id = self.slave.transport_key();
+                    if !pool.registered(&id) {
                         "configuration"
-                    } else if pool.connected_count(id) > 0 {
+                    } else if pool.connected_count(&id) > 0 {
                         "busy"
                     } else {
                         "unreachable"

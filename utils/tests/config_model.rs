@@ -266,3 +266,22 @@ fn defaults_match_python_when_config_is_empty() {
     assert_eq!(cfg.image.pixelThreshold, "2500x3500");
     assert_eq!(cfg.image.watermark.angle, -16.0);
 }
+
+#[test]
+fn reverse_backends_without_ids_use_distinct_comment_keys() {
+    let cfg = load(
+        r#"
+slaveConfig:
+  slaves:
+    - {type: miaospeed, reverse: true, comment: east, token: first}
+    - {type: miaospeed, reverse: true, comment: west, token: second}
+    - {type: miaospeed, reverse: true, id: " ", comment: west, token: rotated}
+"#,
+    );
+    let slaves = koipy_core::miaospeed::reverse_pool::miaospeed_slaves_from_config(&cfg);
+    assert_eq!(slaves.len(), 2);
+    assert_eq!(slaves[0].id.as_deref(), Some("east"));
+    assert_eq!(slaves[0].token.as_deref(), Some("first"));
+    assert_eq!(slaves[1].id.as_deref(), Some("west"));
+    assert_eq!(slaves[1].token.as_deref(), Some("rotated"));
+}

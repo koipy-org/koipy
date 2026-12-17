@@ -30,6 +30,7 @@ pub const MAX_REVERSE_POOL: i64 = 16;
 /// Application name used by the reverse protocol.
 pub const REVERSE_APP_NAME: &str = "koipy";
 
+const RECEIVE_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 const RECEIVE_FRAME_LIMIT: usize = 32;
 const RECEIVE_BYTE_LIMIT: usize = 8 * 1024 * 1024;
 static BUFFERED_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -340,13 +341,17 @@ struct BufferedFrame {
 }
 
 impl BufferedFrame {
-    fn try_new(frame: SessionFrame, budget: &Arc<Semaphore>) -> Option<Self> {
+    async fn new(frame: SessionFrame, budget: &Arc<Semaphore>) -> Option<Self> {
         let bytes = match &frame {
             SessionFrame::Text(text) => text.len(),
             _ => 0,
         };
+        if bytes > RECEIVE_BYTE_LIMIT {
+            return None;
+        }
         let permit = Arc::clone(budget)
-            .try_acquire_many_owned(u32::try_from(bytes).ok()?)
+            .acquire_many_owned(u32::try_from(bytes).ok()?)
+            .await
             .ok()?;
         BUFFERED_BYTES.fetch_add(bytes, Ordering::Relaxed);
         Some(Self {
@@ -533,12 +538,21 @@ where
                         Message::Close(_) => break,
                     },
                 };
-                if !BufferedFrame::try_new(frame, &budget).is_some_and(|frame| frames_tx.try_send(frame).is_ok()) {
+                let enqueue = async {
+                    let slot = frames_tx.reserve().await.ok()?;
+                    slot.send(BufferedFrame::new(frame, &budget).await?);
+                    Some(())
+                };
+                let queued = tokio::select! {
+                    () = state.wait_closed() => break,
+                    result = tokio::time::timeout(RECEIVE_STALL_TIMEOUT, enqueue) => result,
+                };
+                if !matches!(queued, Ok(Some(()))) {
                     state.overflowed.store(true, Ordering::Release);
                     tracing::warn!(
                         frame_limit = RECEIVE_FRAME_LIMIT,
                         byte_limit = RECEIVE_BYTE_LIMIT,
-                        "Closing reverse connection after receive buffer overflow"
+                        "Closing reverse connection after oversized frame or stalled consumer"
                     );
                     break;
                 }
@@ -576,6 +590,7 @@ where
 pub struct ReverseSession {
     pub id: String,
     pub slave_id: String,
+    generation: u64,
     arrival: AtomicI64,
     released: AtomicBool,
     conn: WsConn,
@@ -664,15 +679,65 @@ pub enum ReversePoolError {
     NoConnection { slave_id: String, timeout: u64 },
 }
 
+#[derive(Debug)]
+struct BackendPool {
+    generation: u64,
+    budget: i64,
+    idle: VecDeque<Arc<ReverseSession>>,
+    borrowed: Vec<Arc<ReverseSession>>,
+    waiters: usize,
+    arrivals: i64,
+    shrinking: bool,
+    last_active: tokio::time::Instant,
+}
+
+impl BackendPool {
+    fn demand(&self) -> i64 {
+        (self.borrowed.len() + self.waiters) as i64
+    }
+    fn online(&self) -> usize {
+        self.idle.len() + self.borrowed.len()
+    }
+
+    fn remove_borrowed(&mut self, session: &Arc<ReverseSession>) -> bool {
+        let Some(index) = self.borrowed.iter().position(|other| Arc::ptr_eq(other, session)) else {
+            return false;
+        };
+        self.borrowed.swap_remove(index);
+        self.last_active = tokio::time::Instant::now();
+        true
+    }
+
+    async fn close(self) {
+        let sessions = self.idle.into_iter().chain(self.borrowed);
+        futures_util::future::join_all(sessions.map(|session| async move { session.close(BUSY_CLOSE).await })).await;
+    }
+}
+
 #[derive(Debug, Default)]
 struct PoolInner {
-    queues: HashMap<String, VecDeque<Arc<ReverseSession>>>,
-    budget: HashMap<String, i64>,
-    in_use: HashMap<String, i64>,
-    waiters: HashMap<String, i64>,
-    arrivals: HashMap<String, i64>,
-    /// 每次 `register` 递增；借还时比对，防止「重载后旧连接被放回新池」。
-    generation: HashMap<String, u64>,
+    backends: HashMap<String, BackendPool>,
+    next_generation: u64,
+}
+
+/// Withdraw cancelled demand only from the original listener.
+struct Waiting<'a> {
+    pool: &'a ReversePool,
+    key: &'a str,
+    generation: u64,
+    pending: bool,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if self.pending
+            && let Some(entry) = self.pool.lock().backends.get_mut(self.key)
+            && entry.generation == self.generation
+        {
+            entry.waiters -= 1;
+            entry.last_active = tokio::time::Instant::now();
+        }
+    }
 }
 
 /// Manages available backend connections by endpoint.
@@ -690,7 +755,7 @@ impl ReversePool {
         Self {
             inner: Mutex::new(PoolInner::default()),
             max_per_slave,
-            max_total: max_total.map(|total| total.max(max_per_slave)),
+            max_total: max_total.map(|total| total.max(1)),
             notify: tokio::sync::Notify::new(),
         }
     }
@@ -699,163 +764,171 @@ impl ReversePool {
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn budget_locked(&self, inner: &PoolInner, slave_id: &str) -> i64 {
-        inner.budget.get(slave_id).copied().unwrap_or(self.max_per_slave)
-    }
-
     fn total_locked(&self, inner: &PoolInner) -> usize {
-        if let Some(total) = self.max_total {
-            return total as usize;
-        }
-        if inner.queues.is_empty() {
-            return self.max_per_slave as usize;
-        }
-        inner
-            .queues
-            .keys()
-            .map(|slave_id| self.budget_locked(inner, slave_id))
-            .sum::<i64>() as usize
+        self.max_total.unwrap_or_else(|| {
+            if inner.backends.is_empty() {
+                self.max_per_slave
+            } else {
+                inner.backends.values().map(|b| b.budget).sum()
+            }
+        }) as usize
     }
 
     pub fn registered(&self, slave_id: &str) -> bool {
-        self.lock().queues.contains_key(slave_id)
+        self.lock().backends.contains_key(slave_id)
     }
 
-    /// 注册一个后端；返回 `true` 表示是新注册（之前没有）。
     pub fn register(&self, slave_id: &str) -> bool {
+        self.register_backend(slave_id, self.max_per_slave).is_some()
+    }
+
+    fn register_backend(&self, slave_id: &str, budget: i64) -> Option<u64> {
         let mut inner = self.lock();
-        if inner.queues.contains_key(slave_id) {
-            return false;
+        if inner.backends.contains_key(slave_id) {
+            return None;
         }
-        inner.queues.insert(slave_id.to_string(), VecDeque::new());
-        inner.budget.entry(slave_id.to_string()).or_insert(self.max_per_slave);
-        inner.in_use.insert(slave_id.to_string(), 0);
-        inner.waiters.insert(slave_id.to_string(), 0);
-        inner.arrivals.insert(slave_id.to_string(), 0);
-        let next = inner.generation.get(slave_id).copied().unwrap_or(0) + 1;
-        inner.generation.insert(slave_id.to_string(), next);
-        true
+        inner.next_generation = inner.next_generation.checked_add(1)?;
+        let generation = inner.next_generation;
+        inner.backends.insert(
+            slave_id.to_owned(),
+            BackendPool {
+                generation,
+                budget: normalize_pool(Some(budget)),
+                idle: VecDeque::new(),
+                borrowed: Vec::new(),
+                waiters: 0,
+                arrivals: 0,
+                shrinking: false,
+                last_active: tokio::time::Instant::now(),
+            },
+        );
+        Some(generation)
     }
 
     pub fn unregister(&self, slave_id: &str) {
-        let mut inner = self.lock();
-        inner.queues.remove(slave_id);
-        inner.budget.remove(slave_id);
-        inner.arrivals.remove(slave_id);
-        inner.in_use.remove(slave_id);
-        inner.waiters.remove(slave_id);
-        inner.generation.remove(slave_id);
-    }
-
-    fn generation_of(&self, slave_id: &str) -> u64 {
-        self.lock().generation.get(slave_id).copied().unwrap_or(0)
+        if let Some(entry) = self.lock().backends.remove(slave_id) {
+            for session in entry.idle.iter().chain(&entry.borrowed) {
+                session.conn.state.mark_dead();
+            }
+        }
+        self.notify.notify_waiters();
     }
 
     pub fn budget_of(&self, slave_id: &str) -> i64 {
-        let inner = self.lock();
-        self.budget_locked(&inner, slave_id)
+        self.lock()
+            .backends
+            .get(slave_id)
+            .map_or(self.max_per_slave, |b| b.budget)
     }
 
     pub fn set_initial_budget(&self, slave_id: &str, budget: i64) {
-        self.lock()
-            .budget
-            .insert(slave_id.to_string(), normalize_pool(Some(budget)));
+        self.set_budget(slave_id, budget);
     }
 
     pub fn set_budget(&self, slave_id: &str, budget: i64) {
-        self.lock()
-            .budget
-            .insert(slave_id.to_string(), normalize_pool(Some(budget)));
+        if let Some(entry) = self.lock().backends.get_mut(slave_id) {
+            entry.budget = normalize_pool(Some(budget));
+        }
     }
 
-    /// 需求 = 正在借用 + 正在等待。
     pub fn demand_of(&self, slave_id: &str) -> i64 {
-        let inner = self.lock();
-        inner.in_use.get(slave_id).copied().unwrap_or(0) + inner.waiters.get(slave_id).copied().unwrap_or(0)
-    }
-
-    fn note_waiting(&self, slave_id: &str, delta: i64) {
-        let mut inner = self.lock();
-        if let Some(value) = inner.waiters.get_mut(slave_id) {
-            *value = (*value + delta).max(0);
-        }
-    }
-
-    fn note_borrowed(&self, slave_id: &str, delta: i64) {
-        let mut inner = self.lock();
-        if let Some(value) = inner.in_use.get_mut(slave_id) {
-            *value = (*value + delta).max(0);
-        }
+        self.lock().backends.get(slave_id).map_or(0, BackendPool::demand)
     }
 
     pub fn pooled_count(&self) -> usize {
-        self.lock().queues.values().map(VecDeque::len).sum()
+        self.lock().backends.values().map(|b| b.idle.len()).sum()
     }
 
+    /// Includes idle connections and active leases.
     pub fn connected_count(&self, slave_id: &str) -> usize {
-        self.lock().queues.get(slave_id).map_or(0, VecDeque::len)
+        self.lock().backends.get(slave_id).map_or(0, BackendPool::online)
     }
 
-    /// 所有后端共享的上限：未显式配置时等于各后端预算之和。
+    pub fn idle_count(&self, slave_id: &str) -> usize {
+        self.lock().backends.get(slave_id).map_or(0, |b| b.idle.len())
+    }
+
     pub fn max_total(&self) -> usize {
-        let inner = self.lock();
-        self.total_locked(&inner)
+        self.total_locked(&self.lock())
+    }
+
+    fn has_capacity(&self, inner: &PoolInner, slave_id: &str) -> bool {
+        inner
+            .backends
+            .get(slave_id)
+            .is_some_and(|b| !b.shrinking && b.online() < b.budget as usize)
+            && inner.backends.values().map(BackendPool::online).sum::<usize>() < self.total_locked(inner)
     }
 
     pub fn can_accept(&self, slave_id: &str) -> bool {
-        let inner = self.lock();
-        let Some(queue) = inner.queues.get(slave_id) else {
-            return false;
-        };
-        let budget = self.budget_locked(&inner, slave_id);
-        let pooled: usize = inner.queues.values().map(VecDeque::len).sum();
-        (queue.len() as i64) < budget && pooled < self.total_locked(&inner)
+        self.has_capacity(&self.lock(), slave_id)
     }
 
-    /// 放回池里；返回 `false` 表示放不下（调用方要关掉它）。
     pub fn put(&self, slave_id: &str, session: Arc<ReverseSession>) -> bool {
         let mut inner = self.lock();
-        let Some(queue) = inner.queues.get(slave_id) else {
+        if !self.has_capacity(&inner, slave_id) || !session.alive() || session.slave_id != slave_id {
+            return false;
+        }
+        let Some(entry) = inner.backends.get_mut(slave_id) else {
             return false;
         };
-        let budget = self.budget_locked(&inner, slave_id);
-        let pooled: usize = inner.queues.values().map(VecDeque::len).sum();
-        if (queue.len() as i64) >= budget || pooled >= self.total_locked(&inner) {
+        if entry.generation != session.generation
+            || entry
+                .idle
+                .iter()
+                .chain(&entry.borrowed)
+                .any(|other| Arc::ptr_eq(other, &session))
+        {
             return false;
         }
-        if session.arrival.load(Ordering::SeqCst) == 0 {
-            let next = inner.arrivals.get(slave_id).copied().unwrap_or(0) + 1;
-            inner.arrivals.insert(slave_id.to_string(), next);
-            session.arrival.store(next, Ordering::SeqCst);
-        }
-        if let Some(queue) = inner.queues.get_mut(slave_id) {
-            queue.push_back(session);
-        }
+        entry.arrivals += 1;
+        session.arrival.store(entry.arrivals, Ordering::Relaxed);
+        entry.idle.push_back(session);
         drop(inner);
-        self.notify.notify_one();
+        self.notify.notify_waiters();
         true
     }
 
-    /// 忘掉一条池里的连接（例如它自己死了）。
-    pub fn discard(&self, slave_id: &str, session: &Arc<ReverseSession>) -> bool {
+    fn finish(&self, session: &Arc<ReverseSession>, reuse: bool) -> bool {
         let mut inner = self.lock();
-        let Some(queue) = inner.queues.get_mut(slave_id) else {
+        let Some(entry) = inner.backends.get_mut(&session.slave_id) else {
             return false;
         };
-        let before = queue.len();
-        queue.retain(|pooled| !Arc::ptr_eq(pooled, session));
-        queue.len() != before
+        if entry.generation != session.generation || !entry.remove_borrowed(session) {
+            return false;
+        }
+        if !reuse || !session.alive() || entry.online() >= entry.budget as usize {
+            return false;
+        }
+        session.release();
+        entry.idle.push_back(Arc::clone(session));
+        drop(inner);
+        self.notify.notify_waiters();
+        true
     }
 
-    /// 清掉池里已经死掉的连接，返回清掉的条数。
+    pub fn discard(&self, slave_id: &str, session: &Arc<ReverseSession>) -> bool {
+        let mut inner = self.lock();
+        let Some(entry) = inner.backends.get_mut(slave_id) else {
+            return false;
+        };
+        if entry.generation != session.generation {
+            return false;
+        }
+        let before = entry.idle.len();
+        entry.idle.retain(|s| !Arc::ptr_eq(s, session));
+        before != entry.idle.len() || entry.remove_borrowed(session)
+    }
+
     pub fn purge_dead(&self, slave_id: &str) -> usize {
         let mut inner = self.lock();
-        let Some(queue) = inner.queues.get_mut(slave_id) else {
+        let Some(entry) = inner.backends.get_mut(slave_id) else {
             return 0;
         };
-        let before = queue.len();
-        queue.retain(|session| session.alive());
-        before - queue.len()
+        let before = entry.online();
+        entry.idle.retain(|s| s.alive());
+        entry.borrowed.retain(|s| s.alive());
+        before - entry.online()
     }
 
     /// 取走最新的 `count` 条空闲连接（缩容用），保留最老的。
@@ -864,9 +937,10 @@ impl ReversePool {
             return Vec::new();
         }
         let mut inner = self.lock();
-        let Some(queue) = inner.queues.get_mut(slave_id) else {
+        let Some(entry) = inner.backends.get_mut(slave_id) else {
             return Vec::new();
         };
+        let queue = &mut entry.idle;
         let mut pooled: Vec<Arc<ReverseSession>> = queue.drain(..).collect();
         pooled.sort_by_key(|session| session.arrival.load(Ordering::SeqCst));
         let keep = pooled.len().saturating_sub(count);
@@ -877,98 +951,77 @@ impl ReversePool {
 
     /// Discards connections for a removed backend.
     pub async fn drop_slave(&self, slave_id: &str) {
-        let sessions: Vec<Arc<ReverseSession>> = {
-            let mut inner = self.lock();
-            let drained = inner
-                .queues
-                .remove(slave_id)
-                .map(|queue| queue.into_iter().collect())
-                .unwrap_or_default();
-            inner.budget.remove(slave_id);
-            inner.arrivals.remove(slave_id);
-            inner.in_use.remove(slave_id);
-            inner.waiters.remove(slave_id);
-            inner.generation.remove(slave_id);
-            drained
-        };
-        for session in sessions {
-            session.close(BUSY_CLOSE).await;
-        }
+        let entry = self.lock().backends.remove(slave_id);
         self.notify.notify_waiters();
+        if let Some(entry) = entry {
+            entry.close().await;
+        }
     }
 
-    /// Waits for a pooled connection until the acquisition deadline.
+    /// Waits for a lease from the same endpoint generation.
     pub async fn acquire(
         self: &Arc<Self>,
         slave_id: &str,
         timeout: Duration,
     ) -> Result<SessionLease, ReversePoolError> {
-        if !self.registered(slave_id) {
-            return Err(ReversePoolError::NotRegistered {
-                slave_id: slave_id.to_string(),
-            });
-        }
-        let started = std::time::Instant::now();
-        self.note_waiting(slave_id, 1);
-        let outcome = loop {
-            let remaining = timeout.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                break None;
+        let missing = || ReversePoolError::NotRegistered {
+            slave_id: slave_id.to_owned(),
+        };
+        let mut waiting = {
+            let mut inner = self.lock();
+            let entry = inner.backends.get_mut(slave_id).ok_or_else(missing)?;
+            entry.waiters += 1;
+            Waiting {
+                pool: self,
+                key: slave_id,
+                generation: entry.generation,
+                pending: true,
             }
-            let candidate = {
+        };
+        let started = tokio::time::Instant::now();
+        loop {
+            let notified = self.notify.notified();
+            {
                 let mut inner = self.lock();
-                let generation = inner.generation.get(slave_id).copied().unwrap_or(0);
-                let mut found = None;
-                if let Some(queue) = inner.queues.get_mut(slave_id) {
-                    while let Some(session) = queue.pop_front() {
-                        if session.alive() {
-                            found = Some(session);
-                            break;
+                let entry = inner
+                    .backends
+                    .get_mut(slave_id)
+                    .filter(|b| b.generation == waiting.generation)
+                    .ok_or_else(missing)?;
+                if !entry.shrinking {
+                    while let Some(session) = entry.idle.pop_front() {
+                        if !session.alive() {
+                            continue;
                         }
+                        session.borrow();
+                        entry.borrowed.push(Arc::clone(&session));
+                        entry.waiters -= 1;
+                        waiting.pending = false;
+                        return Ok(SessionLease {
+                            session,
+                            slave_id: slave_id.to_owned(),
+                            pool: Arc::clone(self),
+                            finished: false,
+                        });
                     }
                 }
-                found.map(|session| (session, generation))
-            };
-            if let Some((session, generation)) = candidate {
-                session.borrow();
-                break Some((session, generation));
             }
-            // 等一小会儿再查：`Notify` 的 permit 只保证「至少被叫醒一次」，
-            // 用短超时兜底，避免 put 与 wait 之间的窗口把等待者饿死。
-            let _ = tokio::time::timeout(remaining.min(Duration::from_millis(200)), self.notify.notified()).await;
-        };
-        self.note_waiting(slave_id, -1);
-        let Some((session, generation)) = outcome else {
-            return Err(ReversePoolError::NoConnection {
-                slave_id: slave_id.to_string(),
-                timeout: timeout.as_secs(),
-            });
-        };
-        self.note_borrowed(slave_id, 1);
-        Ok(SessionLease {
-            session,
-            slave_id: slave_id.to_string(),
-            pool: Arc::clone(self),
-            generation,
-            finished: false,
-        })
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
+                return Err(ReversePoolError::NoConnection {
+                    slave_id: slave_id.to_owned(),
+                    timeout: timeout.as_secs(),
+                });
+            }
+        }
     }
 
     pub async fn shutdown(&self) {
-        let drained: Vec<Arc<ReverseSession>> = {
-            let mut inner = self.lock();
-            let sessions: Vec<Arc<ReverseSession>> = inner.queues.drain().flat_map(|(_, queue)| queue).collect();
-            inner.budget.clear();
-            inner.arrivals.clear();
-            inner.in_use.clear();
-            inner.waiters.clear();
-            inner.generation.clear();
-            sessions
-        };
-        for session in drained {
-            session.close(BUSY_CLOSE).await;
-        }
+        let entries = std::mem::take(&mut self.lock().backends);
         self.notify.notify_waiters();
+        for entry in entries.into_values() {
+            entry.close().await;
+        }
     }
 }
 
@@ -978,7 +1031,6 @@ pub struct SessionLease {
     session: Arc<ReverseSession>,
     slave_id: String,
     pool: Arc<ReversePool>,
-    generation: u64,
     finished: bool,
 }
 
@@ -1003,46 +1055,36 @@ impl SessionLease {
             return;
         }
         self.finished = true;
-        self.session.release();
-        self.pool.note_borrowed(&self.slave_id, -1);
-        let replaced = self.pool.generation_of(&self.slave_id) != self.generation;
-        if !replaced && self.pool.put(&self.slave_id, Arc::clone(&self.session)) {
-            tracing::debug!(session = %self.session.id, "反向会话已归还到池");
-            return;
+        if !self.pool.finish(&self.session, true) {
+            self.close_later(BUSY_CLOSE);
         }
-        // 放不回去（池满 / 端点被替换）：希望后端退避，而不是立刻重拨回同一个拒绝
-        let busy = replaced || !self.pool.can_accept(&self.slave_id);
-        let session = Arc::clone(&self.session);
-        tokio::spawn(async move {
-            session.close(if busy { BUSY_CLOSE } else { CloseCode::Normal }).await;
-        });
     }
 
-    /// 主动关闭这条连接（脏连接、取消、出错）。
-    pub async fn close(&mut self, code: CloseCode) {
-        if self.finished {
-            return;
+    fn close_later(&self, code: CloseCode) {
+        let session = Arc::clone(&self.session);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                session.close(code).await;
+            });
+        } else {
+            session.conn.state.mark_dead();
         }
-        self.finished = true;
-        self.pool.note_borrowed(&self.slave_id, -1);
-        self.session.close(code).await;
+    }
+
+    pub async fn close(&mut self, code: CloseCode) {
+        if !self.finished {
+            self.finished = true;
+            self.pool.finish(&self.session, false);
+            self.session.close(code).await;
+        }
     }
 }
 
 impl Drop for SessionLease {
     fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
-        self.finished = true;
-        self.pool.note_borrowed(&self.slave_id, -1);
-        let busy = self.pool.generation_of(&self.slave_id) != self.generation || !self.pool.can_accept(&self.slave_id);
-        let session = Arc::clone(&self.session);
-        // Drop 里不能 await：把关闭动作交给运行时
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                session.close(if busy { BUSY_CLOSE } else { CloseCode::Normal }).await;
-            });
+        if !self.finished {
+            self.pool.finish(&self.session, false);
+            self.close_later(CloseCode::Normal);
         }
     }
 }
@@ -1051,17 +1093,11 @@ impl Drop for SessionLease {
 // 监听端点
 // ---------------------------------------------------------------------------
 
-type ControlLinks = Arc<Mutex<Vec<Arc<WsConn>>>>;
-
 struct EndpointInner {
     config: Option<ReverseEndpointConfig>,
     bound_port: Option<u16>,
-    /// `stop()` 期间为真：此时完成握手的连接要被拒绝，而不是被塞进一个已经
-    /// 不存在的端点。
-    closing: Arc<AtomicBool>,
     accept_task: Option<JoinHandle<()>>,
     close_tx: Option<watch::Sender<bool>>,
-    control_links: ControlLinks,
 }
 
 /// Listener accepting incoming reverse connections.
@@ -1086,10 +1122,8 @@ impl ReverseEndpoint {
             inner: Mutex::new(EndpointInner {
                 config: None,
                 bound_port: None,
-                closing: Arc::new(AtomicBool::new(false)),
                 accept_task: None,
                 close_tx: None,
-                control_links: Arc::new(Mutex::new(Vec::new())),
             }),
         }
     }
@@ -1141,31 +1175,35 @@ impl ReverseEndpoint {
             .map_err(|error| format!("reverse endpoint cannot read its port: {error}"))?
             .port();
 
-        let created = self.pool.register(&config.slave_id);
-        self.pool.set_initial_budget(&config.slave_id, config.pool);
-
+        let generation = self
+            .pool
+            .register_backend(&config.slave_id, config.pool)
+            .ok_or_else(|| format!("reverse endpoint for '{}' is already registered", config.slave_id))?;
         let (close_tx, mut close_rx) = watch::channel(false);
-        let control_links: ControlLinks = Arc::new(Mutex::new(Vec::new()));
-        let closing = Arc::new(AtomicBool::new(false));
         let ctx = ConnContext {
             config: config.clone(),
             pool: Arc::clone(&self.pool),
-            control_links: Arc::clone(&control_links),
-            closing: Arc::clone(&closing),
+            generation,
+            control: Arc::new(tokio::sync::Mutex::new(())),
+            shutdown: close_rx.clone(),
         };
         let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
+                    biased;
                     _ = close_rx.changed() => break,
+                    Some(_) = connections.join_next(), if !connections.is_empty() => {},
                     accepted = listener.accept() => {
                         let Ok((tcp, peer)) = accepted else { continue };
                         let ctx = ctx.clone();
                         let acceptor = acceptor.clone();
-                        tokio::spawn(async move {
+                        connections.spawn(async move {
                             match acceptor {
-                                Some(acceptor) => match acceptor.accept(tcp).await {
-                                    Ok(stream) => serve_stream(stream, peer, ctx).await,
-                                    Err(error) => tracing::debug!(%error, "反向端点：TLS 握手失败"),
+                                Some(acceptor) => match tokio::time::timeout(HELLO_TIMEOUT, acceptor.accept(tcp)).await {
+                                    Ok(Ok(stream)) => serve_stream(stream, peer, ctx).await,
+                                    Ok(Err(error)) => tracing::debug!(%error, "Reverse TLS handshake failed"),
+                                    Err(_) => tracing::debug!(%peer, "Reverse TLS handshake timed out"),
                                 },
                                 None => serve_stream(tcp, peer, ctx).await,
                             }
@@ -1173,19 +1211,17 @@ impl ReverseEndpoint {
                     }
                 }
             }
+            drop(listener);
+            // Give the active control link time to send its close frame.
+            let _ = tokio::time::timeout(Duration::from_secs(2), ctx.control.lock()).await;
+            connections.shutdown().await;
         });
-
         {
             let mut inner = self.lock();
             inner.config = Some(config.clone());
             inner.bound_port = Some(bound);
-            inner.closing = closing;
             inner.accept_task = Some(task);
             inner.close_tx = Some(close_tx);
-            inner.control_links = control_links;
-        }
-        if created {
-            tracing::debug!(backend = %config.slave_id, "反向端点已注册到连接池");
         }
         let scheme = if config.tls { "wss" } else { "ws" };
         tracing::info!(
@@ -1204,29 +1240,19 @@ impl ReverseEndpoint {
 
     /// Stops the reverse listener.
     pub async fn stop(&self) {
-        let (config, task, close_tx, control_links) = {
+        let (config, task, close_tx) = {
             let mut inner = self.lock();
-            let config = inner.config.take();
-            inner.closing.store(true, Ordering::SeqCst);
             inner.bound_port = None;
-            (
-                config,
-                inner.accept_task.take(),
-                inner.close_tx.take(),
-                std::mem::take(&mut *inner.control_links.lock().unwrap_or_else(|p| p.into_inner())),
-            )
+            (inner.config.take(), inner.accept_task.take(), inner.close_tx.take())
         };
         if let Some(tx) = close_tx {
             let _ = tx.send(true);
         }
-        if let Some(task) = task {
-            task.abort();
-        }
-        for link in control_links {
-            link.close(CloseCode::Normal).await;
-        }
         if let Some(config) = config {
             self.pool.drop_slave(&config.slave_id).await;
+        }
+        if let Some(task) = task {
+            let _ = task.await;
         }
     }
 }
@@ -1235,17 +1261,19 @@ impl ReverseEndpoint {
 struct ConnContext {
     config: ReverseEndpointConfig,
     pool: Arc<ReversePool>,
-    control_links: ControlLinks,
-    closing: Arc<AtomicBool>,
+    generation: u64,
+    control: Arc<tokio::sync::Mutex<()>>,
+    shutdown: watch::Receiver<bool>,
 }
 
 async fn serve_stream<S>(stream: S, peer: std::net::SocketAddr, ctx: ConnContext)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    match tokio_tungstenite::accept_async(stream).await {
-        Ok(ws) => serve_ws(ws, peer, ctx).await,
-        Err(error) => tracing::debug!(%error, "反向端点：WebSocket 升级失败"),
+    match tokio::time::timeout(HELLO_TIMEOUT, tokio_tungstenite::accept_async(stream)).await {
+        Ok(Ok(ws)) => serve_ws(ws, peer, ctx).await,
+        Ok(Err(error)) => tracing::debug!(%error, "Reverse WebSocket upgrade failed"),
+        Err(_) => tracing::debug!(%peer, "Reverse WebSocket upgrade timed out"),
     }
 }
 
@@ -1253,11 +1281,6 @@ async fn serve_ws<S>(mut ws: WebSocketStream<S>, peer: std::net::SocketAddr, ctx
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    if ctx.closing.load(Ordering::SeqCst) {
-        // 监听器正在收尾：在升级后立刻拒绝，让后端退避而不是卡在握手读里
-        let _ = ws.close(Some(close_frame(BUSY_CLOSE))).await;
-        return;
-    }
     let handshake = ReverseHandshake::new(ctx.config.clone());
     let hello = match read_hello(&mut ws).await {
         Ok(hello) => hello,
@@ -1310,7 +1333,7 @@ where
     if !ctx.pool.can_accept(&ctx.config.slave_id) {
         tracing::warn!(
             backend = %ctx.config.slave_id,
-            pooled = ctx.pool.connected_count(&ctx.config.slave_id),
+            connected = ctx.pool.connected_count(&ctx.config.slave_id),
             total = ctx.pool.pooled_count(),
             "反向端点：该后端连接已满，拒绝新的一条"
         );
@@ -1319,7 +1342,8 @@ where
     }
 
     let id = session_id("");
-    let ack = handshake.ack(&hello, &id);
+    let mut ack = handshake.ack(&hello, &id);
+    ack.Pool = ctx.pool.budget_of(&ctx.config.slave_id);
     if ws.send(Message::text(ack.to_json())).await.is_err() {
         return;
     }
@@ -1332,6 +1356,7 @@ where
     let session = Arc::new(ReverseSession {
         id,
         slave_id: ctx.config.slave_id.clone(),
+        generation: ctx.generation,
         arrival: AtomicI64::new(0),
         released: AtomicBool::new(false),
         conn,
@@ -1345,7 +1370,7 @@ where
     tracing::info!(
         backend = %ctx.config.slave_id,
         %peer,
-        pooled = ctx.pool.connected_count(&ctx.config.slave_id),
+        connected = ctx.pool.connected_count(&ctx.config.slave_id),
         "反向端点：后端已连接"
     );
     session.wait_closed().await;
@@ -1438,190 +1463,160 @@ async fn serve_control<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let id = session_id("ctl-");
-    let ack = handshake.ack(&hello, &id);
+    let Ok(_exclusive) = ctx.control.try_lock() else {
+        reject(&mut ws, "reverse control link already connected").await;
+        return;
+    };
+    let ack = handshake.ack(&hello, &session_id("ctl-"));
     if ws.send(Message::text(ack.to_json())).await.is_err() {
         return;
     }
-    tracing::info!(backend = %ctx.config.slave_id, "反向端点：后端控制链已连接");
-
-    // 控制链由后端 ping 我们，本侧不发心跳
+    let key = &ctx.config.slave_id;
+    tracing::info!(backend = %key, "反向端点：后端控制链已连接");
     let (conn, mut frames) = spawn_conn(ws, CONTROL_READ_WINDOW, None);
-    let conn = Arc::new(conn);
-    if let Ok(mut links) = ctx.control_links.lock() {
-        links.push(Arc::clone(&conn));
+    let mut shutdown = ctx.shutdown.clone();
+    tokio::select! {
+        _ = shutdown.changed() => conn.close(CloseCode::Normal).await,
+        () = run_scaler(&ctx, &conn, &mut frames) => {},
     }
-    let (replies_tx, mut replies) = mpsc::channel::<ReverseScaleAck>(RECEIVE_FRAME_LIMIT);
-
-    // 读：把 scale 应答解码后送进队列
-    let reader = {
-        let backend = ctx.config.slave_id.clone();
-        let conn = Arc::clone(&conn);
-        tokio::spawn(async move {
-            while let Some(frame) = frames.recv().await.map(BufferedFrame::into_frame) {
-                let SessionFrame::Text(text) = frame else {
-                    if matches!(frame, SessionFrame::Closed) {
-                        break;
-                    }
-                    continue;
-                };
-                match serde_json::from_str::<serde_json::Value>(&text) {
-                    Ok(raw) => match ReverseFrame::decode_reply(&raw) {
-                        Ok(reply) => {
-                            if replies_tx.try_send(reply).is_err() {
-                                conn.state.mark_dead();
-                                break;
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(backend = %backend, %error, "反向端点：控制链收到坏应答");
-                        }
-                    },
-                    Err(error) => {
-                        tracing::warn!(backend = %backend, %error, "反向端点：控制链收到非 JSON 帧");
-                    }
-                }
-            }
-            // 让 scale 循环知道控制链没了
-            drop(replies_tx);
-        })
-    };
-
-    // 写 + scale：按需求调整池大小
-    let scaler = {
-        let conn = Arc::clone(&conn);
-        let pool = Arc::clone(&ctx.pool);
-        let config = ctx.config.clone();
-        tokio::spawn(async move {
-            let mut seq: i64 = 0;
-            let mut held_since = std::time::Instant::now();
-            loop {
-                let need = pool.demand_of(&config.slave_id);
-                let applied = pool.budget_of(&config.slave_id);
-                let now = std::time::Instant::now();
-                if need >= applied {
-                    held_since = now;
-                }
-                let mut target = applied;
-                if need > applied {
-                    // 有任务在等：立刻扩
-                    target = normalize_pool(Some(need));
-                } else if now.duration_since(held_since) >= SHRINK_HOLD {
-                    target = normalize_pool(Some(need));
-                }
-                if target != applied && push_scale(&conn, &pool, &config, target, seq, &mut replies).await {
-                    seq += 1;
-                }
-                tokio::time::sleep(SCALE_INTERVAL).await;
-            }
-        })
-    };
-
-    conn.wait_closed().await;
-    reader.abort();
-    scaler.abort();
-    if let Ok(mut links) = ctx.control_links.lock() {
-        links.retain(|link| !Arc::ptr_eq(link, &conn));
-    }
-    tracing::info!(backend = %ctx.config.slave_id, "反向端点：后端控制链已断开");
+    tracing::info!(backend = %key, "反向端点：后端控制链已断开");
 }
 
-/// 下发一次池大小并等应答；只有后端确认后才改预算。
-///
-/// 乐观地先改预算会让 `_scale_loop` 把自己猜的值读成「已生效」，从而认为无事可做
-/// 再也不重发 —— 一次丢失的扩池帧就会让池长期低于需求。
-async fn push_scale(
-    conn: &Arc<WsConn>,
-    pool: &Arc<ReversePool>,
-    config: &ReverseEndpointConfig,
+async fn run_scaler(ctx: &ConnContext, conn: &WsConn, frames: &mut mpsc::Receiver<BufferedFrame>) {
+    let key = &ctx.config.slave_id;
+    let mut seq = 0;
+    let mut sync = true;
+    loop {
+        if let Some(plan) = ScalePlan::begin(ctx, sync) {
+            let reply = push_scale(conn, plan.target, seq, frames).await;
+            seq += 1;
+            sync = true;
+            if let Some(reply) = reply {
+                if reply.Error.is_empty() && (1..=MAX_REVERSE_POOL).contains(&reply.Pool) {
+                    plan.apply(reply.Pool).await;
+                    sync = false;
+                    tracing::info!(backend = %key, pool = reply.Pool, requested = plan.target, "反向端点：池大小已生效");
+                } else {
+                    tracing::warn!(backend = %key, error = %reply.Error, "Reverse scale rejected");
+                }
+            } else {
+                tracing::warn!(backend = %key, "Reverse scale reply missing");
+            }
+        }
+        tokio::select! {
+            () = conn.wait_closed() => break,
+            () = tokio::time::sleep(SCALE_INTERVAL) => {},
+        }
+    }
+}
+
+/// Hold new leases until the backend finishes retiring idle sessions.
+struct ScalePlan<'a> {
+    ctx: &'a ConnContext,
     target: i64,
-    seq: i64,
-    replies: &mut mpsc::Receiver<ReverseScaleAck>,
-) -> bool {
-    let previous = pool.budget_of(&config.slave_id);
-    let growing = target > previous;
-    if !conn.send_text(
-        ReverseScale {
-            Pool: target,
-            Seq: seq,
-            ..Default::default()
-        }
-        .to_json(),
-    ) {
-        return false;
-    }
-    let deadline = std::time::Instant::now() + SCALE_ACK_TIMEOUT;
-    let reply = loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            tracing::warn!(backend = %config.slave_id, seq, "反向端点：后端没有在超时内确认池大小");
-            break None;
-        }
-        match tokio::time::timeout(remaining, replies.recv()).await {
-            Err(_) => break None,
-            Ok(None) => {
-                tracing::warn!(backend = %config.slave_id, "反向端点：等待 scale 应答时控制链断开");
-                break None;
-            }
-            Ok(Some(reply)) if reply.Seq == seq => break Some(reply),
-            Ok(Some(reply)) => {
-                tracing::warn!(
-                    backend = %config.slave_id,
-                    stale_seq = reply.Seq,
-                    waiting = seq,
-                    "反向端点：跳过过期的 scale 应答"
-                );
-            }
-        }
-    };
-    let Some(reply) = reply else {
-        // 预算不动，下一轮重试
-        return false;
-    };
-    if !reply.Error.is_empty() {
-        tracing::warn!(backend = %config.slave_id, target, error = %reply.Error, "反向端点：后端拒绝池大小");
-        return false;
-    }
-    pool.set_budget(&config.slave_id, reply.Pool);
-    tracing::info!(
-        backend = %config.slave_id,
-        pool = reply.Pool,
-        requested = target,
-        seq,
-        "反向端点：池大小已生效"
-    );
-    if !growing {
-        reclaim_idle(pool, &config.slave_id, reply.Pool.max(0) as usize).await;
-    }
-    true
+    shrinking: bool,
 }
 
-/// 缩容后把多出来的空闲连接关掉（用 TRY_AGAIN_LATER 让后端退避）。
-async fn reclaim_idle(pool: &Arc<ReversePool>, slave_id: &str, target: usize) {
-    for _ in 0..RECLAIM_ATTEMPTS {
-        let connected = pool.connected_count(slave_id);
-        if connected <= target {
+impl<'a> ScalePlan<'a> {
+    fn begin(ctx: &'a ConnContext, sync: bool) -> Option<Self> {
+        let mut inner = ctx.pool.lock();
+        let entry = inner.backends.get_mut(&ctx.config.slave_id)?;
+        if entry.generation != ctx.generation || entry.shrinking {
+            return None;
+        }
+        let need = entry.demand();
+        let target = if need == 0 && entry.last_active.elapsed() >= SHRINK_HOLD {
+            DEFAULT_REVERSE_POOL
+        } else {
+            normalize_pool(Some(need.max(entry.budget)))
+        };
+        if !sync && target == entry.budget {
+            return None;
+        }
+        entry.shrinking = target < entry.budget;
+        Some(Self {
+            ctx,
+            target,
+            shrinking: entry.shrinking,
+        })
+    }
+
+    async fn apply(&self, budget: i64) {
+        let key = &self.ctx.config.slave_id;
+        let pool = &self.ctx.pool;
+        {
+            let mut inner = pool.lock();
+            let Some(entry) = inner.backends.get_mut(key) else {
+                return;
+            };
+            if entry.generation != self.ctx.generation {
+                return;
+            }
+            entry.budget = budget;
+        }
+        if !self.shrinking {
             return;
         }
-        let reclaimed = pool.take_newest_idle(slave_id, connected - target);
-        if reclaimed.is_empty() {
-            return;
+        // The backend selects the retiring sockets before reporting its target.
+        for _ in 0..RECLAIM_ATTEMPTS {
+            if pool.idle_count(key) <= budget as usize {
+                return;
+            }
+            tokio::time::sleep(RECLAIM_GRACE).await;
         }
-        for session in reclaimed {
+        let extra = pool.idle_count(key).saturating_sub(budget as usize);
+        for session in pool.take_newest_idle(key, extra) {
             session.close(BUSY_CLOSE).await;
         }
-        // 后端会把「它没标记退役」的连接重拨回来，给一点时间再判断还剩几条
-        tokio::time::sleep(RECLAIM_GRACE).await;
     }
-    let connected = pool.connected_count(slave_id);
-    if connected > target {
-        tracing::warn!(
-            backend = %slave_id,
-            excess = connected - target,
-            target,
-            "反向端点：后端仍持有超出目标的连接，留到下一轮处理"
-        );
+}
+
+impl Drop for ScalePlan<'_> {
+    fn drop(&mut self) {
+        if self.shrinking
+            && let Some(entry) = self.ctx.pool.lock().backends.get_mut(&self.ctx.config.slave_id)
+            && entry.generation == self.ctx.generation
+        {
+            entry.shrinking = false;
+            self.ctx.pool.notify.notify_waiters();
+        }
     }
+}
+
+async fn push_scale(
+    conn: &WsConn,
+    target: i64,
+    seq: i64,
+    frames: &mut mpsc::Receiver<BufferedFrame>,
+) -> Option<ReverseScaleAck> {
+    let request = ReverseScale {
+        Pool: target,
+        Seq: seq,
+        ..Default::default()
+    };
+    if !conn.send_text(request.to_json()) {
+        return None;
+    }
+    tokio::time::timeout(SCALE_ACK_TIMEOUT, async {
+        while let Some(frame) = frames.recv().await {
+            let SessionFrame::Text(text) = frame.into_frame() else {
+                continue;
+            };
+            let Ok(raw) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            if raw.get("Seq").and_then(serde_json::Value::as_i64) == Some(seq)
+                && raw.get("Pool").and_then(serde_json::Value::as_i64).is_some()
+                && let Ok(reply) = ReverseFrame::decode_reply(&raw)
+            {
+                return Some(reply);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn build_tls_acceptor(config: &ReverseEndpointConfig) -> Result<tokio_rustls::TlsAcceptor, String> {
@@ -1874,7 +1869,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn reverse_connection_stops_when_receive_buffer_fills() {
+    async fn reverse_connection_backpressures_bursts_within_both_limits() {
         use tokio_tungstenite::tungstenite::protocol::Role;
 
         for (size, count) in [(1, RECEIVE_FRAME_LIMIT + 1), (RECEIVE_BYTE_LIMIT / 2 + 1, 2)] {
@@ -1887,17 +1882,21 @@ mod tests {
                     peer.send(Message::text("a".repeat(size))).await.unwrap();
                 }
             });
-            tokio::time::timeout(Duration::from_secs(5), conn.wait_closed())
+            tokio::time::timeout(Duration::from_secs(5), sending)
                 .await
+                .unwrap()
                 .unwrap();
-            assert!(conn.state.overflowed.load(Ordering::Acquire));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!conn.state.overflowed.load(Ordering::Acquire));
             assert!(frames.len() <= RECEIVE_FRAME_LIMIT);
-            let mut bytes = 0;
-            while let Ok(frame) = frames.try_recv() {
-                bytes += frame.bytes;
+            assert!(frames.len() * size <= RECEIVE_BYTE_LIMIT);
+            for _ in 0..count {
+                let frame = tokio::time::timeout(Duration::from_secs(2), frames.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(frame.bytes, size);
             }
-            assert!(bytes <= RECEIVE_BYTE_LIMIT);
-            sending.await.unwrap();
         }
     }
 
@@ -2017,16 +2016,71 @@ mod tests {
         assert_eq!(pool.max_total(), 3);
     }
 
-    #[test]
-    fn pool_counts_demand_from_borrowed_and_waiting() {
-        let pool = ReversePool::new(1, None);
+    #[tokio::test]
+    async fn cancelled_waiters_do_not_leak_across_reloads() {
+        let pool = Arc::new(ReversePool::new(1, None));
         pool.register("a");
-        pool.note_borrowed("a", 1);
-        pool.note_waiting("a", 2);
-        assert_eq!(pool.demand_of("a"), 3);
-        pool.note_borrowed("a", -1);
-        pool.note_waiting("a", -5);
-        assert_eq!(pool.demand_of("a"), 0, "计数不允许为负");
+        for _ in 0..3 {
+            let mut future = Box::pin(pool.acquire("a", ACQUIRE_TIMEOUT));
+            assert!(futures_util::poll!(&mut future).is_pending());
+            assert_eq!(pool.demand_of("a"), 1);
+        }
+        assert_eq!(pool.demand_of("a"), 0);
+        let mut old = Box::pin(pool.acquire("a", ACQUIRE_TIMEOUT));
+        assert!(futures_util::poll!(&mut old).is_pending());
+        pool.drop_slave("a").await;
+        pool.register("a");
+        let mut current = Box::pin(pool.acquire("a", ACQUIRE_TIMEOUT));
+        assert!(futures_util::poll!(&mut current).is_pending());
+        assert!(matches!(old.await, Err(ReversePoolError::NotRegistered { .. })));
+        assert_eq!(pool.demand_of("a"), 1);
+        drop(current);
+        assert_eq!(pool.demand_of("a"), 0);
+    }
+
+    #[tokio::test]
+    async fn shrink_only_runs_when_idle_and_blocks_new_leases_until_ack() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let pool = Arc::new(ReversePool::new(2, None));
+        let config = config(2);
+        let key = config.slave_id.clone();
+        let generation = pool.register_backend(&key, 2).unwrap();
+        let ctx = ConnContext {
+            config,
+            pool: pool.clone(),
+            generation,
+            control: Arc::new(tokio::sync::Mutex::new(())),
+            shutdown: watch::channel(false).1,
+        };
+        let (stream, _peer) = tokio::io::duplex(1024);
+        let ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+        let (conn, frames) = spawn_conn(ws, CONTROL_READ_WINDOW, None);
+        let session = Arc::new(ReverseSession {
+            id: "leased".into(),
+            slave_id: key.clone(),
+            generation,
+            arrival: AtomicI64::new(0),
+            released: AtomicBool::new(false),
+            conn,
+            frames: tokio::sync::Mutex::new(frames),
+        });
+        assert!(pool.put(&key, session));
+        let mut first = pool.acquire(&key, ACQUIRE_TIMEOUT).await.unwrap();
+        pool.lock().backends.get_mut(&key).unwrap().last_active -= SHRINK_HOLD;
+        assert!(ScalePlan::begin(&ctx, false).is_none());
+        first.release();
+        assert!(ScalePlan::begin(&ctx, false).is_none());
+        pool.lock().backends.get_mut(&key).unwrap().last_active -= SHRINK_HOLD;
+        let plan = ScalePlan::begin(&ctx, false).unwrap();
+        assert_eq!(plan.target, 1);
+        let mut waiting = Box::pin(pool.acquire(&key, ACQUIRE_TIMEOUT));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        plan.apply(1).await;
+        drop(plan);
+        let mut next = waiting.await.unwrap();
+        assert_eq!(pool.budget_of(&key), 1);
+        next.release();
+        pool.shutdown().await;
     }
 
     #[test]

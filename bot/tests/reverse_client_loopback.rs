@@ -290,3 +290,132 @@ async fn a_task_without_a_dialled_backend_fails_without_hanging() {
 
     endpoint.stop().await;
 }
+
+#[tokio::test]
+async fn reverse_health_check_honors_timeout_and_distinguishes_busy_from_offline() {
+    let key = "reverse-health";
+    let (endpoint, port) = start_endpoint(key).await;
+    let mut slave = reverse_slave(key);
+    slave.id = None;
+    slave.comment = key.to_owned();
+    let client = MiaoSpeedClient::new(slave, ping_request(), Vec::new(), Default::default()).unwrap();
+    let check = || {
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            client.ping_result(Duration::from_millis(50), Duration::from_secs(2)),
+        )
+    };
+    assert_eq!(check().await.unwrap().error, "unreachable");
+    dial_in(port, "health-busy", 0).await;
+    let mut lease = global_pool().acquire(key, Duration::from_secs(1)).await.unwrap();
+    assert_eq!(check().await.unwrap().error, "busy");
+    assert_eq!(global_pool().demand_of(key), 1);
+    lease.release();
+    endpoint.stop().await;
+    assert_eq!(check().await.unwrap().error, "configuration");
+}
+
+struct SlowObserver;
+
+impl koipy_bot::miaospeed::progress::ProgressObserver for SlowObserver {
+    fn on_progress<'a>(
+        &'a self,
+        _: &'a mut MiaoSpeedClient,
+        _: &'a koipy_core::miaospeed::SlaveResponse,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), koipy_bot::miaospeed::domain::BackendError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn on_error<'a>(
+        &'a self,
+        _: &'a mut MiaoSpeedClient,
+        _: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), koipy_bot::miaospeed::domain::BackendError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn progress_presentation_never_blocks_the_final_result() {
+    let key = "reverse-burst";
+    let (endpoint, port) = start_endpoint(key).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/"))
+        .await
+        .unwrap();
+    ws.send(Message::text(hello_frame("burst").to_string())).await.unwrap();
+    assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+    let backend = tokio::spawn(async move {
+        assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+        for index in 0..64 {
+            let progress = json!({"Progress":{"Index":index,"Record":{"ProxyInfo":{"Name":format!("n{index}")}}}});
+            ws.send(Message::text(progress.to_string())).await.unwrap();
+        }
+        ws.send(Message::text(result_frame("4.7.4"))).await.unwrap();
+        let _ = ws.next().await;
+    });
+    let nodes = (0..64).map(|i| json!({"name":format!("n{i}")})).collect();
+    let mut client = MiaoSpeedClient::new(reverse_slave(key), ping_request(), nodes, Default::default()).unwrap();
+    let registry = Arc::new(ConnectionRegistry::isolated());
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.start("burst", &registry, Some(Arc::new(SlowObserver)), &FakeLang),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.data.get("version"), Some(&json!("4.7.4")));
+    assert!(
+        client
+            .accumulator
+            .progress_data
+            .values()
+            .any(|v| v.as_array().is_some_and(|a| a.len() == 64))
+    );
+    assert_eq!(global_pool().idle_count(key), 1);
+    endpoint.stop().await;
+    backend.await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "Set MIAOSPEED_EXE to run the local backend integration test"]
+async fn real_reverse_backend_restores_parallel_leases_after_restart() {
+    let key = "reverse-live";
+    let (endpoint, port) = start_endpoint(key).await;
+    let launch = || {
+        let mut cmd = tokio::process::Command::new(std::env::var_os("MIAOSPEED_EXE").expect("MIAOSPEED_EXE"));
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+        cmd.args([
+            "server",
+            "-connect",
+            &format!("ws://127.0.0.1:{port}/reverse"),
+            "-token",
+            TOKEN,
+        ])
+        .current_dir(std::env::current_exe().unwrap().parent().unwrap())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+    };
+    let client = MiaoSpeedClient::new(reverse_slave(key), ping_request(), Vec::new(), Default::default()).unwrap();
+    let wait = Duration::from_secs(10);
+    for _ in 0..2 {
+        let mut backend = launch();
+        let result = client.ping_result(wait, wait).await;
+        assert_eq!(result.error, "");
+        assert!(!result.version.is_empty());
+        let mut first = global_pool().acquire(key, wait).await.unwrap();
+        let mut second = global_pool().acquire(key, wait).await.unwrap();
+        assert_eq!(global_pool().demand_of(key), 2);
+        first.release();
+        second.release();
+        backend.kill().await.unwrap();
+        tokio::time::timeout(wait, async {
+            while global_pool().connected_count(key) != 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    endpoint.stop().await;
+}

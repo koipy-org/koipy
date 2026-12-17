@@ -498,11 +498,11 @@ impl MiaoSpeedSlave {
     /// Returns the key identifying this backend's transport.
     pub fn transport_key(&self) -> String {
         self.id
-            .clone()
-            .or_else(|| Some(self.comment.clone()))
-            .unwrap_or_default()
-            .trim()
-            .to_string()
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| self.comment.trim())
+            .to_owned()
     }
 
     /// Checks whether the backend needs a transport security warning.
@@ -579,7 +579,12 @@ fn parse_slave(item: &Value) -> Option<ParsedSlave> {
     match slave_type {
         "miaospeed" => serde_yaml::from_value::<MiaoSpeedSlave>(item.clone())
             .ok()
-            .map(|s| ParsedSlave::MiaoSpeed(Box::new(s))),
+            .map(|mut s| {
+                if s.is_reverse() && s.id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+                    s.id = Some(s.transport_key());
+                }
+                ParsedSlave::MiaoSpeed(Box::new(s))
+            }),
         "fulltclash" => serde_yaml::from_value::<AiohttpWsSlave>(item.clone())
             .ok()
             .map(|mut s| {
@@ -588,6 +593,17 @@ fn parse_slave(item: &Value) -> Option<ParsedSlave> {
             }),
         _ => None,
     }
+}
+
+fn slave_merge_key(map: &Mapping) -> Option<&Value> {
+    let id = map.get("id");
+    if map.get("type").and_then(Value::as_str) == Some("miaospeed")
+        && map.get("reverse").and_then(Value::as_bool) == Some(true)
+        && id.is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
+    {
+        return map.get("comment");
+    }
+    id.filter(|v| !v.is_null())
 }
 
 /// Merges known backend entries by ID and type with incoming fields taking precedence.
@@ -603,16 +619,10 @@ fn merge_slave_entries(existing: &mut Vec<Value>, incoming: &[Value]) {
         if !matches!(slave_type, "miaospeed" | "fulltclash") {
             continue;
         }
-        let slave_id = item_map
-            .get(Value::String("id".to_string()))
-            .cloned()
-            .unwrap_or(Value::Null);
+        let slave_id = slave_merge_key(item_map);
         let position = existing.iter().position(|candidate| {
             candidate.as_mapping().is_some_and(|candidate_map| {
-                let candidate_id = candidate_map
-                    .get(Value::String("id".to_string()))
-                    .cloned()
-                    .unwrap_or(Value::Null);
+                let candidate_id = slave_merge_key(candidate_map);
                 let candidate_type = candidate_map
                     .get(Value::String("type".to_string()))
                     .and_then(Value::as_str)

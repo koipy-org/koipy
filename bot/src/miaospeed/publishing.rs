@@ -57,10 +57,7 @@ pub fn info_table_from_data(data: &Map<String, Value>) -> InfoTable {
     let mut table = InfoTable::new();
     for (label, column) in data {
         if label == STYLE_KEY {
-            table.insert(
-                label.clone(),
-                vec![CellValue::scalar(column.to_string())],
-            );
+            table.insert(label.clone(), vec![CellValue::scalar(column.to_string())]);
             continue;
         }
         if label.starts_with('_') {
@@ -164,7 +161,7 @@ fn build_draw_config(
         task_create_time: request.task.createTime,
         contain_geo: request.contain_geo(),
         contain_ping: request.contain_ping(),
-        slave_ready: request.slave.as_ref().is_some_and(|s| !s.is_reverse()),
+        slave_ready: request.slave.as_ref().is_some_and(|s| s.ready()),
         ping_url: request.runtime.pingURL.clone().unwrap_or_default(),
     };
     cfg
@@ -638,6 +635,31 @@ mod tests {
 
     fn resources_dir() -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../resources")
+    }
+
+    #[test]
+    fn single_reverse_backend_reports_plaintext_only() {
+        for tls in [false, true] {
+            let request = TaskRequest {
+                slave: Some(koipy_core::config::model::MiaoSpeedSlave {
+                    reverse: true,
+                    reverseTLS: tls,
+                    comment: "local".into(),
+                    token: Some("test".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let draw = build_draw_config(
+                &request,
+                &TaskResult::default(),
+                &KoiConfig::default(),
+                &pack(),
+                &resources_dir(),
+                "test",
+            );
+            assert_eq!(draw.is_unsafe_backend(), !tls);
+        }
     }
 
     fn data_koi() -> Map<String, Value> {
