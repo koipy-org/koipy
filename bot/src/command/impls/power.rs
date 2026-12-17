@@ -1,7 +1,8 @@
 //! Handles shutdown, display settings, group access, and configuration reloads.
 
-use super::{getargs, invoked_name, lang_text};
+use super::{getargs, invoked_name, lang_text, lang_text_or};
 use crate::command::{Action, Format, MessageContext};
+use crate::query::{Api, InlineButton};
 use crate::state::AppState;
 
 /// Replies before asking the bot to shut down.
@@ -82,6 +83,11 @@ fn set_anti_group(state: &AppState) -> Vec<Action> {
 
 /// Offers configuration reload options.
 pub fn reload(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
+    let (text, buttons) = reload_page(state);
+    vec![Action::keyboard(text, buttons)]
+}
+
+pub(crate) fn reload_page(state: &AppState) -> (String, Vec<Vec<InlineButton>>) {
     let text = format!(
         "{}{}{}\n{}{}",
         lang_text(state, "reload1"),
@@ -90,7 +96,17 @@ pub fn reload(_ctx: &MessageContext, state: &AppState) -> Vec<Action> {
         lang_text(state, "reload5"),
         lang_text(state, "reload3"),
     );
-    vec![Action::plain(text)]
+    let buttons = vec![vec![
+        InlineButton::localized(
+            &lang_text_or(state, "reload4_button", "{c:primary}‣ 选项1 {}"),
+            Api::CFG_SAVE_AND_RELOAD,
+        ),
+        InlineButton::localized(
+            &lang_text_or(state, "reload5_button", "{c:primary}‣ 选项2 {}"),
+            Api::CFG_RELOAD,
+        ),
+    ]];
+    (text, buttons)
 }
 
 #[cfg(test)]
@@ -215,9 +231,23 @@ mod tests {
     }
 
     #[test]
-    fn reload_lists_reload_options() {
-        let body = only_text(reload(&ctx("/reload"), &state()));
-        assert!(!body.is_empty());
+    fn reload_offers_save_and_discard_in_one_row() {
+        use crate::query::router::{CallbackRoute, route_str};
+
+        let actions = reload(&ctx("/reload"), &state());
+        let [Action::ReplyKeyboard { text, buttons, .. }] = actions.as_slice() else {
+            panic!("Expected a reload keyboard");
+        };
+        assert!(text.contains("保存内存中的配置文件改动并重载"));
+        assert!(text.contains("丢弃内存中的改动重新读取配置文件"));
+        assert_eq!(buttons.len(), 1);
+        let [save, discard] = buttons[0].as_slice() else {
+            panic!("Expected two reload options");
+        };
+        assert_eq!(save.text.trim(), "‣ 选项1");
+        assert_eq!(discard.text.trim(), "‣ 选项2");
+        assert_eq!(route_str(&save.callback_data), CallbackRoute::CfgSaveAndReload);
+        assert_eq!(route_str(&discard.callback_data), CallbackRoute::CfgReload);
     }
 
     fn only_text(actions: Vec<Action>) -> String {

@@ -68,6 +68,21 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
         }
     };
 
+    if matches!(
+        route,
+        CallbackRoute::CfgReloadPage | CallbackRoute::CfgSaveAndReload | CallbackRoute::CfgReload
+    ) && !crate::filters::is_actor_in(
+        &config.admin,
+        query.sender_id().bare_id(),
+        query.sender().and_then(|p| p.username()),
+    ) {
+        let _ = query
+            .answer()
+            .alert(lang_or!(state, "is_not_admin", crate::filters::IS_NOT_ADMIN_FALLBACK))
+            .send()
+            .await;
+        return Ok(false);
+    }
     if config.bot.strictMode && matches!(query.raw, tl::enums::Update::BotCallbackQuery(_)) {
         let owner = if let Some(msg) = message.as_ref() {
             let chat = msg.peer_id().bot_api_dialog_id_unchecked();
@@ -182,17 +197,7 @@ pub async fn handle_callback(client: &Client, state: &Arc<AppState>, query: Call
             msg.edit(parsed_input(state, &text)).await.map_err(crate::Error::from)
         }
         (CallbackRoute::CfgReloadPage, Some(msg), _) => {
-            let text = reload_page_text(state);
-            let buttons = vec![vec![
-                InlineButton::localized(
-                    &lang_or!(state, "reload4_button", "{c:primary}‣ 选项1 {}"),
-                    Api::CFG_SAVE_AND_RELOAD,
-                ),
-                InlineButton::localized(
-                    &lang_or!(state, "reload5_button", "{c:primary}‣ 选项2 {}"),
-                    Api::CFG_RELOAD,
-                ),
-            ]];
+            let (text, buttons) = crate::command::impls::power::reload_page(state);
             edit_or_reply(state, msg, &text, Some(buttons)).await
         }
         (CallbackRoute::CfgSaveAndReload, Some(msg), _) => {
@@ -460,19 +465,6 @@ fn selection_cache_key(message: &grammers_client::message::Message) -> String {
     let chat_id = message.peer_id().bot_api_dialog_id_unchecked();
     let msg_id = message.reply_to_message_id().unwrap_or_else(|| message.id());
     format!("{chat_id}:{msg_id}")
-}
-
-/// Formats the configuration reload prompt.
-fn reload_page_text(state: &AppState) -> String {
-    let lang = |k: &str| state.language().get(k).unwrap_or("").to_string();
-    format!(
-        "{}{}{}\n{}{}",
-        lang("reload1"),
-        lang("reload4"),
-        lang("reload2"),
-        lang("reload5"),
-        lang("reload3"),
-    )
 }
 
 /// Maximum wait for rule input.
@@ -1235,6 +1227,28 @@ async fn edit_or_reply(
 mod tests {
     use super::*;
     use crate::miaospeed::task_types::{Task, TaskRequest};
+
+    #[test]
+    fn reload_saves_or_discards_pending_changes() -> koipy_core::Result<()> {
+        use koipy_core::config::{KoiConfig, load_file};
+        let dir = std::env::temp_dir().join(format!("koipy_reload_{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).expect("create test directory");
+        let path = dir.join("config.yaml");
+        let original = "bot:\n  antiGroup: false\n";
+        std::fs::write(&path, original).expect("write test config");
+        let pending = KoiConfig::from_yaml_str("bot:\n  antiGroup: true\n")?;
+        let state = AppState::new(pending.clone(), crate::state::builtin_language());
+        state.set_config_path(path.clone());
+        assert!(reload_config(&state, false));
+        assert!(!state.config().bot.antiGroup);
+        assert_eq!(std::fs::read_to_string(&path).expect("read test config"), original);
+        state.replace_config(pending);
+        assert!(reload_config(&state, true));
+        assert!(state.config().bot.antiGroup);
+        assert!(load_file(&path)?.config.bot.antiGroup);
+        std::fs::remove_dir_all(dir).expect("remove test directory");
+        Ok(())
+    }
 
     #[test]
     fn panel_about_button_matches_about_command() {
