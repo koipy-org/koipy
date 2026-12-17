@@ -8,8 +8,8 @@ use ab_glyph::ScaleFont;
 use image::{Rgba, RgbaImage};
 
 use crate::Result;
-use crate::export::emoji::{EmojiSource, to_nodes};
-use crate::export::font::{KoiFont, TextMeter};
+use crate::export::emoji::EmojiSource;
+use crate::export::font::KoiFont;
 
 /// Caches decoded images by path and resized copies by dimensions.
 static IMAGE_ASSETS: OnceLock<Mutex<HashMap<PathBuf, Arc<ImageAsset>>>> = OnceLock::new();
@@ -71,9 +71,9 @@ pub(crate) fn resized_asset(asset: &Arc<ImageAsset>, w: u32, h: u32) -> Arc<Rgba
 pub struct TextOpts<'a> {
     /// Resolves the emoji provider for drawing text.
     pub emoji_source: Option<&'a EmojiSource>,
-    /// `emoji_position_offset`。
+    pub font_offset_y: i64,
     pub emoji_offset: (i64, i64),
-    /// `invert_color`：emoji 先做 RGB 反色再**不带掩码**粘贴。
+    /// Invert emoji colors before the final report inversion.
     pub invert_emoji: bool,
     /// `frame_index >= 0` 时按帧给文本逐字符上彩虹色。
     pub frame_index: i64,
@@ -85,6 +85,7 @@ impl Default for TextOpts<'_> {
     fn default() -> Self {
         Self {
             emoji_source: None,
+            font_offset_y: 0,
             emoji_offset: (0, 0),
             invert_emoji: false,
             frame_index: -1,
@@ -288,7 +289,7 @@ impl Canvas {
         let size = size.clamp(12, 96);
         let glyph = (size * 2 / 3).max(8);
         let left = x + (size - glyph) / 2;
-        let top = y + 6 + (size - glyph) / 2;
+        let top = y + (size - glyph) / 2;
         let center = left + glyph / 2;
         let color = match status {
             "🟩" => [83, 173, 85],
@@ -526,79 +527,6 @@ impl Canvas {
         img
     }
 
-    /// Draws text on the canvas.
-    pub fn draw_text(&mut self, x: i64, y: i64, text: &str, fill: [u8; 3], font: &KoiFont, opts: &TextOpts) {
-        let scaled = font.scaled();
-        let ascent = scaled.ascent();
-        let font_size = font.size();
-        let animated = opts.frame_index >= 0;
-        if !animated && text.is_ascii() && !text.contains('\n') {
-            self.draw_str(x, y, text.strip_suffix('\r').unwrap_or(text), fill, font, ascent);
-            return;
-        }
-
-        let mut pen_y = y;
-        for line in to_nodes(text) {
-            let mut pen_x = x;
-            for node in line {
-                let text_width = font.text_width(&node.content);
-                if !node.is_emoji {
-                    if animated {
-                        for (idx, ch) in node.content.chars().enumerate() {
-                            let rgb = frame_color(opts.frame_index, idx);
-                            self.draw_char(pen_x, pen_y, ch, rgb, font, ascent);
-                            pen_x += scaled.h_advance(scaled.glyph_id(ch)) as i64;
-                        }
-                    } else {
-                        self.draw_str(pen_x, pen_y, &node.content, fill, font, ascent);
-                        pen_x += text_width;
-                    }
-                    continue;
-                }
-
-                // emoji node
-                let mut stream_path = None;
-                if let Some(source) = opts.emoji_source {
-                    stream_path = source.get_file_path(&node.content);
-                }
-
-                let Some(path) = stream_path else {
-                    self.draw_str(pen_x, pen_y, &node.content, fill, font, ascent);
-                    pen_x += text_width;
-                    continue;
-                };
-
-                let Some(asset) = image_asset(&path) else {
-                    self.draw_str(pen_x, pen_y, &node.content, fill, font, ascent);
-                    pen_x += text_width;
-                    continue;
-                };
-
-                let width = (1.0f32 * font_size as f32) as i64; // emoji_scale_factor 恒为 1
-                let size_w = width.max(1) as u32;
-                let size_h = ((asset.original.height() as f32 / asset.original.width().max(1) as f32) * size_w as f32)
-                    .ceil() as u32;
-                let bitmap = resized_asset(&asset, size_w, size_h);
-
-                let (ox, oy) = opts.emoji_offset;
-                if opts.invert_emoji {
-                    // Invert a copy to avoid changing the cached image.
-                    let mut inverted = bitmap.as_ref().clone();
-                    for px in inverted.pixels_mut() {
-                        px.0[0] = 255 - px.0[0];
-                        px.0[1] = 255 - px.0[1];
-                        px.0[2] = 255 - px.0[2];
-                    }
-                    self.paste(&inverted, pen_x + ox, pen_y + oy);
-                } else {
-                    self.paste_masked(bitmap.as_ref(), pen_x + ox, pen_y + oy);
-                }
-                pen_x += width;
-            }
-            pen_y += opts.spacing + font_size;
-        }
-    }
-
     /// Draws the entire string without splitting out emoji.
     pub fn draw_str(&mut self, x: i64, y: i64, text: &str, fill: [u8; 3], font: &KoiFont, ascent: f32) {
         self.glyphs.select_font(font);
@@ -710,10 +638,6 @@ impl Canvas {
             }
             pen_x += scaled.h_advance(gid);
         }
-    }
-
-    fn draw_char(&mut self, x: i64, y: i64, ch: char, fill: [u8; 3], font: &KoiFont, ascent: f32) {
-        self.draw_str(x, y, ch.encode_utf8(&mut [0; 4]), fill, font, ascent);
     }
 
     /// Converts the canvas to RGB pixels.

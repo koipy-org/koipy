@@ -86,8 +86,6 @@ pub struct DrawConfig {
     pub slave_version: String,
     pub thread_num: String,
     pub last_index_compensation: i64,
-    /// Fixed text offset independent of row spacing.
-    pub ctofs: f64,
     pub speed_block_width: i64,
     pub no_footer: bool,
     pub no_unlocked_stats: bool,
@@ -119,7 +117,6 @@ impl Default for DrawConfig {
             slave_version: String::new(),
             thread_num: String::new(),
             last_index_compensation: 0,
-            ctofs: 13.0,
             speed_block_width: 20,
             no_footer: false,
             no_unlocked_stats: false,

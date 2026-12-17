@@ -397,6 +397,10 @@ impl Pixel {
     }
 }
 
+fn zero_offset(value: &i32) -> bool {
+    *value == 0
+}
+
 cfg_struct! {
     pub struct ImageCfg {
         title: String = "Koipy".to_string(),
@@ -404,6 +408,10 @@ cfg_struct! {
         speedFormat: String = SPEED_FORMAT_BYTE_DECIMAL.to_string(),
         pixelThreshold: String = "2500x3500".to_string(),
         font: String = DEFAULT_FONT_PATH.to_string(),
+        #[serde(skip_serializing_if = "zero_offset")]
+        fontOffsetY: i32 = 0,
+        #[serde(skip_serializing_if = "zero_offset")]
+        emojiOffsetY: i32 = 0,
         emoji: EmojiCfg = EmojiCfg::default(),
         endColorsSwitch: bool = false,
         compress: bool = false,

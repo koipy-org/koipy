@@ -1,6 +1,7 @@
 //! Lays out and renders task results and topology reports.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -12,6 +13,7 @@ use crate::export::config::{DrawConfig, ExportLang};
 use crate::export::data::{CellValue, InfoTable, MergeRuns};
 use crate::export::font::{KoiFont, TextMeter};
 use crate::export::helper::atof;
+use crate::export::text::TextMetrics;
 use crate::export::{Canvas, EmojiSource, TextOpts};
 use ab_glyph::ScaleFont;
 use chrono::Timelike;
@@ -122,6 +124,7 @@ pub struct KoiDraw {
     pub meter: Box<dyn TextMeter>,
     /// 渲染字体（与 meter 同一字体文件）。
     pub font: KoiFont,
+    metrics: RefCell<TextMetrics>,
     pub width: i64,
     pub width_list: Vec<i64>,
     pub height: i64,
@@ -284,6 +287,7 @@ impl KoiDraw {
         let end_color_flag = cfg.image.endColorsSwitch;
 
         let mut draw = Self {
+            metrics: RefCell::default(),
             meter: match meter {
                 Some(m) => m,
                 // Share parsed font data across sizes.
@@ -320,7 +324,9 @@ impl KoiDraw {
         let (width, width_list) = draw.get_width(0);
         draw.width = width;
         draw.width_list = width_list;
-        draw.height = draw.get_height();
+        if !draw.is_pro {
+            draw.fit_rows();
+        }
         Ok(draw)
     }
 
@@ -727,42 +733,97 @@ impl KoiDraw {
         getrgb(&self.color.font.value)
     }
 
-    /// Draws report information around the results table.
-    pub(crate) fn draw_info(&self, img: &mut Canvas, title: Option<&str>) -> Result<()> {
-        let title = match (title, self.variant) {
-            (Some(t), _) => t.to_string(),
-            (None, _) => {
-                let mut t = format!("{} - {}", self.cfg.image.title, self.cfg.slavereq.task_name);
-                if !self.cfg.slavereq.task_site.is_empty() {
-                    t += &format!(" | {}", self.cfg.slavereq.task_site);
-                }
-                t
-            }
-        };
-        let font_c = self.font_color()?;
-        let ct_y = self.cfg.ctofs as i64 - 7;
-        let x = self.get_mid(0, self.width, &title);
-        img.draw_str(x, ct_y, &title, font_c, &self.font, self.font.scaled().ascent());
+    fn title(&self) -> String {
+        if self.variant == KoiVariant::TopoOutbound {
+            return "出口分析".to_owned();
+        }
+        let mut title = format!("{} - {}", self.cfg.image.title, self.cfg.slavereq.task_name);
+        if !self.cfg.slavereq.task_site.is_empty() {
+            title += &format!(" | {}", self.cfg.slavereq.task_site);
+        }
+        title
+    }
 
-        if !self.cfg.no_footer {
-            let footer = self.footer1();
-            let footer2 = self.footer2(&self.cfg.clock_emoji(), &self.cfg.tz_name());
-            let opts = TextOpts {
-                emoji_source: Some(&self.emoji_source),
-                emoji_offset: (0, 8),
-                invert_emoji: self.cfg.image.invert,
-                ..TextOpts::default()
+    fn text_options(&self, frame_index: i64) -> TextOpts<'_> {
+        TextOpts {
+            emoji_source: Some(&self.emoji_source),
+            font_offset_y: self.cfg.image.fontOffsetY.into(),
+            emoji_offset: (0, self.cfg.image.emojiOffsetY.into()),
+            invert_emoji: self.cfg.image.invert,
+            frame_index,
+            ..TextOpts::default()
+        }
+    }
+
+    /// Reserve enough space for the tallest cell and both grid borders.
+    pub(super) fn fit_rows(&mut self) {
+        let mut tallest = 0;
+        {
+            let opts = self.text_options(-1);
+            let mut metrics = self.metrics.borrow_mut();
+            let mut measure = |text: &str| {
+                let height = if Canvas::is_health_status(text) {
+                    self.font.size().clamp(12, 96) * 2 / 3
+                } else {
+                    metrics.height(text, &self.font, &opts)
+                };
+                tallest = tallest.max(height);
             };
-            let y1 = self.height - (self.cfg.linespace - 4) * 2;
-            let y2 = self.height - (self.cfg.linespace - 5);
-            img.draw_text(10, y1, &footer, font_c, &self.font, &opts);
-            img.draw_text(10, y2, &footer2, font_c, &self.font, &opts);
+            measure(&self.title());
+            measure("100%");
+            if !self.cfg.no_footer {
+                measure(&self.footer1());
+                measure(&self.footer2(&self.cfg.clock_emoji(), &self.cfg.tz_name()));
+            }
+            for key in self.labels() {
+                measure(&key);
+            }
+            for (key, cells) in self.info.iter() {
+                if key == &self.lang.Export_SpeedPerSecond || key == &self.lang.Export_UpSpeedPerSecond {
+                    continue;
+                }
+                if self.is_pro && key == &self.lang.Export_Backend {
+                    for name in &self.slave_names {
+                        measure(name);
+                    }
+                    continue;
+                }
+                for cell in cells {
+                    match cell {
+                        CellValue::Nested(items) if self.is_pro => {
+                            for value in items {
+                                measure(value);
+                            }
+                        }
+                        _ => measure(&cell.display_text()),
+                    }
+                }
+            }
+        }
+        if self.cfg.image.logo && self.info.get(&self.lang.Export_Type).is_some() {
+            tallest = tallest.max(self.cfg.logosize * 3 / 2);
+        }
+        if self.emoji_enable && self.info.get(&self.lang.Export_Stack).is_some() {
+            tallest = tallest.max(25);
+        }
+        self.cfg.linespace = self.cfg.linespace.max(tallest + 4);
+        self.height = self.get_height();
+    }
+
+    pub(crate) fn draw_info(&self, img: &mut Canvas) -> Result<()> {
+        let title = self.title();
+        let x = self.get_mid(0, self.width, &title);
+        let ls = self.cfg.linespace;
+        self.draw_content(img, x, ls / 2, &title, -1)?;
+        if !self.cfg.no_footer {
+            let footer2 = self.footer2(&self.cfg.clock_emoji(), &self.cfg.tz_name());
+            self.draw_content(img, 10, self.height - 2 * ls + ls / 2, &self.footer1(), -1)?;
+            self.draw_content(img, 10, self.height - ls + ls / 2, &footer2, -1)?;
         }
         Ok(())
     }
 
-    /// Draws column labels.
-    pub(crate) fn draw_label(&self, img: &mut Canvas) -> Result<()> {
+    fn labels(&self) -> Vec<String> {
         let mut key_list = self.get_key_list();
         if let Some(pos) = key_list.iter().position(|k| *k == self.lang.Export_Http_s_Delay) {
             let new_text = if self.cfg.slavereq.ping_url.is_empty() {
@@ -774,66 +835,44 @@ impl KoiDraw {
             };
             key_list[pos] = new_text;
         }
-        let mut start_x = 0i64;
-        let mut laid_out = Vec::with_capacity(key_list.len());
-        for (i, info_width) in self.width_list.iter().enumerate() {
-            let end_x = start_x + info_width;
-            let key = key_list.get(i).cloned().unwrap_or_default();
-            let x = self.get_mid(start_x, end_x, &key);
-            laid_out.push((key, x));
-            start_x = end_x;
-        }
-        let font_c = self.font_color()?;
-        let ascent = self.font.scaled().ascent();
-        for (text, x) in laid_out {
-            img.draw_str(
-                x,
-                self.cfg.linespace + self.cfg.ctofs as i64 - 7,
-                &text,
-                font_c,
-                &self.font,
-                ascent,
-            );
+        key_list
+    }
+
+    pub(crate) fn draw_label(&self, img: &mut Canvas) -> Result<()> {
+        let mut start = 0;
+        let ls = self.cfg.linespace;
+        for (text, width) in self.labels().iter().zip(&self.width_list) {
+            let x = self.get_mid(start, start + width, text);
+            self.draw_content(img, x, ls + ls / 2, text, -1)?;
+            start += width;
         }
         Ok(())
     }
 
-    /// Draws the report's data cells.
-    fn draw_content(
+    pub(super) fn draw_content(
         &self,
         img: &mut Canvas,
         x: i64,
-        y: i64,
+        center: i64,
         content: &str,
-        fill: Option<&str>,
         frame_index: i64,
     ) -> Result<()> {
-        if img.draw_health_status(x, y, content, self.font.size()) {
+        let opts = self.text_options(frame_index);
+        let size = self.font.size().clamp(12, 96);
+        if img.draw_health_status(x, center - size / 2 + opts.emoji_offset.1, content, size) {
             return Ok(());
         }
-        let fill = match fill {
-            Some(f) => getrgb(f)?,
-            None => self.font_color()?,
-        };
-        let opts = TextOpts {
-            emoji_source: Some(&self.emoji_source),
-            emoji_offset: (0, 6),
-            invert_emoji: self.cfg.image.invert,
-            frame_index,
-            ..TextOpts::default()
-        };
-        img.draw_text(x, y, content, fill, &self.font, &opts);
+        img.draw_centered(
+            (x, center),
+            content,
+            self.font_color()?,
+            &self.font,
+            &opts,
+            &mut self.metrics.borrow_mut(),
+        );
         Ok(())
     }
 
-    /// 无 emoji 的正文绘制（序号、百分比等）。
-    fn draw_content_plain(&self, img: &mut Canvas, x: i64, y: i64, content: &str) -> Result<()> {
-        let fill = self.font_color()?;
-        img.draw_str(x, y, content, fill, &self.font, self.font.scaled().ascent());
-        Ok(())
-    }
-
-    /// Draws table lines for the report.
     fn draw_line_koi(&self, img: &mut Canvas) -> Result<()> {
         let lspace = self.cfg.linespace;
         let xline = getrgb(&self.cfg.xline_c)?;
@@ -982,9 +1021,8 @@ impl KoiDraw {
         let key_list = self.get_key_list();
         let height = self.get_height();
         let ls = self.cfg.linespace;
-        let y = height - (ls - 2) * 3;
+        let y = height - ls * 3;
         let mut start = 0i64;
-        let font_c = self.font_color()?;
         for (i, key) in key_list.iter().enumerate() {
             if ignore.contains(key) {
                 start += wis[i];
@@ -1014,7 +1052,7 @@ impl KoiDraw {
             let x = self.get_mid(start, start + wis[i], &percent_str);
             img.draw_block(
                 start,
-                y - 7,
+                y,
                 wis[i],
                 (raw_percent * ls as f64) as i64,
                 getrgb(&self.color.yes.value)?,
@@ -1022,7 +1060,7 @@ impl KoiDraw {
                 self.color.yes.alpha.clamp(0, 255) as u8,
                 self.end_color_flag,
             );
-            img.draw_str(x, y, &percent_str, font_c, &self.font, self.font.scaled().ascent());
+            self.draw_content(img, x, y + ls / 2, &percent_str, -1)?;
             start += wis[i];
         }
         Ok(())
@@ -1109,7 +1147,7 @@ impl KoiDraw {
     ) -> Result<()> {
         let ls = self.cfg.linespace;
         let mut logosize = self.cfg.logosize;
-        let ctofs = self.cfg.ctofs as i64 - 7;
+        let half = ls / 2;
         let content_lower = content.to_lowercase();
         let col_width = self.width_list.get(i2).copied().unwrap_or(0);
 
@@ -1140,7 +1178,7 @@ impl KoiDraw {
         };
         let _ = (key, t);
 
-        self.draw_content(img, x, (ls as f64 * y_idx) as i64 + ctofs, content, None, frame_index)
+        self.draw_content(img, x, (ls as f64 * y_idx) as i64 + half, content, frame_index)
     }
 
     // ---------------- 主渲染 ----------------
@@ -1160,12 +1198,12 @@ impl KoiDraw {
 
     fn render_koi(&self, frame_index: i64) -> Result<Canvas> {
         let ls = self.cfg.linespace;
-        let ctofs = self.cfg.ctofs as i64 - 7;
+        let half = ls / 2;
         let width_list = &self.width_list;
         let key_list = self.get_key_list();
 
         let mut img = self.draw_background_canvas()?;
-        self.draw_info(&mut img, None)?;
+        self.draw_info(&mut img)?;
         self.draw_label(&mut img)?;
 
         let styles = (!self.cfg.contain_geo()).then(|| style_map_of(&self.allinfo));
@@ -1176,7 +1214,7 @@ impl KoiDraw {
             // 序号
             let idx_str = (t + 1).to_string();
             let x = self.get_mid(0, width_list[0], &idx_str);
-            self.draw_content_plain(&mut img, x, ls * (t + 2) + ctofs, &idx_str)?;
+            self.draw_content(&mut img, x, ls * (t + 2) + half, &idx_str, -1)?;
             // 主键内容
             let text = self.basedata[t as usize].display_text();
             let (x, frame) = if self.cfg.contain_geo() {
@@ -1184,7 +1222,7 @@ impl KoiDraw {
             } else {
                 (width_list[0] + 10, frame_index)
             };
-            self.draw_content(&mut img, x, ls * (t + 2) + ctofs, &text, None, frame)?;
+            self.draw_content(&mut img, x, ls * (t + 2) + half, &text, frame)?;
 
             // 其他文本内容（长度检查先行，避免索引越界 panic）
             if key_list.len() < 3 || width_list.len() < 2 {
@@ -1204,7 +1242,7 @@ impl KoiDraw {
                 } else {
                     let content = self.cell_str(t2, t);
                     let x = self.get_mid(width, width + width_list[i2], &content);
-                    self.draw_content(&mut img, x, ls * (t + 2) + ctofs, &content, None, frame_index)?;
+                    self.draw_content(&mut img, x, ls * (t + 2) + half, &content, frame_index)?;
                 }
                 width += width_list[i2];
             }
@@ -1242,7 +1280,7 @@ impl KoiDraw {
     /// Renders the outbound topology report.
     fn render_topo_outbound(&self) -> Result<Canvas> {
         let ls = self.cfg.linespace;
-        let ctofs = self.cfg.ctofs as i64 - 7;
+        let half = ls / 2;
         let width_list = &self.width_list;
         let key_list = self.get_key_list();
         let no_merge_cols: Vec<String> = self
@@ -1260,7 +1298,7 @@ impl KoiDraw {
         let stack_no = self.load_stack_image("no.png")?;
 
         let mut img = self.draw_background_canvas()?;
-        self.draw_info(&mut img, Some("出口分析"))?;
+        self.draw_info(&mut img)?;
         self.draw_label(&mut img)?;
 
         let xline = getrgb(&self.cfg.xline_c)?;
@@ -1285,7 +1323,7 @@ impl KoiDraw {
             // 序号
             let idx_str = (t + 1).to_string();
             let x = self.get_mid(0, width_list[0], &idx_str);
-            self.draw_content_plain(&mut img, x, ls * (t + 2) + ctofs, &idx_str)?;
+            self.draw_content(&mut img, x, ls * (t + 2) + half, &idx_str, -1)?;
             img.line(0, ls * (t + 3), 140, ls * (t + 3), 3, xline);
             // 主键内容
             let text = self.basedata[t as usize].display_text();
@@ -1293,13 +1331,13 @@ impl KoiDraw {
                 let (ofs_y, ok, is_draw_line) = self.merge_info(primary.at(t as usize), !text.is_empty());
                 if ok {
                     let geo_x = self.get_mid(width_list[0] + 100, width_list[1], &text) + 20;
-                    self.draw_content(&mut img, geo_x, ls * (t + 2) + ctofs + ofs_y as i64, &text, None, -1)?;
+                    self.draw_content(&mut img, geo_x, ls * (t + 2) + half + ofs_y as i64, &text, -1)?;
                 }
                 if is_draw_line {
                     img.line(140, ls * (t + 3), width_list[0] + 140, ls * (t + 3), 3, xline);
                 }
             } else {
-                self.draw_content(&mut img, width_list[0] + 10, ls * (t + 2) + ctofs, &text, None, -1)?;
+                self.draw_content(&mut img, width_list[0] + 10, ls * (t + 2) + half, &text, -1)?;
             }
 
             let mut width = width_list[0] + width_list[1];
@@ -1354,7 +1392,7 @@ impl KoiDraw {
                         } else {
                             width + 20
                         };
-                        self.draw_content(&mut img, x, ls * (t + 2) + ctofs + ofs_y as i64, &ct, None, -1)?;
+                        self.draw_content(&mut img, x, ls * (t + 2) + half + ofs_y as i64, &ct, -1)?;
                     }
                     if is_draw_line {
                         img.line(width, ls * (t + 3), width + width_list[i2], ls * (t + 3), 3, xline);

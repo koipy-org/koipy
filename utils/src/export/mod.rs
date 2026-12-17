@@ -11,6 +11,7 @@ pub mod helper;
 pub mod koi_draw;
 pub mod metrics_draw;
 pub mod pro;
+mod text;
 
 pub mod emoji;
 

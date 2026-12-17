@@ -505,3 +505,112 @@ fn twemoji_assets_resolvable() {
     assert!(source.get_file_path("🕐").is_some(), "🕐 资源应存在");
     assert!(source.get_file_path("🧬").is_some(), "🧬 资源应存在");
 }
+
+fn single_node(text: &str) -> InfoTable {
+    let mut table = InfoTable::new();
+    table.insert("节点名称", vec![CellValue::scalar(text)]);
+    table
+}
+
+fn ink_bounds(img: &Canvas, left: i64, right: i64, top: i64, height: i64) -> (i64, i64) {
+    let mut ink = (0..height).filter(|dy| (left..right).any(|x| img.get_pixel(x as u32, (top + dy) as u32)[0] < 210));
+    (ink.next().unwrap(), ink.next_back().unwrap() + 1)
+}
+
+fn assert_centered((top, bottom): (i64, i64), height: i64) {
+    assert!(
+        (top + bottom - height).abs() <= 3,
+        "ink {top}..{bottom} within {height}"
+    );
+}
+
+#[test]
+fn text_and_emoji_center_and_shift_independently() {
+    use koipy_core::export::font::TextMeter;
+    let font = KoiFont::from_bytes(FONT.to_vec(), 38).unwrap();
+    let render = |height, font_offset, emoji_offset| {
+        let mut cfg = test_cfg();
+        cfg.linespace = height;
+        cfg.image.fontOffsetY = font_offset;
+        cfg.image.emojiOffsetY = emoji_offset;
+        // The turtle sprite has substantial transparent padding above the shell.
+        let draw = KoiDraw::new(
+            KoiVariant::Koi,
+            "节点名称",
+            single_node("Hg中 🐢"),
+            cfg,
+            ExportLang::default(),
+            font.clone(),
+        )
+        .unwrap();
+        let img = draw.render().unwrap();
+        assert_eq!(draw.cfg.linespace, height);
+        let left = draw.width_list[0] + 10;
+        let split = left + font.text_width("Hg中 ");
+        (
+            ink_bounds(&img, left, split, 2 * height, height),
+            ink_bounds(&img, split, split + font.size(), 2 * height, height),
+        )
+    };
+    for height in [65, 90] {
+        let (text, emoji) = render(height, 0, 0);
+        assert_centered(text, height);
+        assert_centered(emoji, height);
+        assert_eq!(render(height, 5, 0), ((text.0 + 5, text.1 + 5), emoji));
+        assert_eq!(render(height, 0, -4), (text, (emoji.0 - 4, emoji.1 - 4)));
+    }
+}
+
+#[test]
+fn multiline_cells_and_backend_names_expand_rows() {
+    let font = KoiFont::from_bytes(FONT.to_vec(), 38).unwrap();
+    let text = "Hg中 ✅\nHg中 ✅";
+    let draw = KoiDraw::new(
+        KoiVariant::Koi,
+        "节点名称",
+        single_node(text),
+        test_cfg(),
+        ExportLang::default(),
+        font.clone(),
+    )
+    .unwrap();
+    let img = draw.render().unwrap();
+    let height = draw.cfg.linespace;
+    assert!(height > 65);
+    let left = draw.width_list[0] + 10;
+    let bounds = ink_bounds(&img, left, left + 100, 2 * height, height);
+    assert_centered(bounds, height);
+    assert!(bounds.0 >= 2 && bounds.1 <= height - 2 && bounds.1 - bounds.0 > 65);
+
+    let pro = ProDraw::new(
+        ProVariant::KoiPro,
+        "节点名称",
+        single_node("Hg中"),
+        test_cfg(),
+        ExportLang::default(),
+        font,
+        vec![text.into(), "B".into()],
+    )
+    .unwrap();
+    assert_eq!(pro.cfg.linespace, height);
+    let left = pro.width_list[0] + 10;
+    assert_centered(
+        ink_bounds(&pro.render().unwrap(), left, left + 100, 2 * height, 2 * height),
+        2 * height,
+    );
+}
+
+#[test]
+fn topology_removes_two_measured_inbound_footer_rows() {
+    let font = KoiFont::from_bytes(FONT.to_vec(), 38).unwrap();
+    let cfg = test_cfg();
+    let lang = ExportLang::default();
+    let mut inbound = InfoTable::new();
+    inbound.insert("地区", vec![CellValue::scalar("香港\n香港\n香港")]);
+    let mut outbound = InfoTable::new();
+    outbound.insert("入口", vec![CellValue::scalar("1")]);
+    let (img, _) = koipy_core::export::pro::TopoDraw::render(&cfg, &lang, &font, &inbound, &outbound).unwrap();
+    let draw = KoiDraw::new(KoiVariant::TopoInbound, "地区", inbound, cfg.clone(), lang, font).unwrap();
+    assert!(draw.cfg.linespace > cfg.linespace);
+    assert_eq!(i64::from(img.height()), 3 * draw.cfg.linespace + 5 * cfg.linespace);
+}

@@ -34,6 +34,15 @@ fn loads_the_real_example_config() {
 }
 
 #[test]
+fn report_offsets_default_to_zero_and_round_trip_independently() {
+    let image = load("{}").image;
+    assert_eq!((image.fontOffsetY, image.emojiOffsetY), (0, 0));
+    let cfg = load("image:\n  fontOffsetY: 5\n  emojiOffsetY: -4\n");
+    let image = load(&cfg.to_yaml_string().unwrap_or_else(|e| panic!("{e}"))).image;
+    assert_eq!((image.fontOffsetY, image.emojiOffsetY), (5, -4));
+}
+
+#[test]
 fn translation_resource_keys_are_normalized() {
     let cfg = load_example();
     let keys: Vec<&String> = cfg.translation.resources.keys().collect();

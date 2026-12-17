@@ -1,13 +1,11 @@
 //! Renders Pro layouts for test results and network topology.
 
-use ab_glyph::ScaleFont;
-
 use crate::export::color::getrgb;
 use crate::export::config::{DrawConfig, ExportLang};
 use crate::export::data::{CellValue, InfoTable, MergeRuns};
 use crate::export::font::{KoiFont, TextMeter};
 use crate::export::koi_draw::{KoiDraw, KoiVariant, pro_speed_samples, style_map_of};
-use crate::export::{Canvas, ColorResolver, TextOpts};
+use crate::export::{Canvas, ColorResolver};
 use crate::{Error, Result};
 
 /// Pro 变体。
@@ -98,7 +96,7 @@ impl ProDraw {
             }
         }
 
-        inner.height = inner.get_height();
+        inner.fit_rows();
         let (width, width_list) = inner.get_width(0);
         inner.width = width;
         inner.width_list = width_list;
@@ -128,22 +126,8 @@ impl ProDraw {
         })
     }
 
-    fn draw_content(&self, img: &mut Canvas, x: i64, y: i64, content: &str) -> Result<()> {
-        let fill = getrgb(&self.inner.color.font.value)?;
-        let opts = TextOpts {
-            emoji_source: Some(&self.inner.emoji_source),
-            emoji_offset: (0, 6),
-            invert_emoji: self.inner.cfg.image.invert,
-            ..TextOpts::default()
-        };
-        img.draw_text(x, y, content, fill, &self.inner.font, &opts);
-        Ok(())
-    }
-
-    fn draw_content_plain(&self, img: &mut Canvas, x: i64, y: i64, content: &str) -> Result<()> {
-        let fill = getrgb(&self.inner.color.font.value)?;
-        img.draw_str(x, y, content, fill, &self.inner.font, self.inner.font.scaled().ascent());
-        Ok(())
+    fn draw_content(&self, img: &mut Canvas, x: i64, center: i64, content: &str) -> Result<()> {
+        self.inner.draw_content(img, x, center, content, -1)
     }
 
     /// 类型列绘制（`_draw_type`，Pro 路径 `_width_list[i2=-1]` → `col_width`）。
@@ -151,7 +135,7 @@ impl ProDraw {
         let inner = &self.inner;
         let ls = inner.cfg.linespace;
         let mut logosize = inner.cfg.logosize;
-        let ctofs = inner.cfg.ctofs as i64 - 7;
+        let half = ls / 2;
         let display_text = content.to_string();
         let content_lower = content.to_lowercase();
 
@@ -179,7 +163,7 @@ impl ProDraw {
         } else {
             inner.get_mid(width, width + col_width, &display_text)
         };
-        self.draw_content(img, x, (ls as f64 * y_idx) as i64 + ctofs, &display_text)
+        self.draw_content(img, x, (ls as f64 * y_idx) as i64 + half, &display_text)
     }
 
     // ---------------- merge 逻辑 ----------------
@@ -252,14 +236,7 @@ impl ProDraw {
         }
         let mut start_x = self.inner.width_list[0] + self.inner.width_list[1];
         for w in self.inner.width_list.iter().skip(2) {
-            img.line(
-                start_x,
-                ls + self.inner.cfg.ctofs as i64 - 7,
-                start_x,
-                height - ls * 3,
-                2,
-                yline,
-            );
+            img.line(start_x, ls, start_x, height - ls * 3, 2, yline);
             start_x += *w;
         }
         Ok(())
@@ -346,13 +323,13 @@ impl ProDraw {
     pub fn render_koi_pro(&self) -> Result<Canvas> {
         let inner = &self.inner;
         let ls = inner.cfg.linespace;
-        let ctofs = inner.cfg.ctofs as i64 - 7;
+        let half = ls / 2;
         let width_list = &inner.width_list;
         let key_list = inner.get_key_list();
         let backend_key = self.backend_key();
 
         let mut img = inner.draw_background_canvas()?;
-        inner.draw_info(&mut img, None)?;
+        inner.draw_info(&mut img)?;
         inner.draw_label(&mut img)?;
 
         let styles = style_map_of(&inner.allinfo);
@@ -367,8 +344,8 @@ impl ProDraw {
             let base_y_idx = t as i64 * self.slave_count as i64 + 2;
             let idx_str = (t + 1).to_string();
             let x = inner.get_mid(0, width_list[0], &idx_str);
-            let y = ls * base_y_idx + ctofs + (self.slave_count as i64 - 1) * ls / 2;
-            self.draw_content_plain(&mut img, x, y, &idx_str)?;
+            let y = ls * base_y_idx + self.slave_count as i64 * ls / 2;
+            self.draw_content(&mut img, x, y, &idx_str)?;
 
             let line_y = ls * ((t as i64 + 1) * self.slave_count as i64 + 2);
             img.line(0, line_y, width_list[0], line_y, 2, xline);
@@ -378,13 +355,18 @@ impl ProDraw {
                 let (ofs_y, is_draw_text, is_draw_line) = self.koi_position(primary.at(t));
                 if is_draw_text {
                     let geo_x = inner.get_mid(width_list[0] + 100, width_list[1], &node_name) + 20;
-                    self.draw_content(&mut img, geo_x, ls * base_y_idx + ctofs + ofs_y as i64, &node_name)?;
+                    self.draw_content(
+                        &mut img,
+                        geo_x,
+                        ls * base_y_idx + self.slave_count as i64 * ls / 2 + ofs_y as i64,
+                        &node_name,
+                    )?;
                 }
                 if is_draw_line {
                     img.line(width_list[0], line_y, width_list[0] + width_list[1], line_y, 2, xline);
                 }
             } else {
-                let y = ls * base_y_idx + ctofs + (self.slave_count as i64 - 1) * ls / 2;
+                let y = ls * base_y_idx + self.slave_count as i64 * ls / 2;
                 self.draw_content(&mut img, width_list[0] + 10, y, &node_name)?;
                 img.line(width_list[0], line_y, width_list[0] + width_list[1], line_y, 2, xline);
             }
@@ -403,7 +385,7 @@ impl ProDraw {
                     for (s_idx, alias) in self.backend_values(content).enumerate() {
                         let current_y = ls * (base_y_idx + s_idx as i64);
                         let x = inner.get_mid(width, width + width_list[i2], alias);
-                        self.draw_content(&mut img, x, current_y + ctofs, alias)?;
+                        self.draw_content(&mut img, x, current_y + half, alias)?;
                         let ly = ls * (base_y_idx + s_idx as i64 + 1);
                         img.line(width, ly, width + width_list[i2], ly, 2, xline);
                     }
@@ -417,7 +399,7 @@ impl ProDraw {
                         self.draw_type(&mut img, width, width_list[i2], (base_y_idx + s_idx as i64) as f64, ct)?;
                     } else {
                         let x = inner.get_mid(width, width + width_list[i2], ct);
-                        self.draw_content(&mut img, x, current_y + ctofs, ct)?;
+                        self.draw_content(&mut img, x, current_y + half, ct)?;
                     }
                     let ly = ls * (base_y_idx + s_idx as i64 + 1);
                     img.line(width, ly, width + width_list[i2], ly, 2, xline);
@@ -435,7 +417,7 @@ impl ProDraw {
     pub fn render_topo_pro(&self, outbound: bool) -> Result<Canvas> {
         let inner = &self.inner;
         let ls = inner.cfg.linespace;
-        let ctofs = inner.cfg.ctofs as i64 - 7;
+        let half = ls / 2;
         let width_list = &inner.width_list;
         let key_list = inner.get_key_list();
         let lang = &inner.lang;
@@ -446,8 +428,7 @@ impl ProDraw {
         let stack_no = inner.load_stack_image("no.png")?;
 
         let mut img = inner.draw_background_canvas()?;
-        let title = if outbound { Some("出口分析") } else { None };
-        inner.draw_info(&mut img, title)?;
+        inner.draw_info(&mut img)?;
         inner.draw_label(&mut img)?;
 
         let xline = getrgb(&inner.cfg.xline_c)?;
@@ -476,7 +457,7 @@ impl ProDraw {
             let idx_str = (t + 1).to_string();
             let center_y_abs = ls * base_y_idx + (self.slave_count as i64 * ls / 2);
             let x = inner.get_mid(0, width_list[0], &idx_str);
-            self.draw_content_plain(&mut img, x, center_y_abs - ls / 2 + ctofs, &idx_str)?;
+            self.draw_content(&mut img, x, center_y_abs, &idx_str)?;
 
             let node_bottom_y = ls * ((t as i64 + 1) * self.slave_count as i64 + 2);
             img.line(0, node_bottom_y, width_list[0], node_bottom_y, 3, xline);
@@ -487,7 +468,7 @@ impl ProDraw {
                 let display_val = inner.basedata[t].representative().unwrap_or("-");
                 let anchor = if outbound { 140 } else { 135 };
                 let geo_x = inner.get_mid(width_list[0] + anchor, width_list[1], display_val);
-                self.draw_content(&mut img, geo_x, ls * base_y_idx + ctofs + ofs_y as i64, display_val)?;
+                self.draw_content(&mut img, geo_x, ls * base_y_idx + half + ofs_y as i64, display_val)?;
             }
             if is_draw_line {
                 img.line(
@@ -564,7 +545,7 @@ impl ProDraw {
                             self.draw_type(&mut img, width, col_width, y_idx, text)?;
                         } else {
                             let cx = inner.get_mid(width, width + col_width, text);
-                            self.draw_content(&mut img, cx, ls * base_y_idx + ctofs + ofs_y as i64, text)?;
+                            self.draw_content(&mut img, cx, ls * base_y_idx + half + ofs_y as i64, text)?;
                         }
                     }
                     if is_draw_line {
@@ -577,7 +558,7 @@ impl ProDraw {
                             self.draw_type(&mut img, width, col_width, (base_y_idx + s_idx as i64) as f64, val)?;
                         } else {
                             let cx = inner.get_mid(width, width + col_width, val);
-                            self.draw_content(&mut img, cx, cy + ctofs, val)?;
+                            self.draw_content(&mut img, cx, cy + half, val)?;
                         }
                         img.line(width, cy + ls, width + col_width, cy + ls, 3, xline);
                     }
@@ -671,7 +652,7 @@ impl TopoDraw {
 
         let img1 = topo_in.render()?;
         let img2 = topo_out.render()?;
-        compose_images(img1, img2, config.linespace)
+        compose_images(img1, img2, topo_in.cfg.linespace)
     }
 }
 
@@ -712,7 +693,7 @@ impl TopoDrawPro {
             return Err(Error::draw("No inbound data provided."));
         }
 
-        let (img1, img2) = if is_flat {
+        let (img1, img2, inbound_spacing) = if is_flat {
             let mut topo_in = KoiDraw::new(
                 KoiVariant::TopoInbound,
                 &key_in,
@@ -730,7 +711,7 @@ impl TopoDrawPro {
                 font.clone(),
             )?;
             align_widths(&mut topo_in, &mut topo_out);
-            (topo_in.render()?, topo_out.render()?)
+            (topo_in.render()?, topo_out.render()?, topo_in.cfg.linespace)
         } else {
             let mut topo_in = ProDraw::new(
                 ProVariant::TopoInboundPro,
@@ -751,10 +732,10 @@ impl TopoDrawPro {
                 slave_names,
             )?;
             align_widths(&mut topo_in.inner, &mut topo_out.inner);
-            (topo_in.render()?, topo_out.render()?)
+            (topo_in.render()?, topo_out.render()?, topo_in.cfg.linespace)
         };
 
-        compose_images(img1, img2, config.linespace)
+        compose_images(img1, img2, inbound_spacing)
     }
 }
 
